@@ -344,6 +344,103 @@ function MemberService:resolveRecruiterFullName(recruiterName)
     return self:resolveFullName(recruiterName)
 end
 
+--- Renomeia um membro existente sobrepondo o nome anterior no banco e atualizando referências (alts e recrutador).
+---@param member Member
+---@param oldName string
+---@param newName string
+function MemberService:renameMember(member, oldName, newName)
+    if not member or not oldName or not newName or oldName == "" or newName == "" or oldName == newName then
+        return
+    end
+
+    -- Se já existia um registro solto sob o novo nome (ex: de sync anterior), mescla dados customizados ausentes
+    if self._repository and self._repository.findByName then
+        local stray = self._repository:findByName(newName)
+        if stray and stray ~= member then
+            if (member:getDateJoin() or "") == "" and (stray:getDateJoin() or "") ~= "" then
+                member:setDateJoin(stray:getDateJoin())
+            end
+            if (member:getBirthday() or "") == "" and (stray:getBirthday() or "") ~= "" then
+                member:setBirthday(stray:getBirthday())
+            end
+            if (member:getRecruiter() or "") == "" and (stray:getRecruiter() or "") ~= "" then
+                member:setRecruiter(stray:getRecruiter())
+            end
+            if (member:getCustomNote() or "") == "" and (stray:getCustomNote() or "") ~= "" then
+                member:setCustomNote(stray:getCustomNote())
+            end
+            if member.getRole and stray.getRole and (member:getRole() or "") == "" and (stray:getRole() or "") ~= "" then
+                member:setRole(stray:getRole())
+            end
+            if #(member:getAlts() or {}) == 0 and #(stray:getAlts() or {}) > 0 then
+                member:setAlts(stray:getAlts())
+            end
+        end
+    end
+
+    if self._repository and self._repository.renameMember then
+        self._repository:renameMember(member, oldName, newName)
+    else
+        member:setName(newName)
+        if self._repository then
+            self._repository:delete(oldName)
+            self._repository:save(member)
+        end
+    end
+
+    -- Atualiza referências ao nome antigo em listas de alts e campo de recrutador de outros membros
+    local oldLower = oldName:lower()
+    if self._repository and self._repository.findAll then
+        local allMembers = self._repository:findAll()
+        for _, other in ipairs(allMembers) do
+            if other and other ~= member then
+                local otherChanged = false
+
+                local otherRec = other:getRecruiter() or ""
+                if otherRec ~= "" and otherRec:lower() == oldLower then
+                    other:setRecruiter(newName)
+                    otherChanged = true
+                end
+
+                local otherAlts = other:getAlts()
+                if type(otherAlts) == "table" and #otherAlts > 0 then
+                    local updatedAlts = nil
+                    for idx, aName in ipairs(otherAlts) do
+                        if type(aName) == "string" and aName:lower() == oldLower then
+                            if not updatedAlts then
+                                updatedAlts = {}
+                                for j = 1, #otherAlts do updatedAlts[j] = otherAlts[j] end
+                            end
+                            updatedAlts[idx] = newName
+                        end
+                    end
+                    if updatedAlts then
+                        other:setAlts(updatedAlts)
+                        otherChanged = true
+                    end
+                end
+
+                if otherChanged then
+                    self._repository:save(other)
+                end
+            end
+        end
+    end
+
+    -- Se for o jogador local, invalida o cache de nome completo
+    local myGuid = UnitGUID and UnitGUID("player")
+    if (myGuid and myGuid ~= "" and member:getGuid() == myGuid)
+        or (self._cachedPlayerFullName and self._cachedPlayerFullName:lower() == oldLower) then
+        self._cachedPlayerFullName = newName
+        if _G.GM and _G.GM.locationService then
+            _G.GM.locationService._myFullName = newName
+        end
+        if _G.GM and _G.GM.syncService then
+            _G.GM.syncService._myFullName = newName
+        end
+    end
+end
+
 --- Processa os dados de um membro obtidos do roster da Blizzard.
 --- Se o membro já existir no banco, atualiza os dados nativos preservando informações customizadas.
 --- Se for um novo membro, instancia a entidade Member, define a data de entrada e persiste.
@@ -354,10 +451,14 @@ function MemberService:processRosterMember(rosterData)
         return nil
     end
 
-    -- Busca membro existente por GUID prioritariamente para evitar desvios de homônimos
+    -- Busca membro existente por GUID prioritariamente para evitar desvios de homônimos e detectar renomeações
     local member = nil
+    local matchedByGuid = false
     if rosterData.guid and rosterData.guid ~= "" and self._repository and self._repository.findByGuid then
         member = self._repository:findByGuid(rosterData.guid)
+        if member then
+            matchedByGuid = true
+        end
     end
     if not member then
         member = self._repository:findByName(rosterData.name)
@@ -365,14 +466,30 @@ function MemberService:processRosterMember(rosterData)
     if not member and not rosterData.name:find("%s") then
         local full = self:resolveFullName(rosterData.name)
         if full and full ~= "" and full:find("%s") then
-            member = self._repository:findByName(full)
-            if member then
-                rosterData.name = member:getName()
+            local fullFirst = (full:match("^(%S+)") or ""):lower()
+            if fullFirst == rosterData.name:lower() then
+                member = self._repository:findByName(full)
+                if member then
+                    rosterData.name = member:getName()
+                end
             end
         end
     end
-    if member and member:getName() and member:getName():find("%s") then
-        rosterData.name = member:getName()
+
+    -- Só completa sobrenome vindo do banco quando o roster veio sem sobrenome E o primeiro nome é o mesmo.
+    -- Se o nome mudou (renomeação de personagem), prevalece sempre o nome atual vindo do roster da Blizzard!
+    if member and member:getName() and member:getName() ~= "" then
+        local dbName = member:getName()
+        if not rosterData.name:find("%s") and dbName:find("%s") then
+            local dbFirst = (dbName:match("^(%S+)") or ""):lower()
+            if dbFirst == rosterData.name:lower() then
+                rosterData.name = dbName
+            end
+        end
+
+        if matchedByGuid and rosterData.name ~= dbName then
+            self:renameMember(member, dbName, rosterData.name)
+        end
     end
     local pendingRecruiter = self:getPendingRecruiter(rosterData.name)
 

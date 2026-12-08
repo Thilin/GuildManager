@@ -42,6 +42,9 @@ function MemberRepository:_indexMember(member)
         table.insert(self._allListCache, member)
     end
     self._cache[mName] = member
+    if not member._lastSavedName then
+        member._lastSavedName = mName
+    end
 
     local guid = member.getGuid and member:getGuid()
     if guid and guid ~= "" then
@@ -127,6 +130,77 @@ function MemberRepository:resetOnlineStatus()
     end
 end
 
+--- Remove chaves obsoletas nos caches em memória para um nome antigo de membro.
+---@param oldName string
+---@param member Member|nil
+function MemberRepository:_evictNameFromCaches(oldName, member)
+    if not oldName or oldName == "" then return end
+    if self._cache and (not member or self._cache[oldName] == member) then
+        self._cache[oldName] = nil
+    end
+    local oldClean = (oldName:match("^[^-]+") or oldName):match("^%s*(.-)%s*$") or oldName
+    local oldLower = oldClean:lower()
+    if self._lowerCache and (not member or self._lowerCache[oldLower] == member) then
+        self._lowerCache[oldLower] = nil
+    end
+    local oldFirst = (oldClean:match("^(%S+)") or oldClean):lower()
+    if self._firstNameCache and (not member or self._firstNameCache[oldFirst] == member or self._firstNameCache[oldFirst] == false) then
+        self._firstNameCache[oldFirst] = nil
+    end
+    self._allListCache = nil
+end
+
+--- Renomeia um membro no banco de dados sobrepondo o nome anterior e removendo chaves duplicadas com o mesmo GUID.
+---@param member Member
+---@param oldName string
+---@param newName string
+---@return boolean
+function MemberRepository:renameMember(member, oldName, newName)
+    if not member or not newName or newName == "" then return false end
+    if type(self._db.members) ~= "table" then
+        self._db.members = {}
+    end
+
+    local guid = member.getGuid and member:getGuid()
+
+    -- Remove a chave antiga explícita
+    if oldName and oldName ~= "" and oldName ~= newName then
+        self._db.members[oldName] = nil
+        self:_evictNameFromCaches(oldName, member)
+    end
+
+    -- Varre eventuais chaves residuais/duplicadas no banco que compartilhem o mesmo GUID
+    if guid and guid ~= "" then
+        local staleKeys = nil
+        for k, raw in pairs(self._db.members) do
+            if k ~= newName and type(raw) == "table" and raw.guid == guid then
+                staleKeys = staleKeys or {}
+                table.insert(staleKeys, k)
+            end
+        end
+        if staleKeys then
+            for _, k in ipairs(staleKeys) do
+                self._db.members[k] = nil
+                self:_evictNameFromCaches(k, member)
+            end
+        end
+    end
+
+    member:setName(newName)
+    local existingRaw = self._db.members[newName]
+    if type(existingRaw) == "table" then
+        serializeIntoTable(existingRaw, member)
+    else
+        self._db.members[newName] = member:serialize()
+    end
+
+    member._lastSavedName = newName
+    -- Re-hidrata índices secundários para manter _firstNameCache/_allListCache consistentes
+    self._allListCache = nil
+    self:_indexMember(member)
+    return true
+end
+
 --- Persiste ou atualiza uma entidade Member no banco de dados.
 ---@param member Member @Instância da entidade a ser gravada
 ---@return boolean @Retorna true se a gravação for bem-sucedida
@@ -144,17 +218,31 @@ function MemberRepository:save(member)
         self._db.members = {}
     end
 
-    -- Se o nome foi atualizado (ex: adicionado sobrenome), limpa chave legada sem sobrenome com mesmo GUID
     local guid = member.getGuid and member:getGuid()
+
+    -- Se este GUID já estava indexado em outro nome (ex: personagem renomeado), remove a chave anterior
+    if guid and guid ~= "" and self._guidCache then
+        local prevMember = self._guidCache[guid]
+        if prevMember then
+            local prevName = prevMember._lastSavedName or (prevMember ~= member and prevMember:getName()) or nil
+            if prevName and prevName ~= "" and prevName ~= memberName then
+                local oldRaw = self._db.members[prevName]
+                if oldRaw and (oldRaw.guid == guid or oldRaw.guid == "" or oldRaw.guid == nil) then
+                    self._db.members[prevName] = nil
+                end
+                self:_evictNameFromCaches(prevName, prevMember)
+            end
+        end
+    end
+
+    -- Se o nome foi atualizado (ex: adicionado sobrenome), limpa chave legada sem sobrenome com mesmo GUID
     if guid and guid ~= "" and memberName:find("%s") then
         local first = memberName:match("^(%S+)")
-        if first and self._db.members[first] then
+        if first and first ~= memberName and self._db.members[first] then
             local oldRaw = self._db.members[first]
             if oldRaw and (oldRaw.guid == guid or oldRaw.name == first) then
                 self._db.members[first] = nil
-                if self._cache then self._cache[first] = nil end
-                if self._lowerCache then self._lowerCache[first:lower()] = nil end
-                self._allListCache = nil
+                self:_evictNameFromCaches(first, member)
             end
         end
     end
@@ -166,6 +254,7 @@ function MemberRepository:save(member)
         self._db.members[memberName] = member:serialize()
     end
 
+    member._lastSavedName = memberName
     self:_indexMember(member)
     return true
 end

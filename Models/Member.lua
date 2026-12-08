@@ -423,6 +423,9 @@ end
 function Member:updateFromRoster(data)
     if not data then return end
 
+    if data.name and type(data.name) == "string" and data.name ~= "" then
+        self._name = data.name
+    end
     if data.rankName then self._rankName = data.rankName end
     if data.role and data.role ~= "" then self:setRole(data.role) end
     if data.rankIndex ~= nil then self._rankIndex = tonumber(data.rankIndex) or self._rankIndex end

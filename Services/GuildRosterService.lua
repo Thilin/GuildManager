@@ -180,23 +180,36 @@ function GuildRosterService:getAndProcessMember(index)
     cleanName = cleanName:match("^[^-]+") or cleanName
     cleanName = cleanName:match("^%s*(.-)%s*$") or cleanName
 
-    -- Resolve nome completo (com sobrenome) se disponível via GUID ou MemberService
-    if guid and guid ~= "" and self._memberService and self._memberService.getMemberByGuid then
-        local gm = self._memberService:getMemberByGuid(guid)
-        if gm and gm:getName() and gm:getName():find("%s") then
-            cleanName = gm:getName()
+    -- Se o roster retornar apenas o primeiro nome (sem sobrenome), tenta completar o sobrenome
+    -- SOMENTE quando o primeiro nome coincidir (evitando sobrescrever um nome recém-alterado pelo jogador).
+    if not cleanName:find("%s") then
+        local cleanLower = cleanName:lower()
+        if guid and guid ~= "" and self._memberService and self._memberService.getMemberByGuid then
+            local gm = self._memberService:getMemberByGuid(guid)
+            if gm and gm:getName() and gm:getName():find("%s") then
+                local gmFirst = (gm:getName():match("^(%S+)") or ""):lower()
+                if gmFirst == cleanLower then
+                    cleanName = gm:getName()
+                end
+            end
         end
-    end
-    if not cleanName:find("%s") and guid and UnitGUID and guid == UnitGUID("player") and self._memberService and self._memberService.resolvePlayerFullName then
-        local myFull = self._memberService:resolvePlayerFullName()
-        if myFull and myFull ~= "" and myFull:find("%s") then
-            cleanName = myFull
+        if not cleanName:find("%s") and guid and UnitGUID and guid == UnitGUID("player") and self._memberService and self._memberService.resolvePlayerFullName then
+            local myFull = self._memberService:resolvePlayerFullName()
+            if myFull and myFull ~= "" and myFull:find("%s") then
+                local myFirst = (myFull:match("^(%S+)") or ""):lower()
+                if myFirst == cleanLower then
+                    cleanName = myFull
+                end
+            end
         end
-    end
-    if not cleanName:find("%s") and self._memberService and self._memberService.resolveFullName then
-        local resolved = self._memberService:resolveFullName(cleanName)
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            cleanName = resolved
+        if not cleanName:find("%s") and self._memberService and self._memberService.resolveFullName then
+            local resolved = self._memberService:resolveFullName(cleanName)
+            if resolved and resolved ~= "" and resolved:find("%s") then
+                local resFirst = (resolved:match("^(%S+)") or ""):lower()
+                if resFirst == cleanLower then
+                    cleanName = resolved
+                end
+            end
         end
     end
 
