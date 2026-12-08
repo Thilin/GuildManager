@@ -446,9 +446,16 @@ function Member:updateFromRoster(data)
     if data.raceID ~= nil then self._raceID = data.raceID end
 
     -- Se o jogador estava marcado como fora da guilda e reapareceu no roster:
+    -- Atualiza a data de entrada para a data mais atual (data de retorno) e limpa a data de saída.
     if not self._isInGuild then
         self._isInGuild = true
         self._dateLeft = ""
+        local rejoinDate = (data.dateJoin and data.dateJoin ~= "")
+            and data.dateJoin
+            or ((date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or "")
+        if rejoinDate ~= "" then
+            self._dateJoin = rejoinDate
+        end
     end
 end
 

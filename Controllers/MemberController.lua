@@ -1626,11 +1626,20 @@ function MemberController:handleGuildJoin(newMemberName)
         if recruiter ~= "" then
             member:setRecruiter(recruiter)
         end
-        if not member:isInGuild() then
-            member:setInGuild(true)
+        -- Membro ingressando/retornando agora: garante ativo e atualiza sempre a data de entrada para a data atual
+        member:setInGuild(true)
+        member:setDateLeft("")
+        if today ~= "" then
             member:setDateJoin(today)
         end
-        self._memberService:saveMember(member)
+        if member.setCustomDataTimestamp then
+            local nowTs = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
+            if nowTs > 0 then
+                member:setCustomDataTimestamp(nowTs)
+            end
+        end
+        local shouldSyncJoin = (IsGuildLeader and IsGuildLeader() == true) or false
+        self._memberService:saveMember(member, shouldSyncJoin)
     else
         local newMember = Member:new({
             name = cleanName,
@@ -1654,6 +1663,10 @@ function MemberController:handleGuildJoin(newMemberName)
             timesLeft = 1
             if member then
                 member:setTimesLeft(1)
+                if today ~= "" then
+                    member:setDateJoin(today)
+                end
+                self._memberService:saveMember(member, (IsGuildLeader and IsGuildLeader() == true) or false)
             end
         end
     end
@@ -2548,6 +2561,31 @@ function MemberController:handleOfflineGuildJoin(joinedName, eventTimestamp)
         timesLeft = member:getTimesLeft() or 0
         if timesLeft > 0 then
             isReturning = true
+        end
+
+        -- Se for um retorno registrado no log de eventos da guilda com data mais recente que a atual, atualiza dateJoin
+        if isReturning then
+            local eventDay = ""
+            if eventTimestamp and eventTimestamp > 0 then
+                if date then
+                    eventDay = date("%Y-%m-%d", eventTimestamp)
+                elseif os and os.date then
+                    eventDay = os.date("%Y-%m-%d", eventTimestamp)
+                end
+            else
+                eventDay = (date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or ""
+            end
+            local curJoin = member:getDateJoin() or ""
+            if eventDay ~= "" and (curJoin == "" or eventDay > curJoin) then
+                member:setDateJoin(eventDay)
+                if member.setCustomDataTimestamp then
+                    local nowTs = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
+                    if nowTs > 0 then
+                        member:setCustomDataTimestamp(nowTs)
+                    end
+                end
+                self._memberService:saveMember(member, (IsGuildLeader and IsGuildLeader() == true) or false)
+            end
         end
     end
 

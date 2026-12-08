@@ -492,6 +492,7 @@ function MemberService:processRosterMember(rosterData)
         end
     end
     local pendingRecruiter = self:getPendingRecruiter(rosterData.name)
+    local isReturningMember = false
 
     if member then
         if self:isRecentlyLeft(member:getName()) then
@@ -557,6 +558,7 @@ function MemberService:processRosterMember(rosterData)
         end
         local timesLeft = member:getTimesLeft() or 0
         local isReturning = (not wasInGuild)
+        isReturningMember = isReturning
 
         if isReturning and timesLeft == 0 then
             timesLeft = 1
@@ -581,6 +583,19 @@ function MemberService:processRosterMember(rosterData)
 
         -- Atualiza dados dinâmicos da API
         member:updateFromRoster(rosterData)
+
+        -- Sempre que um membro que saiu retorna para a guilda, atualiza a data de entrada para a data de retorno atual
+        if isReturning then
+            local today = (date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or ""
+            if today ~= "" then
+                member:setDateJoin(today)
+            end
+            member:setDateLeft("")
+            if member.setCustomDataTimestamp then
+                member:setCustomDataTimestamp(getCurrentTimestamp())
+            end
+            self:recordRecentJoin(member:getName())
+        end
 
         -- Se o membro ainda não tiver recrutador registrado, associa o recrutador pendente ou vindo dos dados
         if member:getRecruiter() == "" then
@@ -655,6 +670,9 @@ function MemberService:processRosterMember(rosterData)
     end
 
     self._repository:save(member)
+    if member and isReturningMember and IsGuildLeader and IsGuildLeader() then
+        self:notifyCustomDataChanged(member)
+    end
     return member
 end
 
