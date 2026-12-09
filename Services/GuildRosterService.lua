@@ -143,6 +143,7 @@ function GuildRosterService:scanRoster(force)
         self._activeRosterGuids = activeRosterGuids
         if guildLeaderName then
             self._guildLeaderName = guildLeaderName
+            self._guildLeaderCacheTime = now
         end
         self._memberService:reconcileGuildMembers(activeRosterNames, activeRosterGuids)
         if _G.GM_DB then
@@ -348,25 +349,67 @@ function GuildRosterService:clearActiveRoster()
     self._activeRosterNames = nil
     self._activeRosterGuids = nil
     self._guildLeaderName = nil
+    self._guildLeaderCacheTime = nil
     self._lastScanTime = nil
     self._officerCacheValue = nil
     self._officerCacheTime = nil
 end
 
---- Retorna o nome do Mestre da Guilda (rankIndex == 0) identificado no roster.
+--- Retorna o nome do Mestre da Guilda (Guild Master, rankIndex == 0) com cache de 60s.
 ---@return string|nil
 function GuildRosterService:getGuildLeaderName()
-    if self._guildLeaderName and self._guildLeaderName ~= "" then
+    if IsInGuild and not IsInGuild() then
+        return nil
+    end
+
+    local now = GetTime and GetTime() or 0
+    if self._guildLeaderName and self._guildLeaderName ~= ""
+        and self._guildLeaderCacheTime and (now - self._guildLeaderCacheTime) < 60 then
         return self._guildLeaderName
     end
+
+    if IsGuildLeader and IsGuildLeader() then
+        local myName = UnitName and UnitName("player")
+        if myName and myName ~= "" then
+            local clean = (myName:match("^[^-]+") or myName):match("^%s*(.-)%s*$") or myName
+            self._guildLeaderName = clean
+            self._guildLeaderCacheTime = now
+            return clean
+        end
+    end
+
     if self._activeMemberList then
         for _, m in ipairs(self._activeMemberList) do
-            if tonumber(m:getRankIndex()) == 0 then
+            if tonumber(m:getRankIndex()) == 0 and m:getName() and m:getName() ~= "" then
                 self._guildLeaderName = m:getName()
+                self._guildLeaderCacheTime = now
                 return self._guildLeaderName
             end
         end
     end
+
+    local numMembers = GetNumGuildMembers and GetNumGuildMembers() or 0
+    for i = 1, numMembers do
+        local name, _, rankIndex = GetGuildRosterInfo(i)
+        if name and rankIndex == 0 then
+            local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
+            self._guildLeaderName = clean
+            self._guildLeaderCacheTime = now
+            return clean
+        end
+    end
+
+    if self._memberService and self._memberService.getAllMembers then
+        local members = self._memberService:getAllMembers()
+        for _, m in ipairs(members) do
+            if m:getRankIndex() == 0 and m:getName() and m:getName() ~= "" then
+                self._guildLeaderName = m:getName()
+                self._guildLeaderCacheTime = now
+                return self._guildLeaderName
+            end
+        end
+    end
+
     return nil
 end
 
@@ -512,40 +555,4 @@ function GuildRosterService:isMemberInRoster(name, guid)
     end
 
     return false
-end
-
---- Retorna o nome do líder da guilda (Guild Master, rankIndex 0).
----@return string|nil
-function GuildRosterService:getGuildLeaderName()
-    if IsInGuild and not IsInGuild() then
-        return nil
-    end
-
-    if IsGuildLeader and IsGuildLeader() then
-        local myName = UnitName and UnitName("player")
-        if myName and myName ~= "" then
-            local clean = (myName:match("^[^-]+") or myName):match("^%s*(.-)%s*$") or myName
-            return clean
-        end
-    end
-
-    local numMembers = GetNumGuildMembers and GetNumGuildMembers() or 0
-    for i = 1, numMembers do
-        local name, rankName, rankIndex = GetGuildRosterInfo(i)
-        if name and rankIndex == 0 then
-            local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
-            return clean
-        end
-    end
-
-    if self._memberService and self._memberService.getAllMembers then
-        local members = self._memberService:getAllMembers()
-        for _, m in ipairs(members) do
-            if m:getRankIndex() == 0 and m:getName() and m:getName() ~= "" then
-                return m:getName()
-            end
-        end
-    end
-
-    return nil
 end

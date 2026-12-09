@@ -17,6 +17,23 @@ AuditView.__index = AuditView
 
 local L = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
 
+--- Obtém o timestamp sincronizado do servidor (ou relógio local como fallback)
+---@return number
+local function getCurrentTimestamp()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
 local DIALOG_BACKDROP = {
     bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
     edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
@@ -1284,16 +1301,17 @@ function AuditView:createUI()
                         elseif cur == "DPS" then
                             nextR = "TANK"
                         end
-                        m:setRole(nextR)
-                        m:setCustomDataTimestamp(getCurrentTimestamp())
                         if self._onSaveCallback then
                             self._onSaveCallback(m, { role = nextR })
                         else
+                            m:setRole(nextR)
+                            local nextTs = math.max(getCurrentTimestamp(), (m:getCustomDataTimestamp() or 0) + 1)
+                            m:setCustomDataTimestamp(nextTs)
                             if _G.GM and _G.GM.memberService then
                                 _G.GM.memberService:saveMember(m)
                             end
+                            self:refreshRows()
                         end
-                        self:refreshRows()
                         return
                     end
                     self:openEditModal(row.rowData.member, colId)

@@ -8,6 +8,10 @@
 SyncService = {}
 SyncService.__index = SyncService
 
+local function compareEmpty(v)
+    return v == ""
+end
+
 --- Verifica com segurança se um valor é um "Secret Value" (WoW 11.0+ / 12.0+ / Classic Beta)
 ---@param val any
 ---@return boolean
@@ -16,10 +20,10 @@ local function isSecretValue(val)
         return false
     end
     local isSecret = _G.issecretvalue or issecretvalue
-    if isSecret and isSecret(val) then
-        return true
+    if isSecret then
+        return isSecret(val) == true
     end
-    local ok = pcall(function() return val == "" end)
+    local ok = pcall(compareEmpty, val)
     if not ok then
         return true
     end
@@ -85,6 +89,7 @@ local COUNTER_BROADCAST_COOLDOWN = 60.0 -- Cooldown por membro/profissão contra
 local MAX_RETRANSMIT_ATTEMPTS = 25    -- Limite máximo de tentativas por atualização (evita retenção excessiva de memória)
 local MAX_OUTBOX_SIZE = 150           -- Limite máximo de itens simultâneos na outbox para controle estrito de RAM
 local MAX_QUEUE_SIZE = 250            -- Capacidade máxima da fila compassada para proteção contra vazamento de memória
+local QUEUE_BACKPRESSURE_LIMIT = 30   -- Limite de backpressure: pausa bulk sync e retransmissão até a fila esvaziar abaixo deste patamar
 local BULK_SYNC_BATCH_SIZE = 4        -- Quantidade de membros processados por tick durante sync completo (zero travamento de frame)
 local LFG_SYNC_INTERVAL = 3 * 60      -- Transmissão periódica de cards de LFG ativos (3 minutos = 180s)
 local GROUPS_SYNC_INTERVAL = 3 * 60   -- Sincronização periódica P2P de grupos criados (3 minutos = 180s)
@@ -637,6 +642,9 @@ function SyncService:processBulkSyncStep()
     if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
         return
     end
+    if self:getSendQueueSize() >= QUEUE_BACKPRESSURE_LIMIT then
+        return
+    end
 
     if job.phase == "MEMBERS" then
         local members = job.members
@@ -736,6 +744,17 @@ local function makeDataSignature(dateJoin, birthday, recruiter, altsCsv, isMain,
         isMain and "1" or "0",
         role or ""
     )
+end
+
+--- Retorna a quantidade atual de pacotes aguardando na fila compassada de envio.
+---@return number
+function SyncService:getSendQueueSize()
+    local head = self._queueHead or 1
+    local tail = self._queueTail or 0
+    if head > tail then
+        return 0
+    end
+    return tail - head + 1
 end
 
 --- Adiciona um pacote à fila compassada de envio para evitar throttling do chat da Blizzard.
@@ -3440,10 +3459,10 @@ function SyncService:processRetransmission()
             toRemove = toRemove or {}
             table.insert(toRemove, updateId)
         else
-            -- Retransmite se passou tempo suficiente desde o último envio
+            -- Retransmite se passou tempo suficiente desde o último envio e há folga na fila compassada
             if (now - (update.lastSent or 0)) >= RETRANSMIT_INTERVAL then
                 if (update.sendCount or 0) < MAX_RETRANSMIT_ATTEMPTS then
-                    if sentThisPass < MAX_RETRANSMITS_PER_PASS then
+                    if sentThisPass < MAX_RETRANSMITS_PER_PASS and self:getSendQueueSize() < QUEUE_BACKPRESSURE_LIMIT then
                         self:sendUpdatePacket(update, false)
                         sentThisPass = sentThisPass + 1
                     end

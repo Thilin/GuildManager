@@ -996,9 +996,9 @@ function LogRepository:cleanDuplicateAndSpuriousLogs(memberService)
 
     local logs = self._db.logs
     local toRemove = {}
-    local affectedMembers = {}
+    local excessTimesLeftByMember = {}
 
-    -- 1. Deduplicação de REJOINED com a mesma data de saída anterior ou múltiplos retornos sem nova saída
+    -- 1. Deduplicação de REJOINED com a mesma data de saída anterior
     local seenRejoinByExit = {}
     for i = 1, #logs do
         local l = logs[i]
@@ -1008,53 +1008,38 @@ function LogRepository:cleanDuplicateAndSpuriousLogs(memberService)
             if dateLeft == "" and l.message then
                 dateLeft = l.message:match("Saiu em:%s*|c%x+(.-)|r") or ""
             end
-            local key = name .. ":" .. dateLeft
-            if seenRejoinByExit[key] then
-                toRemove[i] = true
-                affectedMembers[name] = true
-            else
-                seenRejoinByExit[key] = i
-            end
-        end
-    end
-
-    -- 2. Limpeza de logs repetidos em loop para membros ativos conhecidos (ex: Chico, Jundira, Mega Lucarioex, Lorass, Lola, Draco)
-    local targetMembers = {
-        ["chico branco"] = true,
-        ["jundira botelho"] = true,
-        ["mega lucarioex"] = true,
-        ["lorass tyrell"] = true,
-        ["lola fentanyla"] = true,
-        ["draco featherlight"] = true,
-    }
-    local seenTargetEvents = {}
-    for i = 1, #logs do
-        local l = logs[i]
-        if l then
-            local name = (l.name or ""):lower()
-            local evt = l.event or ""
-            if targetMembers[name] and (evt == "LEFT" or evt == "LEAVED" or evt == "REJOINED") then
-                seenTargetEvents[name] = seenTargetEvents[name] or {}
-                seenTargetEvents[name][evt] = (seenTargetEvents[name][evt] or 0) + 1
-                if seenTargetEvents[name][evt] > 1 then
+            if dateLeft ~= "" then
+                local key = name .. ":" .. dateLeft
+                if seenRejoinByExit[key] then
                     toRemove[i] = true
-                    affectedMembers[name] = true
+                else
+                    seenRejoinByExit[key] = i
                 end
             end
         end
     end
 
-    -- 3. Limpeza genérica: logs idênticos consecutivos (mesmo evento, nome, e mensagem)
+    -- 2. Limpeza genérica: logs idênticos próximos (mesmo evento, nome e mensagem, em até 10 linhas e 5 min de diferença)
+    local DUPLICATE_TIME_WINDOW = 300
     local lastSeen = {}
     for i = 1, #logs do
         if not toRemove[i] then
             local l = logs[i]
             if l then
                 local k = string.format("%s:%s:%s", tostring(l.event), tostring(l.name):lower(), tostring(l.message))
-                if lastSeen[k] and (i - lastSeen[k]) <= 10 then
+                local ts = tonumber(l.timestamp) or 0
+                local prev = lastSeen[k]
+                if prev and (i - prev.index) <= 10 and ts > 0 and prev.timestamp > 0 and math.abs(ts - prev.timestamp) <= DUPLICATE_TIME_WINDOW then
                     toRemove[i] = true
+                    local evt = l.event or ""
+                    if evt == "LEFT" or evt == "LEAVED" then
+                        local nameLower = (l.name or ""):lower()
+                        if nameLower ~= "" then
+                            excessTimesLeftByMember[nameLower] = (excessTimesLeftByMember[nameLower] or 0) + 1
+                        end
+                    end
                 else
-                    lastSeen[k] = i
+                    lastSeen[k] = { index = i, timestamp = ts }
                 end
             end
         end
@@ -1076,14 +1061,14 @@ function LogRepository:cleanDuplicateAndSpuriousLogs(memberService)
         end
     end
 
-    -- Corrige o timesLeft dos membros afetados
+    -- Corrige o timesLeft apenas na proporção de eventos LEFT duplicados efetivamente removidos
     if memberService then
-        for nameLower in pairs(affectedMembers) do
+        for nameLower, excessCount in pairs(excessTimesLeftByMember) do
             local m = memberService:getMember(nameLower)
             if m then
                 local cur = m:getTimesLeft() or 0
-                if cur > 1 then
-                    m:setTimesLeft(1)
+                if cur > 1 and excessCount > 0 then
+                    m:setTimesLeft(math.max(1, cur - excessCount))
                     memberService:saveMember(m)
                 end
             end

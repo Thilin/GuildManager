@@ -7,6 +7,10 @@
 MemberController = {}
 MemberController.__index = MemberController
 
+local function compareEmpty(v)
+    return v == ""
+end
+
 --- Verifica com segurança se um valor é um "Secret Value" (WoW 11.0+ / 12.0+ / Classic Beta)
 --- Valores secretos geram erro Lua se comparados ou manipulados diretamente sob execução tainted.
 ---@param val any
@@ -16,10 +20,10 @@ local function isSecretValue(val)
         return false
     end
     local isSecret = _G.issecretvalue or issecretvalue
-    if isSecret and isSecret(val) then
-        return true
+    if isSecret then
+        return isSecret(val) == true
     end
-    local ok = pcall(function() return val == "" end)
+    local ok = pcall(compareEmpty, val)
     if not ok then
         return true
     end

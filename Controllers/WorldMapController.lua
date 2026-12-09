@@ -362,9 +362,16 @@ function WorldMapController:initHooks()
         end
     end)
 
-    -- Registra listener do LocationService para atualizar pinos imediatamente ao receber dados
+    -- Registra listener do LocationService para atualizar pinos em mudanças de lista/expiração
+    -- (PEER_UPDATE já é consolidado pelo OnUpdate de 0.15s da WorldMapView, evitando redesenhos duplicados)
     if self._mapPinsEnabled and self._locationService and self._locationService.registerListener then
-        self._locationService:registerListener(function()
+        self._locationService:registerListener(function(event)
+            if event == "PEER_UPDATE" then
+                return
+            end
+            if InCombatLockdown and InCombatLockdown() then
+                return
+            end
             if WorldMapFrame and WorldMapFrame:IsShown() and self._worldMapView then
                 if IsInGuild and not IsInGuild() then
                     self._worldMapView:clearPins()
