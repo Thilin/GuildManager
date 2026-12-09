@@ -350,42 +350,146 @@ function LocationService:getLocalPosition()
     return mapID, x or 0, y or 0, facing
 end
 
+--- Extrai o primeiro nome normalizado em minúsculas para validação de correspondência.
+---@param name string|nil
+---@return string
+local function getFirstNameLower(name)
+    if type(name) ~= "string" or name == "" then return "" end
+    local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or ""
+    return (clean:match("^(%S+)") or clean):lower()
+end
+
+--- Verifica se um nome completo candidato é compatível com o nome ao vivo da Blizzard.
+---@param liveName string
+---@param candidate string|nil
+---@return boolean
+local function isCompatibleFullName(liveName, candidate)
+    if type(candidate) ~= "string" or candidate == "" or not candidate:find("%s") then
+        return false
+    end
+    local liveClean = ((liveName or ""):match("^[^-]+") or (liveName or "")):match("^%s*(.-)%s*$") or ""
+    if liveClean == "" then
+        return true
+    end
+    local candClean = (candidate:match("^[^-]+") or candidate):match("^%s*(.-)%s*$") or ""
+    if liveClean:find("%s") then
+        return candClean:lower() == liveClean:lower()
+    end
+    return getFirstNameLower(candClean) == liveClean:lower()
+end
+
+--- Atualiza as chaves de um peer em self._peers quando o nome do personagem muda (evita nomes antigos ou duplicados).
+---@param oldName string
+---@param newName string
+function LocationService:renamePeer(oldName, newName)
+    if not oldName or oldName == "" or not newName or newName == "" or oldName == newName then
+        return
+    end
+    local oldClean = (oldName:match("^[^-]+") or oldName):match("^%s*(.-)%s*$") or oldName
+    local newClean = (newName:match("^[^-]+") or newName):match("^%s*(.-)%s*$") or newName
+    local oldLower = oldClean:lower()
+    local oldFirstLower = getFirstNameLower(oldClean)
+    local newFirst = newClean:match("^(%S+)") or newClean
+
+    local matchedPeer = nil
+    local keysToRemove = {}
+    for k, p in pairs(self._peers) do
+        if p then
+            local kLower = type(k) == "string" and k:lower() or ""
+            local pNameLower = type(p.name) == "string" and p.name:lower() or ""
+            local pFullLower = type(p.fullName) == "string" and p.fullName:lower() or ""
+            if kLower == oldLower or pNameLower == oldLower or pFullLower == oldLower
+                or (oldFirstLower ~= "" and oldClean:find("%s") and (pFullLower == oldLower or (pNameLower == oldFirstLower and pFullLower == oldLower))) then
+                matchedPeer = p
+                table.insert(keysToRemove, k)
+            end
+        end
+    end
+
+    if not matchedPeer then
+        return
+    end
+
+    -- Também remove quaisquer outras chaves que apontavam para o mesmo objeto peerData
+    for k, p in pairs(self._peers) do
+        if p == matchedPeer then
+            self._peers[k] = nil
+        end
+    end
+    for _, k in ipairs(keysToRemove) do
+        self._peers[k] = nil
+    end
+
+    matchedPeer.name = newClean
+    matchedPeer.fullName = newClean
+    matchedPeer.displayName = newClean
+    matchedPeer.senderUnit = newFirst
+
+    self._peers[newClean] = matchedPeer
+    if newFirst ~= "" and newFirst ~= newClean then
+        self._peers[newFirst] = matchedPeer
+    end
+
+    self:notifyListeners("PEER_LIST_CHANGED")
+end
+
 --- ObtÃ©m o nome completo (nome e sobrenome) do jogador local
 ---@return string
 function LocationService:getLocalPlayerFullName()
+    local liveRaw = UnitName and UnitName("player")
+    if liveRaw and liveRaw ~= "" then
+        local liveClean = (liveRaw:match("^[^-]+") or liveRaw):match("^%s*(.-)%s*$") or liveRaw
+        self._myPlayerName = liveClean
+
+        -- Se a API nativa da Blizzard já retorna nome e sobrenome, prevalece sempre sobre qualquer cache/DB
+        if liveClean:find("%s") then
+            self._myFullName = liveClean
+            return liveClean
+        end
+
+        if self._myFullName and self._myFullName ~= "" and isCompatibleFullName(liveClean, self._myFullName) then
+            local clean = (self._myFullName:match("^[^-]+") or self._myFullName):match("^%s*(.-)%s*$") or self._myFullName
+            return clean
+        end
+
+        -- Cache antigo não corresponde mais ao personagem atual (ex: troca de nome): invalida
+        self._myFullName = nil
+
+        local myGUID = UnitGUID and UnitGUID("player")
+        if myGUID and myGUID ~= "" and self._memberService then
+            if self._memberService.getMemberByGuid then
+                local m = self._memberService:getMemberByGuid(myGUID)
+                if m and m:getName() and isCompatibleFullName(liveClean, m:getName()) then
+                    self._myFullName = m:getName()
+                    return self._myFullName
+                end
+            end
+            if self._memberService.resolvePlayerFullName then
+                local res = self._memberService:resolvePlayerFullName()
+                if res and isCompatibleFullName(liveClean, res) then
+                    self._myFullName = res
+                    return self._myFullName
+                end
+            end
+        end
+
+        if _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
+            local res = _G.GM.memberController:resolvePlayerFullName()
+            if res and isCompatibleFullName(liveClean, res) then
+                self._myFullName = res
+                return self._myFullName
+            end
+        end
+
+        return liveClean
+    end
+
     if self._myFullName and self._myFullName ~= "" and self._myFullName:find("%s") then
         local clean = self._myFullName:match("^[^-]+") or self._myFullName
         return clean:match("^%s*(.-)%s*$") or clean
     end
 
-    local myGUID = UnitGUID and UnitGUID("player")
-    if myGUID and myGUID ~= "" and self._memberService then
-        if self._memberService.getMemberByGuid then
-            local m = self._memberService:getMemberByGuid(myGUID)
-            if m and m:getName() and m:getName() ~= "" and m:getName():find("%s") then
-                self._myFullName = m:getName()
-                return self._myFullName
-            end
-        end
-        if self._memberService.resolvePlayerFullName then
-            local res = self._memberService:resolvePlayerFullName()
-            if res and res ~= "" and res:find("%s") then
-                self._myFullName = res
-                return self._myFullName
-            end
-        end
-    end
-
-    if _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-        local res = _G.GM.memberController:resolvePlayerFullName()
-        if res and res ~= "" and res:find("%s") then
-            self._myFullName = res
-            return self._myFullName
-        end
-    end
-
-    local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
-    return myName
+    return self._myPlayerName or ""
 end
 
 --- Solicita que todos os outros membros conectados reportem imediatamente suas posições
@@ -610,20 +714,27 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
         local now = GetTime and GetTime() or 0
         local clock = time and time() or 0
 
-        -- ValidaÃ§Ã£o rigorosa de Nome e Sobrenome para definir quem Ã© o personagem
+        -- ValidaÃ§Ã£o rigorosa de Nome e Sobrenome contra o sender oficial da Blizzard
+        -- Evita que um payload desatualizado (nome antigo em cache no remetente) sobrescreva um personagem renomeado.
         local resolvedFullName = nil
-        if rawFullName and not isSecretValue(rawFullName) and rawFullName ~= "" then
-            local cleanRaw = rawFullName:match("^[^-]+") or rawFullName
-            cleanRaw = cleanRaw:match("^%s*(.-)%s*$") or cleanRaw
-            if cleanRaw:find("%s") then
-                resolvedFullName = cleanRaw
+        if senderClean:find("%s") then
+            -- O servidor Blizzard já entregou nome e sobrenome atualizados no sender
+            resolvedFullName = senderClean
+        else
+            -- 1. Prioriza o nome completo atual do roster/repositório local quando não-ambíguo e compatível com senderClean
+            if self._memberService and self._memberService.resolveFullName then
+                local resolved = self._memberService:resolveFullName(senderClean)
+                if resolved and isCompatibleFullName(senderClean, resolved) then
+                    resolvedFullName = resolved
+                end
             end
-        end
-
-        if not resolvedFullName and self._memberService and self._memberService.resolveFullName then
-            local resolved = self._memberService:resolveFullName(senderClean)
-            if resolved and resolved ~= "" and resolved:find("%s") then
-                resolvedFullName = resolved
+            -- 2. Fallback (ex: homônimos com mesmo primeiro nome ou membro ainda fora do cache): usa rawFullName
+            --    SOMENTE se o primeiro nome coincidir com o senderClean atual vindo da Blizzard
+            if not resolvedFullName and rawFullName and not isSecretValue(rawFullName) and rawFullName ~= "" then
+                local cleanRaw = (rawFullName:match("^[^-]+") or rawFullName):match("^%s*(.-)%s*$") or ""
+                if isCompatibleFullName(senderClean, cleanRaw) then
+                    resolvedFullName = cleanRaw
+                end
             end
         end
 
@@ -645,9 +756,21 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
         local isNewPeer = (self._peers[finalName] == nil and self._peers[senderClean] == nil)
         local peerData = self._peers[finalName] or self._peers[senderClean]
+        local nameChanged = false
         if peerData then
+            local prevFullName = peerData.fullName or peerData.name
+            if prevFullName and prevFullName ~= "" and prevFullName ~= finalName then
+                nameChanged = true
+                if self._peers[prevFullName] == peerData and prevFullName ~= senderClean then
+                    self._peers[prevFullName] = nil
+                end
+                if peerData.name and self._peers[peerData.name] == peerData and peerData.name ~= senderClean and peerData.name ~= finalName then
+                    self._peers[peerData.name] = nil
+                end
+            end
             peerData.name = finalName
             peerData.fullName = finalName
+            peerData.displayName = finalName
             peerData.senderUnit = senderClean
             peerData.mapID = mapID
             peerData.zoneName = zoneName
@@ -665,6 +788,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             peerData = {
                 name = finalName,
                 fullName = finalName,
+                displayName = finalName,
                 senderUnit = senderClean,
                 mapID = mapID,
                 zoneName = zoneName,
@@ -684,7 +808,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
         self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
         self:notifyListeners("PEER_UPDATE", finalName, peerData)
-        if isNewPeer then
+        if isNewPeer or nameChanged then
             self:notifyListeners("PEER_LIST_CHANGED")
         end
 
@@ -696,17 +820,29 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
         local y = tonumber(rawY) or 0
         local now = GetTime and GetTime() or 0
         local finalName = senderClean
-        if self._memberService and self._memberService.resolveFullName then
+        if not senderClean:find("%s") and self._memberService and self._memberService.resolveFullName then
             local resolved = self._memberService:resolveFullName(senderClean)
-            if resolved and resolved ~= "" and resolved:find("%s") then
+            if resolved and isCompatibleFullName(senderClean, resolved) then
                 finalName = resolved
             end
         end
         local isNewPeer = (self._peers[finalName] == nil and self._peers[senderClean] == nil)
         local peerData = self._peers[finalName] or self._peers[senderClean]
+        local nameChanged = false
         if peerData then
+            local prevFullName = peerData.fullName or peerData.name
+            if prevFullName and prevFullName ~= "" and prevFullName ~= finalName then
+                nameChanged = true
+                if self._peers[prevFullName] == peerData and prevFullName ~= senderClean then
+                    self._peers[prevFullName] = nil
+                end
+                if peerData.name and self._peers[peerData.name] == peerData and peerData.name ~= senderClean and peerData.name ~= finalName then
+                    self._peers[peerData.name] = nil
+                end
+            end
             peerData.name = finalName
             peerData.fullName = finalName
+            peerData.displayName = finalName
             peerData.senderUnit = senderClean
             peerData.mapID = mapID
             peerData.zoneName = rawZone or "Azeroth"
@@ -724,6 +860,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             peerData = {
                 name = finalName,
                 fullName = finalName,
+                displayName = finalName,
                 senderUnit = senderClean,
                 mapID = mapID,
                 zoneName = rawZone or "Azeroth",
@@ -743,7 +880,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
         self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
         self:notifyListeners("PEER_UPDATE", finalName, peerData)
-        if isNewPeer then
+        if isNewPeer or nameChanged then
             self:notifyListeners("PEER_LIST_CHANGED")
         end
     end

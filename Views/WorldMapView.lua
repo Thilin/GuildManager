@@ -764,49 +764,56 @@ function WorldMapView:updateRealtimePins()
 
     local peers = locService:getPeers() or {}
     local renderedPins = {}
+    local seenPeers = {}
 
     -- 1. Renderiza os pinos de membros remotos que usam o AddOn
     for name, peer in pairs(peers) do
-        local peerFullName = peer.fullName or peer.name or name
-        if not peerFullName:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
-            local resolved = _G.GM.memberService:resolveFullName(peerFullName)
-            if resolved and resolved ~= "" and resolved:find("%s") then
-                peerFullName = resolved
-            end
-        end
-
-        if not (locService and locService.isSelf and locService:isSelf(name, peerFullName)) then
-            if peer.x and peer.y and (peer.x > 0 or peer.y > 0) then
-                local rx, ry = TranslateCoordsToViewMap(peer.mapID, peer.x, peer.y, viewMapID)
-            local pin = self:getOrCreateNamedPin(name, canvas)
-            peer.displayName = peerFullName
-            pin.peerData = peer
-            if pin._gmPinScale ~= currentScale then
-                self:applyPinScale(pin, currentScale)
-            end
-
-            if rx and ry then
-                pin:ClearAllPoints()
-                pin:SetPoint("CENTER", canvas, "TOPLEFT", rx * cw, -ry * ch)
-
-                local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
-                local c = CLASS_COLORS[cls] or { r = 0.2, g = 0.8, b = 1.0, hex = "|cffffffff" }
-
-                pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
-                pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
-
-                ApplyClassIcon(pin.classIcon, cls)
-
-                if pin.arrow.SetRotation then
-                    pcall(pin.arrow.SetRotation, pin.arrow, peer.facing or 0)
+        if peer and not seenPeers[peer] then
+            seenPeers[peer] = true
+            local peerFullName = peer.fullName or peer.name or name
+            if not peerFullName:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
+                local resolved = _G.GM.memberService:resolveFullName(peerFullName)
+                if resolved and resolved ~= "" and resolved:find("%s") then
+                    local resFirst = (resolved:match("^(%S+)") or ""):lower()
+                    if resFirst == peerFullName:lower() then
+                        peerFullName = resolved
+                    end
                 end
-
-                pin.label:SetText(string.format("%s%s|r", c.hex or "|cffffffff", peerFullName))
-                pin:Show()
-                renderedPins[name] = true
-            else
-                pin:Hide()
             end
+
+            if not (locService and locService.isSelf and locService:isSelf(name, peerFullName)) then
+                if peer.x and peer.y and (peer.x > 0 or peer.y > 0) then
+                    local rx, ry = TranslateCoordsToViewMap(peer.mapID, peer.x, peer.y, viewMapID)
+                    local pin = self:getOrCreateNamedPin(peerFullName, canvas)
+                    peer.displayName = peerFullName
+                    pin.peerData = peer
+                    if pin._gmPinScale ~= currentScale then
+                        self:applyPinScale(pin, currentScale)
+                    end
+
+                    if rx and ry then
+                        pin:ClearAllPoints()
+                        pin:SetPoint("CENTER", canvas, "TOPLEFT", rx * cw, -ry * ch)
+
+                        local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
+                        local c = CLASS_COLORS[cls] or { r = 0.2, g = 0.8, b = 1.0, hex = "|cffffffff" }
+
+                        pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
+                        pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
+
+                        ApplyClassIcon(pin.classIcon, cls)
+
+                        if pin.arrow.SetRotation then
+                            pcall(pin.arrow.SetRotation, pin.arrow, peer.facing or 0)
+                        end
+
+                        pin.label:SetText(string.format("%s%s|r", c.hex or "|cffffffff", peerFullName))
+                        pin:Show()
+                        renderedPins[peerFullName] = true
+                    else
+                        pin:Hide()
+                    end
+                end
             end
         end
     end

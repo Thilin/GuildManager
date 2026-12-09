@@ -606,35 +606,50 @@ function WorldMapController:scanCurrentZone()
 
     -- Identificação rigorosa do jogador local por GUID e Nome Completo (nome e sobrenome)
     local myGUID = UnitGUID and UnitGUID("player")
-    local myName = UnitName and UnitName("player") or ""
+    local rawMyName = UnitName and UnitName("player") or ""
+    local myName = (rawMyName:match("^[^-]+") or rawMyName):match("^%s*(.-)%s*$") or ""
+    local myNameLower = myName:lower()
     local myFullName = ""
 
-    if myGUID and myGUID ~= "" and self._memberService then
-        if self._memberService.getMemberByGuid then
-            local mByGuid = self._memberService:getMemberByGuid(myGUID)
-            if mByGuid and mByGuid:getName() and mByGuid:getName() ~= "" and mByGuid:getName():find("%s") then
-                myFullName = mByGuid:getName()
+    local function matchesMyFirstName(candidate)
+        if type(candidate) ~= "string" or candidate == "" or not candidate:find("%s") then
+            return false
+        end
+        if myNameLower == "" then return true end
+        local candFirst = (candidate:match("^(%S+)") or candidate):lower()
+        return candFirst == myNameLower
+    end
+
+    if myName:find("%s") then
+        myFullName = myName
+    else
+        if myGUID and myGUID ~= "" and self._memberService then
+            if self._memberService.getMemberByGuid then
+                local mByGuid = self._memberService:getMemberByGuid(myGUID)
+                if mByGuid and mByGuid:getName() and matchesMyFirstName(mByGuid:getName()) then
+                    myFullName = mByGuid:getName()
+                end
+            end
+            if myFullName == "" and self._memberService.resolvePlayerFullName then
+                local resolved = self._memberService:resolvePlayerFullName()
+                if resolved and matchesMyFirstName(resolved) then
+                    myFullName = resolved
+                end
             end
         end
-        if myFullName == "" and self._memberService.resolvePlayerFullName then
-            local resolved = self._memberService:resolvePlayerFullName()
-            if resolved and resolved ~= "" and resolved:find("%s") then
+
+        if myFullName == "" and _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
+            local resolved = _G.GM.memberController:resolvePlayerFullName()
+            if resolved and matchesMyFirstName(resolved) then
                 myFullName = resolved
             end
         end
-    end
 
-    if myFullName == "" and _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-        local resolved = _G.GM.memberController:resolvePlayerFullName()
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = resolved
-        end
-    end
-
-    if myFullName == "" and self._memberService and self._memberService.resolveFullName then
-        local resolved = self._memberService:resolveFullName(myName)
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = resolved
+        if myFullName == "" and self._memberService and self._memberService.resolveFullName then
+            local resolved = self._memberService:resolveFullName(myName)
+            if resolved and matchesMyFirstName(resolved) then
+                myFullName = resolved
+            end
         end
     end
 
@@ -762,17 +777,27 @@ function WorldMapController:scanCurrentZone()
                 local gClean = gName:match("^[^-]+") or gName
                 gClean = gClean:match("^%s*(.-)%s*$") or gClean
 
-                -- Resolve nome completo com sobrenome via GUID ou repositório
-                if gGuid and gGuid ~= "" and self._memberService and self._memberService.getMemberByGuid then
-                    local gm = self._memberService:getMemberByGuid(gGuid)
-                    if gm and gm:getName() and gm:getName():find("%s") then
-                        gClean = gm:getName()
+                -- Completa sobrenome via GUID/repositório SOMENTE quando o roster veio sem sobrenome
+                -- e o primeiro nome coincide (evita sobrescrever nome recém-alterado pelo membro)
+                if not gClean:find("%s") then
+                    local gCleanFirstLower = gClean:lower()
+                    if gGuid and gGuid ~= "" and self._memberService and self._memberService.getMemberByGuid then
+                        local gm = self._memberService:getMemberByGuid(gGuid)
+                        if gm and gm:getName() and gm:getName():find("%s") then
+                            local gmFirst = (gm:getName():match("^(%S+)") or ""):lower()
+                            if gmFirst == gCleanFirstLower then
+                                gClean = gm:getName()
+                            end
+                        end
                     end
-                end
-                if not gClean:find("%s") and self._memberService and self._memberService.resolveFullName then
-                    local res = self._memberService:resolveFullName(gClean)
-                    if res and res ~= "" and res:find("%s") then
-                        gClean = res
+                    if not gClean:find("%s") and self._memberService and self._memberService.resolveFullName then
+                        local res = self._memberService:resolveFullName(gClean)
+                        if res and res ~= "" and res:find("%s") then
+                            local resFirst = (res:match("^(%S+)") or ""):lower()
+                            if resFirst == gCleanFirstLower then
+                                gClean = res
+                            end
+                        end
                     end
                 end
 
@@ -820,48 +845,55 @@ function WorldMapController:scanCurrentZone()
     -- 3. Membros que usam o AddOn (LocationService peers, incluindo simulações de teste como /gmloc test)
     if self._locationService then
         local peers = self._locationService:getPeers() or {}
+        local seenPeers = {}
         for pName, p in pairs(peers) do
-            local peerFullName = p.fullName or p.name or pName
-            if self._memberService and not peerFullName:find("%s") and self._memberService.resolveFullName then
-                local res = self._memberService:resolveFullName(peerFullName)
-                if res and res ~= "" and res:find("%s") then
-                    peerFullName = res
+            if p and not seenPeers[p] then
+                seenPeers[p] = true
+                local peerFullName = p.fullName or p.name or pName
+                if self._memberService and not peerFullName:find("%s") and self._memberService.resolveFullName then
+                    local res = self._memberService:resolveFullName(peerFullName)
+                    if res and res ~= "" and res:find("%s") then
+                        local resFirst = (res:match("^(%S+)") or ""):lower()
+                        if resFirst == peerFullName:lower() then
+                            peerFullName = res
+                        end
+                    end
                 end
-            end
-            local cleanPName = cleanString(peerFullName)
-            local lowerPName = peerFullName:lower():match("^%s*(.-)%s*$")
-            local pGuid = p.guid
+                local cleanPName = cleanString(peerFullName)
+                local lowerPName = peerFullName:lower():match("^%s*(.-)%s*$")
+                local pGuid = p.guid
 
-            -- Garante que o peer pertença à guilda atual ativa
-            local inRoster = true
-            if activeNames and next(activeNames) ~= nil then
-                inRoster = activeNames[lowerPName] or activeNames[cleanPName] or (p.name and activeNames[p.name:lower()])
-            end
+                -- Garante que o peer pertença à guilda atual ativa
+                local inRoster = true
+                if activeNames and next(activeNames) ~= nil then
+                    inRoster = activeNames[lowerPName] or activeNames[cleanPName] or (p.name and activeNames[p.name:lower()])
+                end
 
-            if inRoster
-                and not isLocalPlayer(peerFullName, pGuid)
-                and not (pGuid and pGuid ~= "" and addedByGuid[pGuid])
-                and not addedByName[lowerPName]
-                and not addedByName[cleanPName]
-                and not (self._locationService.isSelf and self._locationService:isSelf(pName, peerFullName)) then
-                local peerZone = p.zoneName or ""
-                local match = isWorld or self:isZoneMatch(peerZone, currentMapName, currentMapID)
-                if match then
-                    local pData = {
-                        name = peerFullName,
-                        level = p.level or 1,
-                        class = p.classFile or "WARRIOR",
-                        classDisplayName = p.classFile or "Warrior",
-                        rankName = (p.guild and p.guild ~= "") and p.guild or "GPS AddOn",
-                        publicNote = "Sincronizado via GPS AddOn",
-                        officerNote = "",
-                        zone = peerZone,
-                        isOnline = true,
-                        isSelf = false,
-                        isAddonUser = true,
-                    }
-                    table.insert(regionMembers, pData)
-                    registerAddedMember(peerFullName, pGuid)
+                if inRoster
+                    and not isLocalPlayer(peerFullName, pGuid)
+                    and not (pGuid and pGuid ~= "" and addedByGuid[pGuid])
+                    and not addedByName[lowerPName]
+                    and not addedByName[cleanPName]
+                    and not (self._locationService.isSelf and self._locationService:isSelf(pName, peerFullName)) then
+                    local peerZone = p.zoneName or ""
+                    local match = isWorld or self:isZoneMatch(peerZone, currentMapName, currentMapID)
+                    if match then
+                        local pData = {
+                            name = peerFullName,
+                            level = p.level or 1,
+                            class = p.classFile or "WARRIOR",
+                            classDisplayName = p.classFile or "Warrior",
+                            rankName = (p.guild and p.guild ~= "") and p.guild or "GPS AddOn",
+                            publicNote = "Sincronizado via GPS AddOn",
+                            officerNote = "",
+                            zone = peerZone,
+                            isOnline = true,
+                            isSelf = false,
+                            isAddonUser = true,
+                        }
+                        table.insert(regionMembers, pData)
+                        registerAddedMember(peerFullName, pGuid)
+                    end
                 end
             end
         end

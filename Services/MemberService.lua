@@ -337,20 +337,40 @@ function MemberService:resolveFullName(name)
     return clean
 end
 
---- Resolve o nome completo (nome e sobrenome) do jogador local utilizando GUID prioritariamente.
+--- Resolve o nome completo (nome e sobrenome) do jogador local utilizando GUID prioritariamente,
+--- sempre validando contra o nome ao vivo da Blizzard para não retornar nome antigo após renomeação.
 ---@return string
 function MemberService:resolvePlayerFullName()
-    if self._cachedPlayerFullName and self._cachedPlayerFullName:find("%s") then
-        return self._cachedPlayerFullName
+    local myGUID = UnitGUID and UnitGUID("player")
+    local rawMyName = UnitName and UnitName("player") or ""
+    local myName = (rawMyName:match("^[^-]+") or rawMyName):match("^%s*(.-)%s*$") or ""
+    local myNameLower = myName:lower()
+
+    -- Se a Blizzard já retorna nome e sobrenome ao vivo, prevalece sobre qualquer cache/DB
+    if myName ~= "" and myName:find("%s") then
+        self._cachedPlayerFullName = myName
+        return myName
     end
 
-    local myGUID = UnitGUID and UnitGUID("player")
-    local myName = UnitName and UnitName("player") or ""
-    local myNameLower = myName:lower()
+    local function matchesLivePlayer(candidate)
+        if type(candidate) ~= "string" or candidate == "" or not candidate:find("%s") then
+            return false
+        end
+        if myNameLower == "" then
+            return true
+        end
+        local candFirst = (candidate:match("^(%S+)") or candidate):lower()
+        return candFirst == myNameLower
+    end
+
+    if self._cachedPlayerFullName and matchesLivePlayer(self._cachedPlayerFullName) then
+        return self._cachedPlayerFullName
+    end
+    self._cachedPlayerFullName = nil
 
     if myGUID and myGUID ~= "" then
         local m = self:getMemberByGuid(myGUID)
-        if m and m:getName() and m:getName() ~= "" and m:getName():find("%s") then
+        if m and m:getName() and matchesLivePlayer(m:getName()) then
             self._cachedPlayerFullName = m:getName()
             return m:getName()
         end
@@ -360,8 +380,7 @@ function MemberService:resolvePlayerFullName()
                 for i = 1, num do
                     local gName, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, guid = GetGuildRosterInfo(i)
                     if gName then
-                        local clean = gName:match("^[^-]+") or gName
-                        clean = clean:match("^%s*(.-)%s*$") or clean
+                        local clean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gName
                         if clean ~= "" and clean:find("%s") then
                             if guid and guid == myGUID then
                                 self._cachedPlayerFullName = clean
@@ -380,10 +399,11 @@ function MemberService:resolvePlayerFullName()
     end
 
     local resolved = self:resolveFullName(myName)
-    if resolved and resolved:find("%s") then
+    if resolved and matchesLivePlayer(resolved) then
         self._cachedPlayerFullName = resolved
+        return resolved
     end
-    return resolved
+    return myName
 end
 
 --- Resolve o nome completo (nome e sobrenome) de um recrutador buscando no repositório.
@@ -474,6 +494,11 @@ function MemberService:renameMember(member, oldName, newName)
                 end
             end
         end
+    end
+
+    -- Atualiza também eventuais peers ativos no GPS (LocationService) para não exibir o nome antigo no mapa/minimapa
+    if _G.GM and _G.GM.locationService and _G.GM.locationService.renamePeer then
+        _G.GM.locationService:renamePeer(oldName, newName)
     end
 
     -- Se for o jogador local, invalida o cache de nome completo

@@ -1109,18 +1109,24 @@ function MinimapPinManager:updatePins()
 
     local peers = locService:getPeers() or {}
     local renderedPins = {}
+    local seenPeers = {}
 
     for name, peer in pairs(peers) do
-        local peerFullName = peer.fullName or peer.name or name
-        if not peerFullName:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
-            local resolved = _G.GM.memberService:resolveFullName(peerFullName)
-            if resolved and resolved ~= "" and resolved:find("%s") then
-                peerFullName = resolved
+        if peer and not seenPeers[peer] then
+            seenPeers[peer] = true
+            local peerFullName = peer.fullName or peer.name or name
+            if not peerFullName:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
+                local resolved = _G.GM.memberService:resolveFullName(peerFullName)
+                if resolved and resolved ~= "" and resolved:find("%s") then
+                    local resFirst = (resolved:match("^(%S+)") or ""):lower()
+                    if resFirst == peerFullName:lower() then
+                        peerFullName = resolved
+                    end
+                end
             end
-        end
 
-        local isSelf = locService.isSelf and locService:isSelf(name, peerFullName)
-        if not isSelf and peer.mapID and peer.x and peer.y then
+            local isSelf = locService.isSelf and locService:isSelf(name, peerFullName)
+            if not isSelf and peer.mapID and peer.x and peer.y then
             peer.displayName = peerFullName
 
             -- Enriquece com dados do membro se disponíveis
@@ -1214,7 +1220,7 @@ function MinimapPinManager:updatePins()
                     end
 
                     if canRender then
-                        local pin = self:getOrCreatePin(name)
+                        local pin = self:getOrCreatePin(peerFullName)
                         pin.peerData = peer
                         pin.peerDistYards = distYards
                         pin.onEdge = onEdge
@@ -1246,10 +1252,11 @@ function MinimapPinManager:updatePins()
 
                         pin:SetAlpha(onEdge and 0.88 or 1.0)
                         pin:Show()
-                        renderedPins[name] = true
+                        renderedPins[peerFullName] = true
                     end
                 end
             end
+        end
         end
     end
 
