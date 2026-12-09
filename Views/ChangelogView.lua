@@ -49,6 +49,94 @@ end
 
 --- Dados do Changelog por versão do addon (com suporte multilíngue ptBR e enUS).
 local CHANGELOG_DATA = {
+    ["1.2.6"] = {
+        ptBR = {
+            title = "Guild Manager Forever v1.2.6",
+            date = "09/12/2026",
+            dateFmt = "Data da atualização: %s",
+            sections = {
+                {
+                    category = "GRUPOS & PROCURANDO GRUPO (LFG)",
+                    color = "|cffff9900",
+                    items = {
+                        "Sincronização de Grupos corrigida.",
+                        "Usabilidade e controles: edição e renovação de cards LFG, indicador Online/Offline nos cards LFG e grupos, e popups de confirmação ao entrar em party/raide (para remover cards LFG ativos ou adicionar colegas ao grupo do addon).",
+                        "Permissões e correções: edição de grupos restrita exclusivamente ao líder atual do grupo; corrigidos edição do Tipo de grupo, convite no WoW para jogadores com sobrenome e colisão de nomes iguais.",
+                    }
+                },
+                {
+                    category = "MEMBROS & RECRUTAMENTO",
+                    color = "|cff9b59b6",
+                    items = {
+                        "Suporte a troca de nome de personagem: personagens renomeados agora sobrescrevem automaticamente o nome anterior e atualizam referências de Alts e Recrutador.",
+                        "Atualização de data de entrada em retornos: membros que retornam à guilda sempre têm a data de entrada atualizada para a data atual do retorno.",
+                        "Recrutador atual preciso: corrigido o rastreamento de convites (incluindo recrutadores com sobrenome e ordenação do Log de Eventos da Guilda da Blizzard) para que membros re-recrutados mostrem sempre o recrutador real atual.",
+                    }
+                },
+                {
+                    category = "CONFIGURAÇÕES",
+                    color = "|cff1abc9c",
+                    items = {
+                        "Persistência confiável: corrigido o problema que fazia configurações salvas se perderem no login ou /reload ou serem resetadas à força (log de sync no chat, pinos no minimapa/mapa mundial, dias de promoção por cargo), com migração automática das configurações anteriores.",
+                    }
+                },
+                {
+                    category = "PERFORMANCE & ESTABILIDADE",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Impedido o acúmulo de hooks no MemberController entre telas de loading.",
+                        "Intervalo (throttle) do scanRoster aumentado para 15s com pausa em combate e consolidação automática de partições duplicadas de guilda entre reinos/clusters.",
+                        "Corrigidos erros de scroll (SecureScrollTemplates) nas telas de Auditoria, Agenda, Profissões e Menções, além de pools reutilizáveis de frames nas listas de Grupos e LFG.",
+                    }
+                }
+            },
+            disclaimerTitle = "AVISO",
+            disclaimer = "Obrigado por reportar bugs e ajudar a melhorar o Guild Manager Forever!\n\nQualquer bug report ou sugestão, você pode me encontrar no Discord: |cffffd200thillin_|r",
+        },
+        enUS = {
+            title = "Guild Manager Forever v1.2.6",
+            date = "12/09/2026",
+            dateFmt = "Update date: %s",
+            sections = {
+                {
+                    category = "GROUPS & LOOKING FOR GROUP (LFG)",
+                    color = "|cffff9900",
+                    items = {
+                        "Group Sync was fixed.",
+                        "Usability & controls: edit/renew LFG cards, Online/Offline indicators on LFG cards and groups, and confirmation popups when joining an in-game party/raid (to remove active LFG cards or add guildmates to your addon group).",
+                        "Permissions & fixes: group editing restricted strictly to the current group leader; fixed editing Group Type, inviting players with surnames in WoW, and first-name collision bugs.",
+                    }
+                },
+                {
+                    category = "MEMBERS & RECRUITMENT",
+                    color = "|cff9b59b6",
+                    items = {
+                        "Character rename support: renamed characters now automatically overwrite their previous name and update Alt and Recruiter references.",
+                        "Rejoin date update: returning members always have their join date updated to the current return date.",
+                        "Accurate current recruiter: fixed invite tracking (including recruiters with surnames and Blizzard Guild Event Log ordering) so re-recruited members always show their actual current recruiter.",
+                    }
+                },
+                {
+                    category = "SETTINGS",
+                    color = "|cff1abc9c",
+                    items = {
+                        "Reliable persistence: fixed settings being lost on cold login / /reload or forcefully reset (sync chat log, minimap/world map pins, rank promotion days), with automatic migration of previously saved settings.",
+                    }
+                },
+                {
+                    category = "PERFORMANCE & STABILITY",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Prevented MemberController hooks from stacking across loading screens.",
+                        "Increased scanRoster throttle to 15s with combat deferral and added automatic consolidation for duplicate realm/cluster guild partitions.",
+                        "Fixed SecureScrollTemplates scroll errors in Audit, Agenda, Professions, and Mentions views, and added reusable frame pools for Groups and LFG lists.",
+                    }
+                }
+            },
+            disclaimerTitle = "NOTE",
+            disclaimer = "Thank you for reporting bugs and helping improve Guild Manager Forever!\n\nFor bug reports or suggestions, find me on Discord: |cffffd200thillin_|r",
+        }
+    },
     ["1.2.5"] = {
         ptBR = {
             title = "Guild Manager Forever v1.2.5",
@@ -297,9 +385,9 @@ local function getAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" or ver:find("@") then
-        ver = "1.2.5"
+        ver = "1.2.6"
     end
-    return ver:match("^%s*(.-)%s*$") or "1.2.5"
+    return ver:match("^%s*(.-)%s*$") or "1.2.6"
 end
 
 --- Construtor da View do Changelog.
@@ -494,9 +582,9 @@ end
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
-    local targetVersion = version or self._version or "1.2.5"
+    local targetVersion = version or self._version or "1.2.6"
     local locale = getCurrentLocale()
-    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
+    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
 
     -- Remove widgets antigos do scrollChild
