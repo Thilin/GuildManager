@@ -188,6 +188,22 @@ function GroupController:initHooks()
         end)
     end
 
+    -- Callback de edição/renovação de card de Procurando Grupo (LFG)
+    if self._groupView.setOnUpdateLFGCardCallback then
+        self._groupView:setOnUpdateLFGCardCallback(function(cardId, groupType, timeStr, descStr)
+            if not self._groupService or not self._groupService.updateLFGCard then
+                return false, "Serviço de grupos indisponível."
+            end
+            local myFullName = self:resolvePlayerFullName()
+            local card, err = self._groupService:updateLFGCard(cardId, groupType, timeStr, descStr, myFullName, true)
+            if card then
+                pcall(function() self:refreshGroups() end)
+                return true, nil
+            end
+            return false, err
+        end)
+    end
+
     -- Callback de exclusão de card de Procurando Grupo (LFG)
     if self._groupView.setOnDeleteLFGCardCallback then
         self._groupView:setOnDeleteLFGCardCallback(function(cardId)
@@ -301,6 +317,11 @@ function GroupController:show()
 
     if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.clearGroupNotifications then
         _G.GM.minimapButton:clearGroupNotifications()
+    end
+
+    -- Solicita cards LFG atualizados de colegas online (pedido leve com cooldown de 60s)
+    if _G.GM and _G.GM.syncService and _G.GM.syncService.requestLFGSync then
+        pcall(function() _G.GM.syncService:requestLFGSync() end)
     end
 
     self:refreshGroups()

@@ -4,14 +4,31 @@
 ---@field private _time string @Horário previsto / disponibilidade
 ---@field private _description string @Descrição do card
 ---@field private _creator string @Nome completo do personagem criador (fixo e não editável)
+---@field private _creatorGuid string @GUID do personagem criador (opcional)
 ---@field private _creatorClass string @Token da classe do criador
 ---@field private _creatorLevel number @Nível do criador
----@field private _createdAt number @Timestamp de criação
+---@field private _createdAt number @Timestamp do servidor de criação/renovação
+---@field private _updatedAt number @Timestamp do servidor da última atualização
 LFGCard = {}
 LFGCard.__index = LFGCard
 
 --- Duração padrão de validade de um card de LFG: 72 horas (em segundos)
 local LFG_CARD_LIFETIME = 72 * 3600 -- 259200 segundos
+
+local function getServerNow()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
 
 --- Construtor da entidade LFGCard.
 ---@param data table|nil
@@ -19,15 +36,18 @@ local LFG_CARD_LIFETIME = 72 * 3600 -- 259200 segundos
 function LFGCard:new(data)
     local instance = setmetatable({}, self)
     data = data or {}
+    local now = getServerNow()
 
-    instance._id = data.id or (string.format("lfg_%d_%d", time(), math.random(1000, 9999)))
+    instance._id = data.id or (string.format("lfg_%d_%d", now, math.random(1000, 9999)))
     instance._type = data.type or (GroupType and GroupType.DUNGEON) or "DUNGEON"
     instance._time = data.time or ""
     instance._description = data.description or ""
     instance._creator = data.creator or ""
+    instance._creatorGuid = data.creatorGuid or ""
     instance._creatorClass = data.creatorClass or ""
     instance._creatorLevel = tonumber(data.creatorLevel) or 1
-    instance._createdAt = tonumber(data.createdAt) or time()
+    instance._createdAt = tonumber(data.createdAt) or now
+    instance._updatedAt = tonumber(data.updatedAt) or instance._createdAt
 
     return instance
 end
@@ -76,6 +96,14 @@ function LFGCard:setCreator(c)
     self._creator = c or ""
 end
 
+function LFGCard:getCreatorGuid()
+    return self._creatorGuid or ""
+end
+
+function LFGCard:setCreatorGuid(g)
+    self._creatorGuid = g or ""
+end
+
 function LFGCard:getCreatorClass()
     return self._creatorClass
 end
@@ -97,14 +125,22 @@ function LFGCard:getCreatedAt()
 end
 
 function LFGCard:setCreatedAt(ts)
-    self._createdAt = tonumber(ts) or time()
+    self._createdAt = tonumber(ts) or getServerNow()
 end
 
---- Verifica se o card expirou após 72 horas da criação.
+function LFGCard:getUpdatedAt()
+    return self._updatedAt or self._createdAt or 0
+end
+
+function LFGCard:setUpdatedAt(ts)
+    self._updatedAt = tonumber(ts) or getServerNow()
+end
+
+--- Verifica se o card expirou após 72 horas da criação/renovação.
 ---@param currentTime number|nil
 ---@return boolean
 function LFGCard:isExpired(currentTime)
-    local now = currentTime or (time and time()) or 0
+    local now = currentTime or getServerNow()
     local created = self._createdAt or 0
     return (now - created) >= LFG_CARD_LIFETIME
 end
@@ -113,9 +149,9 @@ end
 ---@param currentTime number|nil
 ---@return number
 function LFGCard:getRemainingTime(currentTime)
-    local now = currentTime or (time and time()) or 0
+    local now = currentTime or getServerNow()
     local created = self._createdAt or 0
-    local elapsed = now - created
+    local elapsed = math.max(0, now - created)
     local remaining = LFG_CARD_LIFETIME - elapsed
     return math.max(0, remaining)
 end
@@ -146,9 +182,14 @@ function LFGCard:getRemainingTimeString(currentTime)
 end
 
 --- Verifica se o jogador informado é o criador deste card.
+--- Evita colisão entre jogadores que compartilham o mesmo primeiro nome mas possuem sobrenomes diferentes.
 ---@param playerName string|nil
+---@param playerGuid string|nil
 ---@return boolean
-function LFGCard:isCreator(playerName)
+function LFGCard:isCreator(playerName, playerGuid)
+    if playerGuid and playerGuid ~= "" and self._creatorGuid and self._creatorGuid ~= "" then
+        return playerGuid == self._creatorGuid
+    end
     if not playerName or playerName == "" or not self._creator or self._creator == "" then
         return false
     end
@@ -163,18 +204,28 @@ function LFGCard:isCreator(playerName)
 
     if pNorm == cNorm then return true end
 
-    local pFirst = pNorm:match("^(%S+)") or pNorm
-    local cFirst = cNorm:match("^(%S+)") or cNorm
-    if pFirst == cFirst then return true end
-
+    local pResolved = pNorm
+    local cResolved = cNorm
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
         local pRes = norm(_G.GM.memberService:resolveFullName(playerName) or "")
         local cRes = norm(_G.GM.memberService:resolveFullName(self._creator) or "")
-        if pRes ~= "" and (pRes == cNorm or pRes == cRes) then return true end
-        if cRes ~= "" and (cRes == pNorm or cRes == pRes) then return true end
+        if pRes ~= "" then pResolved = pRes end
+        if cRes ~= "" then cResolved = cRes end
+        if pResolved == cResolved or pResolved == cNorm or cResolved == pNorm then
+            return true
+        end
     end
 
-    return false
+    -- Se ambos possuem sobrenome após resolução e são diferentes, NÃO são a mesma pessoa!
+    local pHasSurname = pResolved:find("%s") ~= nil
+    local cHasSurname = cResolved:find("%s") ~= nil
+    if pHasSurname and cHasSurname then
+        return false
+    end
+
+    local pFirst = pResolved:match("^(%S+)") or pResolved
+    local cFirst = cResolved:match("^(%S+)") or cResolved
+    return pFirst == cFirst
 end
 
 --- Serializa a entidade para armazenamento em tabela.
@@ -186,9 +237,11 @@ function LFGCard:serialize()
         time = self._time,
         description = self._description,
         creator = self._creator,
+        creatorGuid = self._creatorGuid or "",
         creatorClass = self._creatorClass,
         creatorLevel = self._creatorLevel,
         createdAt = self._createdAt,
+        updatedAt = self._updatedAt or self._createdAt,
     }
 end
 

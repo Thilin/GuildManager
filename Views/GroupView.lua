@@ -206,7 +206,11 @@ function GroupView:new()
     instance._onInviteGroupCallback = nil
     instance._onUpdateGroupDetailsCallback = nil
     instance._onCreateLFGCardCallback = nil
+    instance._onUpdateLFGCardCallback = nil
     instance._onDeleteLFGCardCallback = nil
+    instance._editingLFGCardId = nil
+    instance._lfgCardPool = {}
+    instance._guildMembersByLower = {}
 
     -- Modais
     instance._createGroupModal = nil
@@ -230,6 +234,7 @@ function GroupView:setOnSetRoleCallback(cb) self._onSetRoleCallback = cb end
 function GroupView:setOnInviteGroupCallback(cb) self._onInviteGroupCallback = cb end
 function GroupView:setOnUpdateGroupDetailsCallback(cb) self._onUpdateGroupDetailsCallback = cb end
 function GroupView:setOnCreateLFGCardCallback(cb) self._onCreateLFGCardCallback = cb end
+function GroupView:setOnUpdateLFGCardCallback(cb) self._onUpdateLFGCardCallback = cb end
 function GroupView:setOnDeleteLFGCardCallback(cb) self._onDeleteLFGCardCallback = cb end
 
 function GroupView:getFrame() return self._frame end
@@ -267,6 +272,29 @@ end
 
 function GroupView:setGuildMembers(members)
     self._guildMembers = members or {}
+    self._guildMembersByLower = {}
+    for _, m in ipairs(self._guildMembers) do
+        local mName = m and m.getName and m:getName() or ""
+        if mName ~= "" then
+            local mClean = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$") or mName
+            self._guildMembersByLower[mClean:lower()] = m
+        end
+    end
+end
+
+--- Verifica se um membro está online no cache atual do roster da guilda.
+---@param name string
+---@param isSelf boolean|nil
+---@return boolean
+function GroupView:isMemberOnline(name, isSelf)
+    if isSelf then return true end
+    if not name or name == "" then return false end
+    local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
+    local m = (self._guildMembersByLower and self._guildMembersByLower[clean:lower()]) or self:findGuildMember(name)
+    if m and m.isOnline then
+        return m:isOnline() == true
+    end
+    return false
 end
 
 function GroupView:setGroups(groups)
@@ -738,19 +766,91 @@ function GroupView:updateFilterButtons()
     end
 end
 
---- Renderiza a lista de cards de LFG no mural.
+--- Cria (ou reutiliza do pool) um frame de card de LFG para evitar vazamento de memória ao re-renderizar.
+---@param index number
+---@return table
+function GroupView:_acquireLFGCardFrame(index)
+    self._lfgCardPool = self._lfgCardPool or {}
+    local existing = self._lfgCardPool[index]
+    if existing then
+        return existing
+    end
+
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local cardFrame = CreateFrame("Frame", nil, self._lfgContentFrame, template)
+    cardFrame:SetSize(360, 92)
+    cardFrame:SetFrameLevel(self._lfgContentFrame:GetFrameLevel() + 2)
+
+    -- Ícone da Classe
+    local classIcon = cardFrame:CreateTexture(nil, "ARTWORK")
+    classIcon:SetSize(32, 32)
+    classIcon:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 8, -8)
+    classIcon:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
+    cardFrame.classIcon = classIcon
+
+    -- Nome do Criador + Nível + Status Online/Offline
+    local creatorNameText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    creatorNameText:SetPoint("TOPLEFT", classIcon, "TOPRIGHT", 6, 0)
+    creatorNameText:SetPoint("RIGHT", cardFrame, "RIGHT", -78, 0)
+    creatorNameText:SetJustifyH("LEFT")
+    cardFrame.creatorNameText = creatorNameText
+
+    -- Tipo de Grupo Procurado (Badge) & Expiração em 72h
+    local typeBadge = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    typeBadge:SetPoint("TOPLEFT", creatorNameText, "BOTTOMLEFT", 0, -2)
+    cardFrame.typeBadge = typeBadge
+
+    -- Horário previsto
+    local timeText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    timeText:SetPoint("TOPLEFT", typeBadge, "BOTTOMLEFT", 0, -2)
+    timeText:SetPoint("RIGHT", cardFrame, "RIGHT", -78, 0)
+    timeText:SetJustifyH("LEFT")
+    cardFrame.timeText = timeText
+
+    -- Descrição do Card (parte inferior)
+    local descText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    descText:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 8, -50)
+    descText:SetPoint("BOTTOMRIGHT", cardFrame, "BOTTOMRIGHT", -8, 6)
+    descText:SetJustifyH("LEFT")
+    descText:SetJustifyV("TOP")
+    descText:SetWordWrap(true)
+    cardFrame.descText = descText
+
+    -- Botões de dono/líder: Editar e Excluir
+    local editBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
+    editBtn:SetSize(66, 18)
+    editBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -6)
+    cardFrame.editBtn = editBtn
+
+    local delBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
+    delBtn:SetSize(66, 18)
+    delBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -26)
+    cardFrame.delBtn = delBtn
+
+    -- Botões de terceiros: Sussurrar e Convidar
+    local whisperBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
+    whisperBtn:SetSize(66, 18)
+    whisperBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -6)
+    cardFrame.whisperBtn = whisperBtn
+
+    local inviteBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
+    inviteBtn:SetSize(66, 18)
+    inviteBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -26)
+    cardFrame.inviteBtn = inviteBtn
+
+    self._lfgCardPool[index] = cardFrame
+    return cardFrame
+end
+
+--- Renderiza a lista de cards de LFG no mural (reutilizando pool de frames sem vazamento de memória).
 function GroupView:renderLFGDashboard()
     if not self._lfgContentFrame then return end
 
-    -- Limpa cards anteriores
-    if self._lfgCardFrames then
-        for _, f in ipairs(self._lfgCardFrames) do
-            f:Hide()
-        end
-    end
+    self._lfgCardPool = self._lfgCardPool or {}
     self._lfgCardFrames = {}
 
     local myFullName = self:getPlayerFullName()
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
     local myNameNorm = (myFullName:match("^[^-]+") or myFullName):match("^%s*(.-)%s*$"):lower()
 
     local cards = self._lfgCards or {}
@@ -784,6 +884,9 @@ function GroupView:renderLFGDashboard()
     end
 
     if #filtered == 0 then
+        for _, f in ipairs(self._lfgCardPool) do
+            f:Hide()
+        end
         self._lfgEmptyText:Show()
         self._lfgContentFrame:SetHeight(10)
         return
@@ -791,15 +894,16 @@ function GroupView:renderLFGDashboard()
         self._lfgEmptyText:Hide()
     end
 
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local cardWidth = 360
     local cardHeight = 92
     local cardGapX = 10
     local cardGapY = 8
     local colCount = 2
+    local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
+    local isGuildLeader = (IsGuildLeader and IsGuildLeader()) or false
 
     for i, card in ipairs(filtered) do
-        local okCard = pcall(function()
+        pcall(function()
             local col = (i - 1) % colCount
             local row = math.floor((i - 1) / colCount)
             local xOffset = col * (cardWidth + cardGapX)
@@ -815,12 +919,12 @@ function GroupView:renderLFGDashboard()
             local cLevel = (card.getCreatorLevel and card:getCreatorLevel()) or card.creatorLevel or 1
             local cClassRaw = (card.getCreatorClass and card:getCreatorClass()) or card.creatorClass or ""
             local cClass = self:resolveMemberClass(creator, cClassRaw)
-            local isMyCard = (card.isCreator and card:isCreator(myFullName)) or (creator:lower() == myNameNorm)
+            local isMyCard = (card.isCreator and card:isCreator(myFullName, myGuid)) or (creator:lower() == myNameNorm)
+            local isOnline = self:isMemberOnline(creator, isMyCard)
 
-            local cardFrame = CreateFrame("Frame", nil, self._lfgContentFrame, template)
-            cardFrame:SetSize(cardWidth, cardHeight)
+            local cardFrame = self:_acquireLFGCardFrame(i)
+            cardFrame:ClearAllPoints()
             cardFrame:SetPoint("TOPLEFT", self._lfgContentFrame, "TOPLEFT", xOffset, -yOffset)
-            cardFrame:SetFrameLevel(self._lfgContentFrame:GetFrameLevel() + 2)
 
             if cardFrame.SetBackdrop then
                 cardFrame:SetBackdrop(SUB_CONTAINER_BACKDROP)
@@ -833,82 +937,62 @@ function GroupView:renderLFGDashboard()
                 end
             end
 
-            -- Ícone da Classe
-            local classIcon = cardFrame:CreateTexture(nil, "ARTWORK")
-            classIcon:SetSize(32, 32)
-            classIcon:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 8, -8)
-            classIcon:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
             local coords = CLASS_ICON_COORDS[cClass] or { 0, 0.25, 0, 0.25 }
-            classIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+            cardFrame.classIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
 
-            local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
-
-            -- Nome do Criador (validando nome e sobrenome) + Nível
-            local creatorNameText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            creatorNameText:SetPoint("TOPLEFT", classIcon, "TOPRIGHT", 6, 0)
-            creatorNameText:SetPoint("RIGHT", cardFrame, "RIGHT", -78, 0)
-            creatorNameText:SetJustifyH("LEFT")
+            local onlineDot = isOnline and "|cff00ff00●|r " or "|cff777777●|r "
             local coloredName = getColoredMemberName(creator, cClass)
             local myTag = isMyCard and (curL["LFG_MY_TAG"] or " |cffffd200[Meu]|r") or ""
             local lvlFmt = curL["LEVEL_ABBR_FMT"] or "(Nv %d)"
-            creatorNameText:SetText(coloredName .. " " .. string.format("|cffaaaaaa" .. lvlFmt .. "|r", cLevel) .. myTag)
+            cardFrame.creatorNameText:SetText(onlineDot .. coloredName .. " " .. string.format("|cffaaaaaa" .. lvlFmt .. "|r", cLevel) .. myTag)
 
-            -- Tipo de Grupo Procurado (Badge) & Expiração em 72h
             local remStr = (card.getRemainingTimeString and card:getRemainingTimeString()) or "72h"
-            local typeBadge = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            typeBadge:SetPoint("TOPLEFT", creatorNameText, "BOTTOMLEFT", 0, -2)
-            typeBadge:SetText((typeDef.color or "|cffffffff") .. "[" .. (typeDef.label or "Geral") .. "]|r  |cff888888⏳|r |cffffd200" .. remStr .. "|r")
+            local statusLabel = isOnline and ("|cff00ff00" .. (curL["LFG_STATUS_ONLINE"] or "Online") .. "|r") or ("|cff888888" .. (curL["LFG_STATUS_OFFLINE"] or "Offline") .. "|r")
+            cardFrame.typeBadge:SetText((typeDef.color or "|cffffffff") .. "[" .. (typeDef.label or "Geral") .. "]|r  " .. statusLabel .. "  |cff888888⏳|r |cffffd200" .. remStr .. "|r")
 
-            -- Horário previsto
-            local timeText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            timeText:SetPoint("TOPLEFT", typeBadge, "BOTTOMLEFT", 0, -2)
-            timeText:SetPoint("RIGHT", cardFrame, "RIGHT", -78, 0)
-            timeText:SetJustifyH("LEFT")
             local tbdText = curL["LFG_TBD"] or "A combinar"
-            timeText:SetText("|cffffff00⏰|r " .. (cTime ~= "" and cTime or tbdText))
+            cardFrame.timeText:SetText("|cffffff00⏰|r " .. (cTime ~= "" and cTime or tbdText))
 
-            -- Descrição do Card (ocupa a parte inferior do card)
-            local descText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            descText:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 8, -50)
-            descText:SetPoint("BOTTOMRIGHT", cardFrame, "BOTTOMRIGHT", -8, 6)
-            descText:SetJustifyH("LEFT")
-            descText:SetJustifyV("TOP")
-            descText:SetWordWrap(true)
             if cDesc and cDesc ~= "" then
-                descText:SetText("|cffcccccc💬 " .. cDesc .. "|r")
+                cardFrame.descText:SetText("|cffcccccc💬 " .. cDesc .. "|r")
             else
-                descText:SetText(curL["LFG_NO_DESC"] or "|cff666666💬 Sem descrição adicional.|r")
+                cardFrame.descText:SetText(curL["LFG_NO_DESC"] or "|cff666666💬 Sem descrição adicional.|r")
             end
 
             -- Ações à Direita
-            if isMyCard or (IsGuildLeader and IsGuildLeader()) then
-                local delBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
-                delBtn:SetSize(68, 22)
-                delBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -8)
-                delBtn:SetText(curL["LFG_BTN_DELETE"] or "Excluir")
-                delBtn:SetScript("OnClick", function()
+            if isMyCard or isGuildLeader then
+                cardFrame.whisperBtn:Hide()
+                cardFrame.inviteBtn:Hide()
+
+                cardFrame.editBtn:SetText(curL["LFG_BTN_EDIT"] or "Editar")
+                cardFrame.editBtn:SetScript("OnClick", function()
+                    self:openCreateLFGModal(card)
+                end)
+                cardFrame.editBtn:Show()
+
+                cardFrame.delBtn:SetText(curL["LFG_BTN_DELETE"] or "Excluir")
+                cardFrame.delBtn:SetScript("OnClick", function()
                     if self._onDeleteLFGCardCallback then
                         self._onDeleteLFGCardCallback(cardId)
                     end
                 end)
+                cardFrame.delBtn:Show()
             else
-                local whisperBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
-                whisperBtn:SetSize(66, 18)
-                whisperBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -6)
-                whisperBtn:SetText(curL["LFG_BTN_WHISPER"] or "Sussurrar")
-                whisperBtn:SetScript("OnClick", function()
+                cardFrame.editBtn:Hide()
+                cardFrame.delBtn:Hide()
+
+                cardFrame.whisperBtn:SetText(curL["LFG_BTN_WHISPER"] or "Sussurrar")
+                cardFrame.whisperBtn:SetScript("OnClick", function()
                     local cleanTarget = creator:match("^[^-]+") or creator
                     cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
                     if ChatFrame_OpenChat then
                         ChatFrame_OpenChat("/w " .. cleanTarget .. " ")
                     end
                 end)
+                cardFrame.whisperBtn:Show()
 
-                local inviteBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
-                inviteBtn:SetSize(66, 18)
-                inviteBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -26)
-                inviteBtn:SetText(curL["LFG_BTN_INVITE"] or "Convidar")
-                inviteBtn:SetScript("OnClick", function()
+                cardFrame.inviteBtn:SetText(curL["LFG_BTN_INVITE"] or "Convidar")
+                cardFrame.inviteBtn:SetScript("OnClick", function()
                     local cleanTarget = creator:match("^[^-]+") or creator
                     cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
                     if C_PartyInfo and C_PartyInfo.InviteUnit then
@@ -917,11 +1001,17 @@ function GroupView:renderLFGDashboard()
                         pcall(InviteUnit, cleanTarget)
                     end
                 end)
+                cardFrame.inviteBtn:Show()
             end
 
             cardFrame:Show()
             table.insert(self._lfgCardFrames, cardFrame)
         end)
+    end
+
+    -- Oculta frames excedentes do pool
+    for i = #filtered + 1, #self._lfgCardPool do
+        self._lfgCardPool[i]:Hide()
     end
 
     local totalRows = math.ceil(#filtered / colCount)
@@ -1376,33 +1466,57 @@ end
 -- MODAL 2: CRIAR CARD DE PROCURANDO GRUPO (LFG)
 -- =========================================================================
 
-function GroupView:openCreateLFGModal()
+function GroupView:openCreateLFGModal(editingCard)
     if not self._createLFGModal then return end
     local myFullName = self:getPlayerFullName()
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
 
     local myCardsCount = 0
     for _, card in ipairs(self._lfgCards or {}) do
-        if not (card.isExpired and card:isExpired()) and (card.isCreator and card:isCreator(myFullName)) then
+        if not (card.isExpired and card:isExpired()) and (card.isCreator and card:isCreator(myFullName, myGuid)) then
             myCardsCount = myCardsCount + 1
         end
     end
 
     local curL = (_G.GM and _G.GM.L) or _G.L or (Locales and Locales:Get()) or {}
-    if myCardsCount >= 5 then
+    local isEditing = (editingCard ~= nil)
+
+    if not isEditing and myCardsCount >= 5 then
         local errMsg = curL["LFG_CARD_LIMIT_ERR"] or "Você já possui o limite de 5 cards de Procurando Grupo ativos (%d/5). Exclua um card existente para poder criar outro."
         print(string.format("|cffff4444[GuildManager]|r " .. errMsg, myCardsCount))
         return
     end
 
+    self._editingLFGCardId = isEditing and editingCard:getId() or nil
+
+    if self._cLfgTitle then
+        self._cLfgTitle:SetText(isEditing and (curL["LFG_MODAL_EDIT_TITLE"] or "Editar Card de LFG") or (curL["LFG_MODAL_TITLE"] or "Procurar Grupo (LFG)"))
+    end
+    if self._cLfgConfirmBtn then
+        self._cLfgConfirmBtn:SetText(isEditing and (curL["LFG_MODAL_SAVE_CHANGES"] or "Salvar e Renovar (72h)") or (curL["LFG_MODAL_SUBMIT"] or "Publicar Card"))
+        self._cLfgConfirmBtn:SetWidth(isEditing and 165 or 120)
+    end
     if self._createLFGSubtitle then
         local subFmt = curL["LFG_MODAL_SUBTITLE_FMT"] or "Cada membro pode criar até 5 cards (Você possui %d/5 ativos)"
         self._createLFGSubtitle:SetText(string.format("|cffaaaaaa" .. subFmt .. "|r", myCardsCount))
     end
 
-    self._createLFGTimeBox:SetText("")
-    self._createLFGCreatorText:SetText("|cffffd200" .. (myFullName ~= "" and myFullName or (UnitName and UnitName("player")) or "") .. "|r")
-    self._createLFGDescBox:SetText("")
-    self._createLFGSelectedType = "DUNGEON"
+    if isEditing then
+        local cardCreator = editingCard:getCreator() or myFullName
+        self._createLFGTimeBox:SetText(editingCard:getTime() or "")
+        self._createLFGCreatorText:SetText("|cffffd200" .. cardCreator .. "|r")
+        self._createLFGDescBox:SetText(editingCard:getDescription() or "")
+        self._createLFGSelectedType = editingCard:getType() or "DUNGEON"
+    else
+        self._createLFGTimeBox:SetText("")
+        self._createLFGCreatorText:SetText("|cffffd200" .. (myFullName ~= "" and myFullName or (UnitName and UnitName("player")) or "") .. "|r")
+        self._createLFGDescBox:SetText("")
+        self._createLFGSelectedType = "DUNGEON"
+    end
+
+    if self._updateLFGCharCounters then
+        self._updateLFGCharCounters()
+    end
     self:updateCreateLFGTypeButtons()
 
     self._createLFGModal:Show()
@@ -1487,16 +1601,23 @@ function GroupView:createCreateLFGModal()
         table.insert(self._createLFGTypeButtons, btn)
     end
 
-    -- 2. Horário / Disponibilidade
+    -- 2. Horário / Disponibilidade (máx 40 caracteres)
     local timeLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     timeLabel:SetPoint("TOPLEFT", typeLabel, "BOTTOMLEFT", 0, -36)
     timeLabel:SetText(curL["LFG_MODAL_TIME_LABEL"] or "Horário / Disponibilidade:")
     self._cLfgTimeLabel = timeLabel
 
+    local timeCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    timeCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    timeCounter:SetPoint("TOP", timeLabel, "TOP", 0, 0)
+    timeCounter:SetText("|cff8888880/40|r")
+    self._cLfgTimeCounter = timeCounter
+
     local timeBox = CreateFrame("EditBox", nil, modal, template)
     timeBox:SetSize(432, 26)
     timeBox:SetPoint("TOPLEFT", timeLabel, "BOTTOMLEFT", 0, -4)
     styleBox(timeBox)
+    timeBox:SetMaxLetters(40)
     self._createLFGTimeBox = timeBox
 
     -- 3. Criador do Card (Fixo e Não Editável)
@@ -1517,11 +1638,17 @@ function GroupView:createCreateLFGModal()
     creatorText:SetPoint("LEFT", creatorBg, "LEFT", 8, 0)
     self._createLFGCreatorText = creatorText
 
-    -- 4. Descrição
+    -- 4. Descrição (máx 120 caracteres)
     local descLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     descLabel:SetPoint("TOPLEFT", creatorBg, "BOTTOMLEFT", 0, -10)
     descLabel:SetText(curL["LFG_MODAL_DESC_LABEL"] or "Descrição / Atividade Desejada:")
     self._cLfgDescLabel = descLabel
+
+    local descCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    descCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    descCounter:SetPoint("TOP", descLabel, "TOP", 0, 0)
+    descCounter:SetText("|cff8888880/120|r")
+    self._cLfgDescCounter = descCounter
 
     local descBoxBg = CreateFrame("Frame", nil, modal, template)
     descBoxBg:SetSize(432, 70)
@@ -1537,15 +1664,39 @@ function GroupView:createCreateLFGModal()
     descBox:SetPoint("BOTTOMRIGHT", descBoxBg, "BOTTOMRIGHT", -6, 4)
     descBox:SetMultiLine(true)
     descBox:SetAutoFocus(false)
+    descBox:SetMaxLetters(120)
     descBox:SetFontObject("GameFontHighlightSmall")
+    descBox:SetScript("OnEnterPressed", function(editSelf) editSelf:ClearFocus() end)
+    descBox:SetScript("OnEscapePressed", function(editSelf) editSelf:ClearFocus() end)
     self._createLFGDescBox = descBox
+
+    local function utf8Len(s)
+        if type(s) ~= "string" or s == "" then return 0 end
+        local _, count = s:gsub("[^\128-\191]", "")
+        return count
+    end
+
+    local function updateCounters()
+        local tLen = utf8Len(timeBox:GetText() or "")
+        local dLen = utf8Len(descBox:GetText() or "")
+        local tColor = tLen >= 38 and "|cffff8800" or "|cff888888"
+        local dColor = dLen >= 115 and "|cffff8800" or "|cff888888"
+        timeCounter:SetText(string.format("%s%d/40|r", tColor, tLen))
+        descCounter:SetText(string.format("%s%d/120|r", dColor, dLen))
+    end
+    self._updateLFGCharCounters = updateCounters
+    timeBox:SetScript("OnTextChanged", updateCounters)
+    descBox:SetScript("OnTextChanged", updateCounters)
 
     -- Botões
     local cancelBtn = CreateFrame("Button", nil, modal, "UIPanelButtonTemplate")
     cancelBtn:SetSize(90, 24)
     cancelBtn:SetPoint("BOTTOMRIGHT", modal, "BOTTOMRIGHT", -24, 16)
     cancelBtn:SetText(curL["GROUP_MODAL_CANCEL_BTN"] or "Cancelar")
-    cancelBtn:SetScript("OnClick", function() modal:Hide() end)
+    cancelBtn:SetScript("OnClick", function()
+        self._editingLFGCardId = nil
+        modal:Hide()
+    end)
     self._cLfgCancelBtn = cancelBtn
 
     local confirmBtn = CreateFrame("Button", nil, modal, "UIPanelButtonTemplate")
@@ -1558,7 +1709,17 @@ function GroupView:createCreateLFGModal()
         local timeStr = timeBox:GetText() or ""
         local descStr = descBox:GetText() or ""
 
-        if self._onCreateLFGCardCallback then
+        if self._editingLFGCardId and self._onUpdateLFGCardCallback then
+            local ok, err = self._onUpdateLFGCardCallback(self._editingLFGCardId, gType, timeStr, descStr)
+            if ok then
+                self._editingLFGCardId = nil
+                modal:Hide()
+                timeBox:SetText("")
+                descBox:SetText("")
+            else
+                print("|cffff4444[GuildManager]|r " .. (err or "Falha ao atualizar card."))
+            end
+        elseif self._onCreateLFGCardCallback then
             local ok, err = self._onCreateLFGCardCallback(gType, timeStr, descStr)
             if ok then
                 modal:Hide()

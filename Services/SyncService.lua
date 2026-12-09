@@ -86,7 +86,7 @@ local MAX_RETRANSMIT_ATTEMPTS = 25    -- Limite máximo de tentativas por atuali
 local MAX_OUTBOX_SIZE = 150           -- Limite máximo de itens simultâneos na outbox para controle estrito de RAM
 local MAX_QUEUE_SIZE = 250            -- Capacidade máxima da fila compassada para proteção contra vazamento de memória
 local BULK_SYNC_BATCH_SIZE = 4        -- Quantidade de membros processados por tick durante sync completo (zero travamento de frame)
-local LFG_SYNC_INTERVAL = 20 * 60     -- Transmissão periódica de cards de LFG ativos (20 minutos = 1200s)
+local LFG_SYNC_INTERVAL = 3 * 60      -- Transmissão periódica de cards de LFG ativos (3 minutos = 180s)
 local GROUPS_SYNC_INTERVAL = 60 * 60  -- Sincronização periódica de grupos criados (1 hora = 3600s)
 
 --- Envia mensagem de addon com suporte a ChatThrottleLib para proteção total contra limite de mensagens
@@ -172,7 +172,12 @@ function SyncService:new(memberService, locationService, settingsService, guildR
     instance._deferredPeerSyncs = {}
     instance._lastFullSyncWithPeer = {}
     instance._notifiedGroupIds = {}
+    -- Controle de notificações de LFG/Grupos e supressão P2P de duplicatas
     instance._notifiedLFGIds = {}
+    instance._recentLFGSeen = {}
+    instance._lastLFGReqSent = 0
+    instance._lfgP2PResponseScheduled = false
+    instance._lfgPartyPopupPrompted = false
     instance._syncChatFrame = nil
     instance._previousGroupMembers = nil
 
@@ -699,7 +704,6 @@ function SyncService:processBulkSyncStep()
         if isLeader then
             pcall(function()
                 self:broadcastAllGroups(true)
-                self:broadcastAllLFGCards(true)
             end)
         else
             pcall(function()
@@ -711,15 +715,13 @@ function SyncService:processBulkSyncStep()
                         end
                     end
                 end
-                if _G.GM and _G.GM.lfgRepository and _G.GM.lfgRepository.findAll then
-                    for _, c in ipairs(_G.GM.lfgRepository:findAll()) do
-                        if c:isCreator(myName) then
-                            self:syncLFGCard(c, "UPDATE", true)
-                        end
-                    end
-                end
             end)
         end
+
+        -- Retransmissão P2P de LFG: qualquer membro online compartilha os cards ativos e tombstones conhecidos (com supressão de duplicatas)
+        pcall(function()
+            self:broadcastKnownLFGCardsP2P(true, 45)
+        end)
 
         job.done = true
         self._bulkSyncJob = nil
@@ -1858,22 +1860,49 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         self:refreshActiveViews()
 
     -- =========================================================================
-    -- PROPOSTA DE CARD LFG (LFG_PROP: Jogador -> Todos os membros + Líder da Guilda)
+    -- SOLICITAÇÃO LEVE DE CARDS LFG (LFG_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
-    elseif tag == "LFG_PROP" then
-        local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
+    elseif tag == "LFG_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        if not self._lfgP2PResponseScheduled then
+            self._lfgP2PResponseScheduled = true
+            local jitter = 0.5 + (math.random(0, 25) / 10.0) -- 0.5s a 3.0s
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._lfgP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    pcall(function() self:broadcastKnownLFGCardsP2P(true, 45) end)
+                end)
+            else
+                self._lfgP2PResponseScheduled = false
+                pcall(function() self:broadcastKnownLFGCardsP2P(true, 45) end)
+            end
+        end
 
+    -- =========================================================================
+    -- DADOS / PROPOSTA DE CARD LFG (LFG_PROP / LFG_DATA: P2P entre todos os membros da guilda)
+    -- =========================================================================
+    elseif tag == "LFG_PROP" or tag == "LFG_DATA" then
         local action = arg1 or "UPDATE"
         local cardId = arg2
         if not cardId or cardId == "" then return end
 
+        self._recentLFGSeen = self._recentLFGSeen or {}
+        local nowMono = (GetTime and GetTime()) or 0
+
         if action == "DELETE" then
+            local deletedAt = tonumber(arg3) or getCurrentTimestamp()
+            self._recentLFGSeen["DEL:" .. cardId] = nowMono
             if _G.GM and _G.GM.lfgRepository then
-                _G.GM.lfgRepository:delete(cardId)
-            end
-            if isLocalLeader then
-                local payload = string.format("LFG_DATA~DELETE~%s", cardId)
-                safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+                if _G.GM.lfgRepository.markDeleted then
+                    _G.GM.lfgRepository:markDeleted(cardId, deletedAt)
+                else
+                    _G.GM.lfgRepository:delete(cardId, deletedAt)
+                end
             end
             self:refreshActiveViews()
             return
@@ -1881,11 +1910,24 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
 
         local cType = arg3 or "DUNGEON"
         local cTime = arg4 or ""
-        local cCreator = arg5 or senderClean
+        local cCreator = (arg5 and arg5 ~= "" and arg5) or senderClean
         local cClass = arg6 or ""
         local cLevel = tonumber(arg7) or 1
-        local cCreatedAt = tonumber(arg8) or time()
+        local cCreatedAt = tonumber(arg8) or getCurrentTimestamp()
         local cDesc = arg9 or ""
+        local cUpdatedAt = tonumber(arg10) or cCreatedAt
+
+        -- Se o card já possui tombstone local de exclusão, rejeita e avisa o remetente com counter-DELETE (com cooldown)
+        if _G.GM and _G.GM.lfgRepository and _G.GM.lfgRepository.isDeleted and _G.GM.lfgRepository:isDeleted(cardId) then
+            local delMap = _G.GM.lfgRepository.getDeletedMap and _G.GM.lfgRepository:getDeletedMap() or {}
+            local delTs = delMap[cardId] or getCurrentTimestamp()
+            local cbKey = "LFG_DEL:" .. cardId
+            if not self._lastCounterBroadcast[cbKey] or (nowMono - self._lastCounterBroadcast[cbKey]) >= COUNTER_BROADCAST_COOLDOWN then
+                self._lastCounterBroadcast[cbKey] = nowMono
+                self:syncLFGCardDelete(cardId, delTs, true)
+            end
+            return
+        end
 
         local card = LFGCard:new({
             id = cardId,
@@ -1895,69 +1937,26 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
             creatorClass = cClass,
             creatorLevel = cLevel,
             createdAt = cCreatedAt,
+            updatedAt = cUpdatedAt,
             description = cDesc,
         })
 
-        if _G.GM and _G.GM.lfgRepository then
-            _G.GM.lfgRepository:save(card)
-        end
-
-        if action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedLFGIds[cardId] then
-            self._notifiedLFGIds[cardId] = true
-            if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
-                local author = (cCreator ~= "" and cCreator) or senderClean
-                _G.GM.minimapButton:notifyGroupOrLFG("LFG", nil, author)
-            end
-        end
-
-        -- Líder também replica para persistência na guilda (LFG_DATA)
-        if isLocalLeader then
-            local payload = string.format("LFG_DATA~%s~%s~%s~%s~%s~%s~%d~%d~%s",
-                action, cardId, cType, cTime, cCreator, cClass, cLevel, cCreatedAt, cDesc)
-            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-        end
-        self:refreshActiveViews()
-
-    -- =========================================================================
-    -- DADOS OFICIAIS DE CARD LFG (LFG_DATA: Líder/Membros -> Todos os membros)
-    -- =========================================================================
-    elseif tag == "LFG_DATA" then
-        local action = arg1 or "UPDATE"
-        local cardId = arg2
-        if not cardId or cardId == "" then return end
-
-        if action == "DELETE" then
-            if _G.GM and _G.GM.lfgRepository then
-                _G.GM.lfgRepository:delete(cardId)
-            end
-            self:refreshActiveViews()
+        if card:isExpired() then
             return
         end
 
-        local cType = arg3 or "DUNGEON"
-        local cTime = arg4 or ""
-        local cCreator = arg5 or ""
-        local cClass = arg6 or ""
-        local cLevel = tonumber(arg7) or 1
-        local cCreatedAt = tonumber(arg8) or time()
-        local cDesc = arg9 or ""
-
-        local card = LFGCard:new({
-            id = cardId,
-            type = cType,
-            time = cTime,
-            creator = cCreator,
-            creatorClass = cClass,
-            creatorLevel = cLevel,
-            createdAt = cCreatedAt,
-            description = cDesc,
-        })
-
-        if _G.GM and _G.GM.lfgRepository then
-            _G.GM.lfgRepository:save(card)
+        -- Registra recebimento recente para suprimir retransmissões duplicadas de outros peers
+        local prevSeen = self._recentLFGSeen[cardId]
+        if type(prevSeen) ~= "table" or cUpdatedAt >= (prevSeen.updatedAt or 0) then
+            self._recentLFGSeen[cardId] = { time = nowMono, updatedAt = cUpdatedAt }
         end
 
-        if action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedLFGIds[cardId] then
+        local saved = false
+        if _G.GM and _G.GM.lfgRepository then
+            saved = _G.GM.lfgRepository:save(card)
+        end
+
+        if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedLFGIds[cardId] then
             self._notifiedLFGIds[cardId] = true
             if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
                 local author = (cCreator ~= "" and cCreator) or senderClean
@@ -2340,29 +2339,60 @@ function SyncService:syncGroupDelete(groupId)
     end
 end
 
---- Sincroniza criação ou alteração de um card de Procurando Grupo (LFG).
---- Regra: O sync acontece primeiro entre o criador e o líder da guilda,
---- e então do líder da guilda para os outros membros da guilda.
+--- Sanitiza texto de LFG removendo quebras de linha, tabs, pipes e separadores (~) para envio seguro no canal Addon.
+local function sanitizeLFGText(str)
+    if type(str) ~= "string" then return "" end
+    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
+    return s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+end
+
+--- Trunca string UTF-8 garantindo que não exceda maxBytes e não corte no meio de um caractere multibyte.
+local function truncateUtf8Bytes(str, maxBytes)
+    if type(str) ~= "string" or maxBytes <= 0 then return "" end
+    if #str <= maxBytes then return str end
+    local cut = maxBytes
+    while cut > 0 do
+        local b = string.byte(str, cut + 1)
+        if not b or b < 128 or b >= 192 then
+            break
+        end
+        cut = cut - 1
+    end
+    return str:sub(1, cut)
+end
+
+--- Sincroniza criação ou alteração de um card de Procurando Grupo (LFG) via P2P para toda a guilda.
+--- Garante payload dentro do limite de 255 bytes do SendAddonMessage (UTF-8 safe).
 ---@param card LFGCard
 ---@param action string|nil @"CREATE", "UPDATE"
 ---@param queuedOnly boolean|nil
 function SyncService:syncLFGCard(card, action, queuedOnly)
     if not card or not card.getId then return end
+    if card.isExpired and card:isExpired() then return end
+
     action = action or "UPDATE"
-    local cId = card:getId()
-    local cType = card:getType() or "DUNGEON"
-    local cTime = (card:getTime() or ""):gsub("[~]", "-")
-    local cCreator = (card:getCreator() or ""):gsub("[~]", "-")
-    local cClass = card:getCreatorClass() or ""
+    local cId = sanitizeLFGText(card:getId())
+    local cType = sanitizeLFGText(card:getType() or "DUNGEON")
+    local cTime = truncateUtf8Bytes(sanitizeLFGText(card:getTime() or ""), 45)
+    local cCreator = truncateUtf8Bytes(sanitizeLFGText(card:getCreator() or ""), 40)
+    local cClass = sanitizeLFGText(card:getCreatorClass() or "")
     local cLevel = tonumber(card:getCreatorLevel()) or 1
-    local cCreated = tonumber(card:getCreatedAt()) or time()
-    local cDesc = (card:getDescription() or ""):gsub("[~]", "-")
+    local cCreated = tonumber(card:getCreatedAt()) or getCurrentTimestamp()
+    local cUpdated = tonumber((card.getUpdatedAt and card:getUpdatedAt()) or cCreated) or cCreated
+    local cDesc = sanitizeLFGText(card:getDescription() or "")
 
-    local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-    local tag = isLocalLeader and "LFG_DATA" or "LFG_PROP"
+    -- Usa LFG_DATA diretamente para evitar eco duplicado caso o Líder esteja online (100% compatível com versões antigas)
+    local header = string.format("LFG_DATA~%s~%s~%s~%s~%s~%s~%d~%d~",
+        action, cId, cType, cTime, cCreator, cClass, cLevel, cCreated)
+    local suffix = string.format("~%d", cUpdated)
+    local maxDescBytes = 250 - #header - #suffix
+    if maxDescBytes < 0 then maxDescBytes = 0 end
+    cDesc = truncateUtf8Bytes(cDesc, maxDescBytes)
 
-    local payload = string.format("%s~%s~%s~%s~%s~%s~%s~%d~%d~%s",
-        tag, action, cId, cType, cTime, cCreator, cClass, cLevel, cCreated, cDesc)
+    local payload = header .. cDesc .. suffix
+
+    self._recentLFGSeen = self._recentLFGSeen or {}
+    self._recentLFGSeen[cId] = { time = (GetTime and GetTime()) or 0, updatedAt = cUpdated }
 
     if IsInGuild and IsInGuild() then
         if queuedOnly then
@@ -2373,16 +2403,85 @@ function SyncService:syncLFGCard(card, action, queuedOnly)
     end
 end
 
---- Sincroniza a exclusão de um card de Procurando Grupo.
+--- Sincroniza a exclusão de um card de Procurando Grupo (com timestamp de tombstone).
 ---@param cardId string
-function SyncService:syncLFGCardDelete(cardId)
+---@param deletedAt number|nil
+---@param queuedOnly boolean|nil
+function SyncService:syncLFGCardDelete(cardId, deletedAt, queuedOnly)
     if not cardId or cardId == "" then return end
-    local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-    local tag = isLocalLeader and "LFG_DATA" or "LFG_PROP"
-    local payload = string.format("%s~DELETE~%s", tag, cardId)
+    local delTs = tonumber(deletedAt) or getCurrentTimestamp()
+    local payload = string.format("LFG_DATA~DELETE~%s~%d", sanitizeLFGText(cardId), delTs)
+
+    self._recentLFGSeen = self._recentLFGSeen or {}
+    self._recentLFGSeen["DEL:" .. cardId] = (GetTime and GetTime()) or 0
 
     if IsInGuild and IsInGuild() then
-        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+        if queuedOnly then
+            self:enqueuePacket(payload, "GUILD")
+        else
+            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+        end
+    end
+end
+
+--- Solicita aos colegas online da guilda os cards de LFG ativos e exclusões recentes (pedido leve LFG_REQ).
+---@param force boolean|nil
+function SyncService:requestLFGSync(force)
+    if not IsInGuild or not IsInGuild() then return end
+    local now = (GetTime and GetTime()) or 0
+    if not force and self._lastLFGReqSent and (now - self._lastLFGReqSent) < 60 then
+        return
+    end
+    self._lastLFGReqSent = now
+    local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Player"
+    self:enqueuePacket(string.format("LFG_REQ~%s", sanitizeLFGText(myName)), "GUILD")
+end
+
+--- Retransmite P2P todos os cards de LFG ativos e tombstones conhecidos por este membro (não depende do dono ou do Líder).
+--- Aplica janela de supressão (suppressWindow) para evitar flood caso outro colega já tenha transmitido o mesmo card recentemente.
+---@param queuedOnly boolean|nil
+---@param suppressWindow number|nil @Segundos de supressão para cards já transmitidos recentemente por outro peer (padrão 45s)
+function SyncService:broadcastKnownLFGCardsP2P(queuedOnly, suppressWindow)
+    if not IsInGuild or not IsInGuild() then return end
+    if not (_G.GM and _G.GM.lfgRepository and _G.GM.lfgRepository.findAll) then return end
+
+    local window = suppressWindow
+    if window == nil then window = 45 end
+    local nowMono = (GetTime and GetTime()) or 0
+    self._recentLFGSeen = self._recentLFGSeen or {}
+
+    local cards = _G.GM.lfgRepository:findAll() or {}
+    for _, c in ipairs(cards) do
+        if c and not (c.isExpired and c:isExpired()) then
+            local cId = c:getId()
+            local cUpd = (c.getUpdatedAt and c:getUpdatedAt()) or c:getCreatedAt() or 0
+            local seen = self._recentLFGSeen[cId]
+            local suppressed = (window > 0 and type(seen) == "table"
+                and (nowMono - (seen.time or 0)) < window
+                and (seen.updatedAt or 0) >= cUpd)
+            if not suppressed then
+                self:syncLFGCard(c, "UPDATE", queuedOnly ~= false)
+            end
+        end
+    end
+
+    -- Também propaga tombstones de exclusão ativos (até 20 mais recentes) para evitar ressurreição em peers que estavam offline
+    if _G.GM.lfgRepository.getDeletedMap then
+        local delMap = _G.GM.lfgRepository:getDeletedMap() or {}
+        local delList = {}
+        for id, ts in pairs(delMap) do
+            table.insert(delList, { id = id, ts = tonumber(ts) or 0 })
+        end
+        table.sort(delList, function(a, b) return a.ts > b.ts end)
+        local limit = math.min(#delList, 20)
+        for i = 1, limit do
+            local entry = delList[i]
+            local seenDel = self._recentLFGSeen["DEL:" .. entry.id]
+            local suppressed = (window > 0 and type(seenDel) == "number" and (nowMono - seenDel) < window)
+            if not suppressed then
+                self:syncLFGCardDelete(entry.id, entry.ts, queuedOnly ~= false)
+            end
+        end
     end
 end
 
@@ -2405,38 +2504,17 @@ function SyncService:broadcastAllGroups(queuedOnly)
     end
 end
 
---- Transmite cards de LFG ativos para a guilda (sincronização periódica a cada 20 minutos se o membro tiver card ativo).
---- REQUISITO: Toda vez que um membro tiver um card de LFG, ele precisa enviar a informação para os outros membros a cada 20 minutos.
+--- Transmite cards de LFG ativos para a guilda de forma P2P (qualquer membro retransmite cards conhecidos com supressão anti-flood).
 ---@param queuedOnly boolean|nil
-function SyncService:syncActiveLFGCards(queuedOnly)
-    if not IsInGuild or not IsInGuild() then return end
-    if not (_G.GM and _G.GM.lfgRepository and _G.GM.lfgRepository.findAll) then return end
-
-    local myFullName = self._myFullName or (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName()) or ""
-    local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
-    local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-
-    local cards = _G.GM.lfgRepository:findAll()
-    for _, c in ipairs(cards or {}) do
-        if not (c.isExpired and c:isExpired()) then
-            local isMyCard = (c.isCreator and (c:isCreator(myFullName) or c:isCreator(myName)))
-            if isMyCard or isLeader then
-                self:syncLFGCard(c, "UPDATE", queuedOnly ~= false)
-            end
-        end
-    end
+---@param suppressWindow number|nil
+function SyncService:syncActiveLFGCards(queuedOnly, suppressWindow)
+    self:broadcastKnownLFGCardsP2P(queuedOnly, suppressWindow ~= nil and suppressWindow or 150)
 end
 
---- O Líder da guilda transmite todos os cards de LFG para a guilda.
+--- Transmite todos os cards de LFG conhecidos sem supressão (usado em sincronização manual).
 ---@param queuedOnly boolean|nil
 function SyncService:broadcastAllLFGCards(queuedOnly)
-    if not (_G.GM and _G.GM.lfgRepository and _G.GM.lfgRepository.findAll) then return end
-    local cards = _G.GM.lfgRepository:findAll()
-    for _, c in ipairs(cards) do
-        if not (c.isExpired and c:isExpired()) then
-            self:syncLFGCard(c, "UPDATE", queuedOnly ~= false)
-        end
-    end
+    self:broadcastKnownLFGCardsP2P(queuedOnly, 0)
 end
 
 --- Obtém a lista de membros atuais do grupo (party ou raid) do jogador.
@@ -2485,12 +2563,63 @@ function SyncService:getCurrentPartyOrRaidMembers()
     return members
 end
 
+--- Exibe popup perguntando ao jogador se deseja remover seus cards de LFG ativos ao entrar em uma party/raid.
+---@param cardCount number
+---@param playerName string
+---@param playerGuid string|nil
+function SyncService:promptRemoveLFGCardsOnPartyJoin(cardCount, playerName, playerGuid)
+    if not StaticPopupDialogs or not StaticPopup_Show then
+        return
+    end
+    local count = tonumber(cardCount) or 1
+    local textFmt = L("LFG_PARTY_POPUP_TEXT", count)
+    if textFmt == "LFG_PARTY_POPUP_TEXT" then
+        textFmt = string.format("Você entrou em um grupo.\nDeseja remover seu(s) %d card(s) ativo(s) de Procurando Grupo (LFG)?", count)
+    end
+    local yesText = L("LFG_PARTY_POPUP_YES")
+    if yesText == "LFG_PARTY_POPUP_YES" then yesText = "Sim, remover" end
+    local noText = L("LFG_PARTY_POPUP_NO")
+    if noText == "LFG_PARTY_POPUP_NO" then noText = "Não, manter" end
+
+    StaticPopupDialogs["GM_CONFIRM_REMOVE_LFG_ON_PARTY"] = {
+        text = textFmt,
+        button1 = yesText,
+        button2 = noText,
+        OnAccept = function()
+            if _G.GM and _G.GM.groupService and _G.GM.groupService.getMyActiveLFGCards then
+                local cards = _G.GM.groupService:getMyActiveLFGCards(playerName, playerGuid) or {}
+                for _, c in ipairs(cards) do
+                    if c and c.getId then
+                        _G.GM.groupService:deleteLFGCard(c:getId(), playerName)
+                    end
+                end
+                if _G.GM.groupController and _G.GM.groupController.refreshGroups then
+                    pcall(function() _G.GM.groupController:refreshGroups() end)
+                end
+            end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+    pcall(StaticPopup_Show, "GM_CONFIRM_REMOVE_LFG_ON_PARTY")
+end
+
 --- Chamado quando a composição do grupo in-game muda (GROUP_ROSTER_UPDATE).
---- REQUISITO: Se um membro entrar no grupo, a atualização deve acontecer na hora!
+--- Pergunta via popup ao jogador local se deseja remover seus cards LFG ao entrar em grupo.
 function SyncService:onGroupRosterUpdate()
     if not IsInGuild or not IsInGuild() then return end
 
     local currentMembers = self:getCurrentPartyOrRaidMembers()
+    local groupCount = 0
+    for _ in pairs(currentMembers) do groupCount = groupCount + 1 end
+
+    -- Ao sair do grupo (voltar a ficar solo), reabilita o popup para a próxima party/raid
+    if groupCount <= 1 then
+        self._lfgPartyPopupPrompted = false
+    end
+
     if not self._previousGroupMembers then
         self._previousGroupMembers = currentMembers
         return
@@ -2505,34 +2634,25 @@ function SyncService:onGroupRosterUpdate()
 
     self._previousGroupMembers = currentMembers
 
-    if #newlyJoined == 0 then
+    if #newlyJoined == 0 or groupCount <= 1 then
         return
     end
 
-    local myFullName = self._myFullName or (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName()) or ""
+    local myFullName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName()) or self._myFullName or ""
     local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
 
-    -- Se o jogador local agora está em um grupo com outros membros, remove seu próprio card de LFG na hora
-    local groupCount = 0
-    for _ in pairs(currentMembers) do groupCount = groupCount + 1 end
-    if groupCount > 1 and _G.GM and _G.GM.groupService and _G.GM.groupService.deleteLFGCardByCreator then
-        pcall(function()
-            _G.GM.groupService:deleteLFGCardByCreator(myName)
-            if myFullName ~= "" and myFullName ~= myName then
-                _G.GM.groupService:deleteLFGCardByCreator(myFullName)
-            end
-        end)
+    -- Se o jogador local entrou em um grupo e possui cards de LFG ativos, pergunta via popup se deseja removê-los
+    if not self._lfgPartyPopupPrompted and _G.GM and _G.GM.groupService and _G.GM.groupService.getMyActiveLFGCards then
+        local myCards = _G.GM.groupService:getMyActiveLFGCards(myFullName ~= "" and myFullName or myName, myGuid)
+        if myCards and #myCards > 0 then
+            self._lfgPartyPopupPrompted = true
+            self:promptRemoveLFGCardsOnPartyJoin(#myCards, myFullName ~= "" and myFullName or myName, myGuid)
+        end
     end
 
     for _, newMemberName in ipairs(newlyJoined) do
-        -- 1. Se o membro que entrou possuía card ativo de LFG, remove na hora e sincroniza a exclusão
-        if _G.GM and _G.GM.groupService and _G.GM.groupService.deleteLFGCardByCreator then
-            pcall(function()
-                _G.GM.groupService:deleteLFGCardByCreator(newMemberName)
-            end)
-        end
-
-        -- 2. Se o jogador local for líder/criador de um grupo do addon, adiciona o novo membro na hora
+        -- Se o jogador local for líder/criador de um grupo do addon, adiciona o novo membro na hora
         if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll then
             for _, g in ipairs(_G.GM.groupRepository:findAll()) do
                 local isLeaderOfGroup = (g.getLeader and (g:getLeader():lower() == myName:lower() or g:getLeader():lower() == myFullName:lower()))
@@ -2631,13 +2751,15 @@ function SyncService:forceSyncAll()
         end)
     end
 
-    -- 4. Se for o Líder da guilda, sincroniza grupos e cards de Procurando Grupo (LFG)
+    -- 4. Sincroniza grupos (se Líder) e cards de Procurando Grupo (P2P por qualquer membro)
     if isLeader then
         pcall(function()
             self:broadcastAllGroups()
-            self:broadcastAllLFGCards()
         end)
     end
+    pcall(function()
+        self:broadcastAllLFGCards()
+    end)
 
     -- Envia uma solicitação para os colegas também transmitirem o que eles possuem
     local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
@@ -2780,14 +2902,15 @@ function SyncService:initHooks()
                 -- 2. Solicita os dados mais recentes aos outros membros
                 self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
 
-                -- 3. Solicita pedidos de fabricação ativos da guilda
+                -- 3. Solicita pedidos de fabricação ativos e cards de LFG da guilda
                 pcall(function() self:requestOrdersSync() end)
+                pcall(function() self:requestLFGSync(true) end)
 
-                -- 4. Transmite profissões e receitas do jogador local com espaçamento suave adicional
+                -- 4. Transmite profissões, cards de LFG conhecidos (P2P) e grupos com espaçamento suave adicional
                 C_Timer.After(4.0, function()
                     if IsInGuild and IsInGuild() then
                         pcall(function() self:broadcastMemberProfessions() end)
-                        pcall(function() self:syncActiveLFGCards() end)
+                        pcall(function() self:syncActiveLFGCards(true, 30) end)
                         pcall(function() self:broadcastAllGroups() end)
                     end
                 end)
@@ -2872,7 +2995,7 @@ function SyncService:initHooks()
                 self:processRetransmission()
             end
 
-            -- Sincronização periódica de LFG (A cada 20 minutos se o membro tiver card ativo)
+            -- Sincronização periódica de LFG (A cada 3 minutos via P2P com supressão de duplicatas)
             lfgSyncTicker = lfgSyncTicker + elapsed
             if lfgSyncTicker >= LFG_SYNC_INTERVAL then
                 lfgSyncTicker = 0
@@ -2913,6 +3036,14 @@ function SyncService:initHooks()
                 for k, t in pairs(self._lastCounterBroadcast) do
                     if (now - t) > 120.0 then
                         self._lastCounterBroadcast[k] = nil
+                    end
+                end
+            end
+            if self._recentLFGSeen then
+                for k, v in pairs(self._recentLFGSeen) do
+                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                    if (now - ts) > 1800.0 then
+                        self._recentLFGSeen[k] = nil
                     end
                 end
             end

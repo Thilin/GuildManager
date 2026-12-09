@@ -465,6 +465,43 @@ end
 -- MÉTODOS DE PROCURANDO GRUPO (LFG DASHBOARD)
 -- =========================================================================
 
+local LFG_MAX_TIME_CHARS = 40
+local LFG_MAX_DESC_CHARS = 120
+
+local function getServerNow()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
+local function sanitizeLFGField(str, maxChars)
+    if type(str) ~= "string" then return "" end
+    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
+    s = s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    if maxChars and maxChars > 0 and #s > maxChars then
+        -- Corta preservando fronteira de caractere UTF-8
+        local cut = maxChars
+        while cut > 0 do
+            local b = string.byte(s, cut + 1)
+            if not b or b < 128 or b >= 192 then
+                break
+            end
+            cut = cut - 1
+        end
+        s = s:sub(1, cut)
+    end
+    return s
+end
+
 --- Cria um card de Procurando Grupo (LFG).
 --- O nome do criador é fixo e validado automaticamente com nome e sobrenome.
 ---@param groupType string
@@ -495,15 +532,25 @@ function GroupService:createLFGCard(groupType, timeStr, descStr, creatorName)
     end
 
     local classToken, level = self:getMemberDetails(fullCreator)
+    local creatorGuid = (UnitGUID and UnitGUID("player")) or ""
+    if self._memberService and self._memberService.getMember then
+        local m = self._memberService:getMember(fullCreator)
+        if m and m.getGuid and m:getGuid() ~= "" then
+            creatorGuid = m:getGuid()
+        end
+    end
 
+    local now = getServerNow()
     local card = LFGCard:new({
         type = groupType or "DUNGEON",
-        time = timeStr or "",
-        description = descStr or "",
+        time = sanitizeLFGField(timeStr or "", LFG_MAX_TIME_CHARS),
+        description = sanitizeLFGField(descStr or "", LFG_MAX_DESC_CHARS),
         creator = fullCreator,
+        creatorGuid = creatorGuid,
         creatorClass = classToken,
         creatorLevel = level,
-        createdAt = time(),
+        createdAt = now,
+        updatedAt = now,
     })
 
     local ok = self._lfgRepository:save(card)
@@ -511,12 +558,82 @@ function GroupService:createLFGCard(groupType, timeStr, descStr, creatorName)
         return nil, "Falha ao salvar card de Procurando Grupo."
     end
 
-    -- Sincronização em 2 tempos (Criador -> Líder da guilda -> Membros da guilda)
+    -- Compartilha imediatamente com toda a guilda (P2P)
     if self._syncService and self._syncService.syncLFGCard then
         self._syncService:syncLFGCard(card, "CREATE")
     end
 
     return card, nil
+end
+
+--- Edita um card de Procurando Grupo existente e renova sua validade para +72h.
+---@param cardId string
+---@param groupType string
+---@param timeStr string
+---@param descStr string
+---@param requesterName string|nil
+---@param renewLifetime boolean|nil @Se nil ou true, renova createdAt para +72h
+---@return LFGCard|nil, string|nil
+function GroupService:updateLFGCard(cardId, groupType, timeStr, descStr, requesterName, renewLifetime)
+    if not self._lfgRepository or not cardId or cardId == "" then
+        return nil, "Card inválido."
+    end
+
+    local card = self._lfgRepository:findById(cardId)
+    if not card then
+        return nil, "Card não encontrado."
+    end
+
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not card:isCreator(requesterName, myGuid) and not (IsGuildLeader and IsGuildLeader()) then
+        return nil, "Apenas o criador pode editar este card."
+    end
+
+    local now = getServerNow()
+    local classToken, level = self:getMemberDetails(card:getCreator())
+    if classToken and classToken ~= "" then
+        card:setCreatorClass(classToken)
+    end
+    if level and level > 0 then
+        card:setCreatorLevel(level)
+    end
+
+    card:setType(groupType or card:getType() or "DUNGEON")
+    card:setTime(sanitizeLFGField(timeStr or "", LFG_MAX_TIME_CHARS))
+    card:setDescription(sanitizeLFGField(descStr or "", LFG_MAX_DESC_CHARS))
+    if renewLifetime ~= false then
+        card:setCreatedAt(now)
+    end
+    card:setUpdatedAt(now)
+
+    local ok = self._lfgRepository:save(card)
+    if not ok then
+        return nil, "Falha ao atualizar card de Procurando Grupo."
+    end
+
+    if self._syncService and self._syncService.syncLFGCard then
+        self._syncService:syncLFGCard(card, "UPDATE")
+    end
+
+    return card, nil
+end
+
+--- Retorna todos os cards ativos do jogador informado.
+---@param playerName string
+---@param playerGuid string|nil
+---@return LFGCard[]
+function GroupService:getMyActiveLFGCards(playerName, playerGuid)
+    if not self._lfgRepository or not self._lfgRepository.findAll then
+        return {}
+    end
+    local result = {}
+    local all = self._lfgRepository:findAll() or {}
+    for _, card in ipairs(all) do
+        if card and not (card.isExpired and card:isExpired()) and card.isCreator and card:isCreator(playerName, playerGuid) then
+            table.insert(result, card)
+        end
+    end
+    return result
 end
 
 --- Exclui um card de Procurando Grupo pelo ID.
@@ -533,13 +650,15 @@ function GroupService:deleteLFGCard(cardId, requesterName)
         return false, "Card não encontrado."
     end
 
-    if requesterName and not card:isCreator(requesterName) and not (IsGuildLeader and IsGuildLeader()) then
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not card:isCreator(requesterName, myGuid) and not (IsGuildLeader and IsGuildLeader()) then
         return false, "Apenas o criador pode excluir este card."
     end
 
-    local ok = self._lfgRepository:delete(cardId)
+    local deletedAt = getServerNow()
+    local ok = self._lfgRepository:delete(cardId, deletedAt)
     if ok and self._syncService and self._syncService.syncLFGCardDelete then
-        self._syncService:syncLFGCardDelete(cardId)
+        self._syncService:syncLFGCardDelete(cardId, deletedAt)
     end
     return ok, nil
 end

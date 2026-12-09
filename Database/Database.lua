@@ -53,6 +53,10 @@ function Database:init()
         _G.GM_DB.lfgCards = {}
     end
 
+    if type(_G.GM_DB.lfgDeleted) ~= "table" then
+        _G.GM_DB.lfgDeleted = {}
+    end
+
     if type(_G.GM_DB.events) ~= "table" then
         _G.GM_DB.events = {}
     end
@@ -80,6 +84,7 @@ function Database:init()
         logs = {},
         groups = {},
         lfgCards = {},
+        lfgDeleted = {},
         events = {},
         craftOrders = {},
         professions = {},
@@ -297,6 +302,7 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     if type(targetDb.logs) ~= "table" then targetDb.logs = {} end
     if type(targetDb.groups) ~= "table" then targetDb.groups = {} end
     if type(targetDb.lfgCards) ~= "table" then targetDb.lfgCards = {} end
+    if type(targetDb.lfgDeleted) ~= "table" then targetDb.lfgDeleted = {} end
     if type(targetDb.events) ~= "table" then targetDb.events = {} end
     if type(targetDb.craftOrders) ~= "table" then targetDb.craftOrders = {} end
     if type(targetDb.professions) ~= "table" then targetDb.professions = {} end
@@ -501,6 +507,7 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
 
     mergeKeyedCollection("groups")
     mergeKeyedCollection("lfgCards")
+    mergeKeyedCollection("lfgDeleted")
     mergeKeyedCollection("events")
     mergeKeyedCollection("craftOrders")
     mergeKeyedCollection("professions")
@@ -661,6 +668,7 @@ function Database:getGuildData(guildKey)
         if type(g.logs) ~= "table" then g.logs = {} end
         if type(g.groups) ~= "table" then g.groups = {} end
         if type(g.lfgCards) ~= "table" then g.lfgCards = {} end
+        if type(g.lfgDeleted) ~= "table" then g.lfgDeleted = {} end
         if type(g.events) ~= "table" then g.events = {} end
         if type(g.craftOrders) ~= "table" then g.craftOrders = {} end
         if type(g.professions) ~= "table" then g.professions = {} end
@@ -718,6 +726,7 @@ function Database:getActiveDatabase()
         logs = {},
         groups = {},
         lfgCards = {},
+        lfgDeleted = {},
         events = {},
         craftOrders = {},
         professions = {},
