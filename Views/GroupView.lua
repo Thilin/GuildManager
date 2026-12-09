@@ -210,6 +210,8 @@ function GroupView:new()
     instance._onDeleteLFGCardCallback = nil
     instance._editingLFGCardId = nil
     instance._lfgCardPool = {}
+    instance._groupCardPool = {}
+    instance._detailMemberPool = {}
     instance._guildMembersByLower = {}
 
     -- Modais
@@ -1098,15 +1100,73 @@ function GroupView:createCreatedGroupsPanel()
     self._groupsEmptyText = emptyText
 end
 
---- Renderiza a coluna de grupos criados.
+--- Cria (ou reutiliza do pool) um card da coluna de grupos criados.
+---@param index number
+---@return table
+function GroupView:_acquireGroupCardFrame(index)
+    self._groupCardPool = self._groupCardPool or {}
+    local existing = self._groupCardPool[index]
+    if existing then
+        return existing
+    end
+
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local cardFrame = CreateFrame("Button", nil, self._createdGroupsContentFrame, template)
+    cardFrame:SetSize(332, 88)
+    cardFrame:SetFrameLevel(self._createdGroupsContentFrame:GetFrameLevel() + 2)
+
+    if cardFrame.SetBackdrop then
+        cardFrame:SetBackdrop(SUB_CONTAINER_BACKDROP)
+        cardFrame:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
+        cardFrame:SetBackdropBorderColor(0.55, 0.38, 0.15, 0.85)
+    end
+
+    cardFrame:SetScript("OnEnter", function(btn)
+        if btn.SetBackdropBorderColor then
+            btn:SetBackdropBorderColor(1.0, 0.82, 0.20, 1.0)
+            btn:SetBackdropColor(0.08, 0.05, 0.02, 0.95)
+        end
+    end)
+    cardFrame:SetScript("OnLeave", function(btn)
+        if btn.SetBackdropBorderColor then
+            btn:SetBackdropBorderColor(0.55, 0.38, 0.15, 0.85)
+            btn:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
+        end
+    end)
+
+    local titleText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    titleText:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 10, -8)
+    titleText:SetPoint("RIGHT", cardFrame, "RIGHT", -90, 0)
+    titleText:SetJustifyH("LEFT")
+    cardFrame.titleText = titleText
+
+    local badgeText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    badgeText:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -10, -8)
+    cardFrame.badgeText = badgeText
+
+    local infoText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    infoText:SetPoint("TOPLEFT", titleText, "BOTTOMLEFT", 0, -4)
+    cardFrame.infoText = infoText
+
+    local leaderText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    leaderText:SetPoint("TOPLEFT", infoText, "BOTTOMLEFT", 0, -3)
+    cardFrame.leaderText = leaderText
+
+    local creatorText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    creatorText:SetPoint("TOPLEFT", leaderText, "BOTTOMLEFT", 0, -3)
+    creatorText:SetPoint("RIGHT", cardFrame, "RIGHT", -10, 0)
+    creatorText:SetJustifyH("LEFT")
+    cardFrame.creatorText = creatorText
+
+    self._groupCardPool[index] = cardFrame
+    return cardFrame
+end
+
+--- Renderiza a coluna de grupos criados (com pool reutilizável de frames e status Online/Offline).
 function GroupView:renderCreatedGroups()
     if not self._createdGroupsContentFrame then return end
 
-    if self._groupCardFrames then
-        for _, f in ipairs(self._groupCardFrames) do
-            f:Hide()
-        end
-    end
+    self._groupCardPool = self._groupCardPool or {}
     self._groupCardFrames = {}
 
     local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
@@ -1117,6 +1177,9 @@ function GroupView:renderCreatedGroups()
     end
 
     if #groups == 0 then
+        for _, f in ipairs(self._groupCardPool) do
+            f:Hide()
+        end
         self._groupsEmptyText:Show()
         self._createdGroupsContentFrame:SetHeight(10)
         return
@@ -1124,13 +1187,17 @@ function GroupView:renderCreatedGroups()
         self._groupsEmptyText:Hide()
     end
 
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local yOffset = 0
     local cardHeight = 88
+    local myFullName = self:getPlayerFullName()
+    local myNorm = (myFullName:match("^[^-]+") or myFullName):match("^%s*(.-)%s*$"):lower()
+    local memFmt = curL["GROUP_MEMBER_COUNT_FMT"] or "⏰ |cffffff00%s|r  •  👥 |cffffffff%d membro%s|r"
+    local tbdText = curL["LFG_TBD"] or "A combinar"
+    local leaderTag = curL["GROUP_LEADER_TAG"] or "|cff888888(Líder)|r"
+    local creatorPrefix = curL["GROUP_CREATOR_PREFIX"] or "✍ |cffaaaaaaCriador:|r "
 
-    for _, group in ipairs(groups) do
-        local okCard = pcall(function()
-            local groupId = (group.getId and group:getId()) or tostring(group.id or "")
+    for i, group in ipairs(groups) do
+        pcall(function()
             local rawType = (group.getType and group:getType()) or group.type or "DUNGEON"
             local gType = tostring(rawType):upper()
             local typeDef = GROUP_TYPE_INFO[gType] or GROUP_TYPE_INFO[rawType] or GROUP_TYPE_INFO.MISC or { label = "Geral", color = "|cffffffff" }
@@ -1140,75 +1207,35 @@ function GroupView:renderCreatedGroups()
             if not creator or creator == "" then creator = leader end
             local gTime = (group.getTime and group:getTime()) or (group.getNote and group:getNote()) or group.time or group.note or ""
             local members = (group.getMembers and group:getMembers()) or group.members or {}
-            local desc = (group.getDescription and group:getDescription()) or group.description or ""
 
             local lClass = self:resolveMemberClass(leader)
             local cClass = self:resolveMemberClass(creator)
+            local isLeaderSelf = (leader:lower() == myNorm)
+            local isLeaderOnline = self:isMemberOnline(leader, isLeaderSelf)
+            local onlineDot = isLeaderOnline and "|cff00ff00●|r " or "|cff777777●|r "
 
-            local cardFrame = CreateFrame("Button", nil, self._createdGroupsContentFrame, template)
-            cardFrame:SetSize(332, cardHeight)
+            local cardFrame = self:_acquireGroupCardFrame(i)
+            cardFrame:ClearAllPoints()
             cardFrame:SetPoint("TOPLEFT", self._createdGroupsContentFrame, "TOPLEFT", 0, -yOffset)
-            cardFrame:SetFrameLevel(self._createdGroupsContentFrame:GetFrameLevel() + 2)
-
-            if cardFrame.SetBackdrop then
-                cardFrame:SetBackdrop(SUB_CONTAINER_BACKDROP)
-                cardFrame:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
-                cardFrame:SetBackdropBorderColor(0.55, 0.38, 0.15, 0.85)
-            end
-
-            cardFrame:SetScript("OnEnter", function(btn)
-                if btn.SetBackdropBorderColor then
-                    btn:SetBackdropBorderColor(1.0, 0.82, 0.20, 1.0)
-                    btn:SetBackdropColor(0.08, 0.05, 0.02, 0.95)
-                end
-            end)
-            cardFrame:SetScript("OnLeave", function(btn)
-                if btn.SetBackdropBorderColor then
-                    btn:SetBackdropBorderColor(0.55, 0.38, 0.15, 0.85)
-                    btn:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
-                end
-            end)
             cardFrame:SetScript("OnClick", function()
                 self:openDetailModal(group)
             end)
 
-            -- Nome do Grupo
-            local titleText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            titleText:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 10, -8)
-            titleText:SetPoint("RIGHT", cardFrame, "RIGHT", -90, 0)
-            titleText:SetJustifyH("LEFT")
-            titleText:SetText("|cffffd200" .. gName .. "|r")
-
-            -- Badge do Tipo
-            local badgeText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            badgeText:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -10, -8)
-            badgeText:SetText((typeDef.color or "|cffffffff") .. "[" .. (typeDef.label or "Grupo") .. "]|r")
-
-            -- Horário e Membros
-            local infoText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            infoText:SetPoint("TOPLEFT", titleText, "BOTTOMLEFT", 0, -4)
-            local memFmt = curL["GROUP_MEMBER_COUNT_FMT"] or "⏰ |cffffff00%s|r  •  👥 |cffffffff%d membro%s|r"
-            local tbdText = curL["LFG_TBD"] or "A combinar"
-            infoText:SetText(string.format(memFmt,
+            cardFrame.titleText:SetText("|cffffd200" .. gName .. "|r")
+            cardFrame.badgeText:SetText((typeDef.color or "|cffffffff") .. "[" .. (typeDef.label or "Grupo") .. "]|r")
+            cardFrame.infoText:SetText(string.format(memFmt,
                 (gTime ~= "" and gTime or tbdText), #members, #members == 1 and "" or "s"))
-
-            -- Líder e Criador
-            local leaderText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            leaderText:SetPoint("TOPLEFT", infoText, "BOTTOMLEFT", 0, -3)
-            local leaderTag = curL["GROUP_LEADER_TAG"] or "|cff888888(Líder)|r"
-            leaderText:SetText("👑 " .. getColoredMemberName(leader, lClass) .. "  " .. leaderTag)
-
-            local creatorText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            creatorText:SetPoint("TOPLEFT", leaderText, "BOTTOMLEFT", 0, -3)
-            creatorText:SetPoint("RIGHT", cardFrame, "RIGHT", -10, 0)
-            creatorText:SetJustifyH("LEFT")
-            local creatorPrefix = curL["GROUP_CREATOR_PREFIX"] or "✍ |cffaaaaaaCriador:|r "
-            creatorText:SetText(creatorPrefix .. getColoredMemberName(creator, cClass))
+            cardFrame.leaderText:SetText(onlineDot .. "👑 " .. getColoredMemberName(leader, lClass) .. "  " .. leaderTag)
+            cardFrame.creatorText:SetText(creatorPrefix .. getColoredMemberName(creator, cClass))
 
             cardFrame:Show()
             table.insert(self._groupCardFrames, cardFrame)
             yOffset = yOffset + cardHeight + 4
         end)
+    end
+
+    for i = #groups + 1, #self._groupCardPool do
+        self._groupCardPool[i]:Hide()
     end
 
     self._createdGroupsContentFrame:SetHeight(math.max(yOffset, 10))
@@ -1233,6 +1260,9 @@ function GroupView:openCreateGroupModal()
     self._createGroupDescBox:SetText("")
     self._createGroupSelectedType = "DUNGEON"
     self:updateCreateGroupTypeButtons()
+    if self._updateCreateGroupCounters then
+        self._updateCreateGroupCounters()
+    end
 
     self._createGroupModal:Show()
     self._createGroupNameBox:SetFocus()
@@ -1271,16 +1301,22 @@ function GroupView:createCreateGroupModal()
     closeBtn:SetSize(28, 28)
     closeBtn:SetScript("OnClick", function() modal:Hide() end)
 
-    -- 1. Nome do Grupo
+    -- 1. Nome do Grupo (máx 40 caracteres)
     local nameLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     nameLabel:SetPoint("TOPLEFT", modal, "TOPLEFT", 24, -68)
     nameLabel:SetText(curL["GROUP_MODAL_NAME_LABEL"] or "Nome do Grupo:")
     self._cgNameLabel = nameLabel
 
+    local nameCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    nameCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    nameCounter:SetPoint("TOP", nameLabel, "TOP", 0, 0)
+    nameCounter:SetText("|cff8888880/40|r")
+
     local nameBox = CreateFrame("EditBox", nil, modal, template)
     nameBox:SetSize(432, 26)
     nameBox:SetPoint("TOPLEFT", nameLabel, "BOTTOMLEFT", 0, -4)
     styleBox(nameBox)
+    nameBox:SetMaxLetters(40)
     self._createGroupNameBox = nameBox
 
     -- 2. Tipo do Grupo (Masmorras, Raides, Diversos, Farm, Missões, PvP)
@@ -1328,16 +1364,22 @@ function GroupView:createCreateGroupModal()
         table.insert(self._createGroupTypeButtons, btn)
     end
 
-    -- 3. Horário
+    -- 3. Horário (máx 40 caracteres)
     local timeLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     timeLabel:SetPoint("TOPLEFT", typeLabel, "BOTTOMLEFT", 0, -36)
     timeLabel:SetText(curL["GROUP_MODAL_TIME_LABEL"] or "Horário Previsto:")
     self._cgTimeLabel = timeLabel
 
+    local timeCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    timeCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    timeCounter:SetPoint("TOP", timeLabel, "TOP", 0, 0)
+    timeCounter:SetText("|cff8888880/40|r")
+
     local timeBox = CreateFrame("EditBox", nil, modal, template)
     timeBox:SetSize(432, 26)
     timeBox:SetPoint("TOPLEFT", timeLabel, "BOTTOMLEFT", 0, -4)
     styleBox(timeBox)
+    timeBox:SetMaxLetters(40)
     self._createGroupTimeBox = timeBox
 
     -- 4. Líder do Grupo
@@ -1370,11 +1412,16 @@ function GroupView:createCreateGroupModal()
     creatorText:SetPoint("LEFT", creatorBg, "LEFT", 8, 0)
     self._createGroupCreatorText = creatorText
 
-    -- 6. Descrição do Grupo
+    -- 6. Descrição do Grupo (máx 120 caracteres)
     local descLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     descLabel:SetPoint("TOPLEFT", creatorBg, "BOTTOMLEFT", 0, -10)
     descLabel:SetText(curL["GROUP_MODAL_DESC_LABEL"] or "Descrição do Grupo:")
     self._cgDescLabel = descLabel
+
+    local descCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    descCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    descCounter:SetPoint("TOP", descLabel, "TOP", 0, 0)
+    descCounter:SetText("|cff8888880/120|r")
 
     local descBoxBg = CreateFrame("Frame", nil, modal, template)
     descBoxBg:SetSize(432, 60)
@@ -1390,8 +1437,29 @@ function GroupView:createCreateGroupModal()
     descBox:SetPoint("BOTTOMRIGHT", descBoxBg, "BOTTOMRIGHT", -6, 4)
     descBox:SetMultiLine(true)
     descBox:SetAutoFocus(false)
+    descBox:SetMaxLetters(120)
     descBox:SetFontObject("GameFontHighlightSmall")
+    descBox:SetScript("OnEnterPressed", function(editSelf) editSelf:ClearFocus() end)
+    descBox:SetScript("OnEscapePressed", function(editSelf) editSelf:ClearFocus() end)
     self._createGroupDescBox = descBox
+
+    local function utf8Len(s)
+        if type(s) ~= "string" or s == "" then return 0 end
+        local _, count = s:gsub("[^\128-\191]", "")
+        return count
+    end
+    local function updateCreateGroupCounters()
+        local nLen = utf8Len(nameBox:GetText() or "")
+        local tLen = utf8Len(timeBox:GetText() or "")
+        local dLen = utf8Len(descBox:GetText() or "")
+        nameCounter:SetText(string.format("%s%d/40|r", nLen >= 38 and "|cffff8800" or "|cff888888", nLen))
+        timeCounter:SetText(string.format("%s%d/40|r", tLen >= 38 and "|cffff8800" or "|cff888888", tLen))
+        descCounter:SetText(string.format("%s%d/120|r", dLen >= 115 and "|cffff8800" or "|cff888888", dLen))
+    end
+    self._updateCreateGroupCounters = updateCreateGroupCounters
+    nameBox:SetScript("OnTextChanged", updateCreateGroupCounters)
+    timeBox:SetScript("OnTextChanged", updateCreateGroupCounters)
+    descBox:SetScript("OnTextChanged", updateCreateGroupCounters)
 
     -- Botões Criar e Cancelar
     local cancelBtn = CreateFrame("Button", nil, modal, "UIPanelButtonTemplate")
@@ -1766,7 +1834,8 @@ function GroupView:openDetailModal(group)
     local curL = (_G.GM and _G.GM.L) or _G.L or (Locales and Locales:Get()) or {}
 
     local myFullName = self:getPlayerFullName()
-    local canEdit = (group.canEdit and group:canEdit(myFullName, IsGuildLeader and IsGuildLeader())) or false
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    local canEdit = (group.canEdit and group:canEdit(myFullName, false, myGuid)) or false
 
     local gName = (group.getName and group:getName()) or group.name or (curL["GROUP_MODAL_CREATE_TITLE"] or "Detalhes do Grupo")
     local gLeader = (group.getLeader and group:getLeader()) or group.leader or ""
@@ -1784,22 +1853,37 @@ function GroupView:openDetailModal(group)
 
     self._detailSelectedType = tostring(gType):upper()
     self:updateDetailTypeButtons()
+    if self._updateDetailGroupCounters then
+        self._updateDetailGroupCounters()
+    end
 
     if canEdit then
-        self._detailPermNotice:SetText(curL["GROUP_DETAIL_CAN_EDIT_NOTICE"] or "|cff00ff00Você é o criador deste grupo e pode editá-lo ou gerenciá-lo.|r")
+        self._detailPermNotice:SetText(curL["GROUP_DETAIL_CAN_EDIT_NOTICE"] or "|cff00ff00Você é o líder deste grupo e pode editá-lo ou gerenciá-lo.|r")
         self._detailNameBox:EnableMouse(true)
         self._detailTimeBox:EnableMouse(true)
         self._detailLeaderBox:EnableMouse(true)
         self._detailDescBox:EnableMouse(true)
+        if self._detailNameBox.EnableKeyboard then self._detailNameBox:EnableKeyboard(true) end
+        if self._detailTimeBox.EnableKeyboard then self._detailTimeBox:EnableKeyboard(true) end
+        if self._detailLeaderBox.EnableKeyboard then self._detailLeaderBox:EnableKeyboard(true) end
+        if self._detailDescBox.EnableKeyboard then self._detailDescBox:EnableKeyboard(true) end
         self._detailSaveBtn:Show()
         self._detailAddMemberBtn:Show()
         self._detailDeleteBtn:Show()
     else
-        self._detailPermNotice:SetText(curL["GROUP_DETAIL_READONLY_NOTICE"] or "|cffaaaaaa(Apenas o criador deste grupo pode editar os detalhes ou membros)|r")
+        self._detailPermNotice:SetText(curL["GROUP_DETAIL_READONLY_NOTICE"] or "|cffaaaaaa(Apenas o líder deste grupo pode editar os detalhes ou membros)|r")
+        self._detailNameBox:ClearFocus()
+        self._detailTimeBox:ClearFocus()
+        self._detailLeaderBox:ClearFocus()
+        self._detailDescBox:ClearFocus()
         self._detailNameBox:EnableMouse(false)
         self._detailTimeBox:EnableMouse(false)
         self._detailLeaderBox:EnableMouse(false)
         self._detailDescBox:EnableMouse(false)
+        if self._detailNameBox.EnableKeyboard then self._detailNameBox:EnableKeyboard(false) end
+        if self._detailTimeBox.EnableKeyboard then self._detailTimeBox:EnableKeyboard(false) end
+        if self._detailLeaderBox.EnableKeyboard then self._detailLeaderBox:EnableKeyboard(false) end
+        if self._detailDescBox.EnableKeyboard then self._detailDescBox:EnableKeyboard(false) end
         self._detailSaveBtn:Hide()
         self._detailAddMemberBtn:Hide()
         self._detailDeleteBtn:Hide()
@@ -1854,7 +1938,7 @@ function GroupView:createDetailModal()
     closeBtn:SetSize(28, 28)
     closeBtn:SetScript("OnClick", function() modal:Hide() end)
 
-    -- Nome do Grupo
+    -- Nome do Grupo (máx 40)
     local nameLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     nameLabel:SetPoint("TOPLEFT", modal, "TOPLEFT", 24, -64)
     nameLabel:SetText(curL["GROUP_MODAL_NAME_LABEL"] or "Nome do Grupo:")
@@ -1864,9 +1948,10 @@ function GroupView:createDetailModal()
     nameBox:SetSize(270, 24)
     nameBox:SetPoint("TOPLEFT", nameLabel, "BOTTOMLEFT", 0, -3)
     styleBox(nameBox)
+    nameBox:SetMaxLetters(40)
     self._detailNameBox = nameBox
 
-    -- Horário
+    -- Horário (máx 40)
     local timeLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     timeLabel:SetPoint("LEFT", nameLabel, "RIGHT", 200, 0)
     timeLabel:SetText(curL["GROUP_MODAL_TIME_LABEL"] or "Horário Previsto:")
@@ -1876,6 +1961,7 @@ function GroupView:createDetailModal()
     timeBox:SetSize(270, 24)
     timeBox:SetPoint("TOPLEFT", timeLabel, "BOTTOMLEFT", 0, -3)
     styleBox(timeBox)
+    timeBox:SetMaxLetters(40)
     self._detailTimeBox = timeBox
 
     -- Tipo do Grupo
@@ -1919,7 +2005,8 @@ function GroupView:createDetailModal()
         btn:SetScript("OnClick", function()
             local group = self:getCurrentDetailGroup()
             local myFullName = self:getPlayerFullName()
-            if group and group:canEdit(myFullName, IsGuildLeader and IsGuildLeader()) then
+            local myGuid = (UnitGUID and UnitGUID("player")) or ""
+            if group and group:canEdit(myFullName, false, myGuid) then
                 self._detailSelectedType = t.id
                 self:updateDetailTypeButtons()
             end
@@ -1957,11 +2044,16 @@ function GroupView:createDetailModal()
     creatorText:SetPoint("LEFT", creatorBg, "LEFT", 8, 0)
     self._detailCreatorText = creatorText
 
-    -- Descrição
+    -- Descrição (máx 120)
     local descLabel = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     descLabel:SetPoint("TOPLEFT", leaderBox, "BOTTOMLEFT", 0, -8)
     descLabel:SetText(curL["GROUP_MODAL_DESC_LABEL"] or "Descrição do Grupo:")
     self._detailDescLabel = descLabel
+
+    local detailDescCounter = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    detailDescCounter:SetPoint("RIGHT", modal, "RIGHT", -24, 0)
+    detailDescCounter:SetPoint("TOP", descLabel, "TOP", 0, 0)
+    detailDescCounter:SetText("|cff8888880/120|r")
 
     local descBg = CreateFrame("Frame", nil, modal, template)
     descBg:SetSize(572, 44)
@@ -1977,8 +2069,19 @@ function GroupView:createDetailModal()
     descBox:SetPoint("BOTTOMRIGHT", descBg, "BOTTOMRIGHT", -6, 3)
     descBox:SetMultiLine(true)
     descBox:SetAutoFocus(false)
+    descBox:SetMaxLetters(120)
     descBox:SetFontObject("GameFontHighlightSmall")
+    descBox:SetScript("OnEnterPressed", function(editSelf) editSelf:ClearFocus() end)
+    descBox:SetScript("OnEscapePressed", function(editSelf) editSelf:ClearFocus() end)
     self._detailDescBox = descBox
+
+    local function updateDetailCounters()
+        local s = descBox:GetText() or ""
+        local _, dLen = s:gsub("[^\128-\191]", "")
+        detailDescCounter:SetText(string.format("%s%d/120|r", dLen >= 115 and "|cffff8800" or "|cff888888", dLen))
+    end
+    self._updateDetailGroupCounters = updateDetailCounters
+    descBox:SetScript("OnTextChanged", updateDetailCounters)
 
     -- Membros do Grupo Header
     local membersHeader = modal:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -2090,20 +2193,69 @@ function GroupView:getCurrentDetailGroup()
     return nil
 end
 
+--- Cria (ou reutiliza do pool) uma linha de membro dentro do modal de detalhes do grupo.
+---@param index number
+---@return table
+function GroupView:_acquireDetailMemberRow(index)
+    self._detailMemberPool = self._detailMemberPool or {}
+    local existing = self._detailMemberPool[index]
+    if existing then
+        return existing
+    end
+
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local row = CreateFrame("Frame", nil, self._detailMemContent, template)
+    row:SetSize(540, 28)
+
+    if row.SetBackdrop then
+        row:SetBackdrop(SUB_CONTAINER_BACKDROP)
+        row:SetBackdropColor(0.04, 0.025, 0.01, 0.70)
+        row:SetBackdropBorderColor(0.40, 0.28, 0.10, 0.65)
+    end
+
+    local cIcon = row:CreateTexture(nil, "ARTWORK")
+    cIcon:SetSize(20, 20)
+    cIcon:SetPoint("LEFT", row, "LEFT", 6, 0)
+    cIcon:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
+    row.cIcon = cIcon
+
+    local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    nameText:SetPoint("LEFT", cIcon, "RIGHT", 8, 0)
+    row.nameText = nameText
+
+    local roleText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.roleText = roleText
+
+    local removeBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    removeBtn:SetSize(22, 20)
+    removeBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    removeBtn:SetText("X")
+    row.removeBtn = removeBtn
+
+    local makeLeaderBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    makeLeaderBtn:SetSize(24, 20)
+    makeLeaderBtn:SetPoint("RIGHT", removeBtn, "LEFT", -4, 0)
+    makeLeaderBtn:SetText("👑")
+    row.makeLeaderBtn = makeLeaderBtn
+
+    local leaveBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    leaveBtn:SetSize(60, 20)
+    leaveBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row.leaveBtn = leaveBtn
+
+    self._detailMemberPool[index] = row
+    return row
+end
+
 function GroupView:renderDetailMembers(group, canEdit)
     if not self._detailMemContent then return end
 
-    if self._detailMemberFrames then
-        for _, f in ipairs(self._detailMemberFrames) do
-            f:Hide()
-        end
-    end
+    self._detailMemberPool = self._detailMemberPool or {}
     self._detailMemberFrames = {}
 
     local curL = (_G.GM and _G.GM.L) or _G.L or (Locales and Locales:Get()) or {}
     local members = (group.getMembers and group:getMembers()) or group.members or {}
     local leaderName = (group.getLeader and group:getLeader()) or group.leader or ""
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local yOffset = 0
     local rowHeight = 28
     local myFullName = self:getPlayerFullName()
@@ -2111,84 +2263,77 @@ function GroupView:renderDetailMembers(group, canEdit)
 
     local leaderTagStr = curL["GROUP_LEADER_TAG"] or "|cff888888(Líder)|r"
     local lvlFmt = curL["LEVEL_ABBR_FMT"] or "(Nv %d)"
+    local groupId = group:getId()
 
-    for _, m in ipairs(members) do
+    for i, m in ipairs(members) do
         local mName = m.name or "Membro"
         local mRole = m.role or "NONE"
         local mClass = self:resolveMemberClass(mName, m.class)
         local isLeader = (leaderName ~= "" and leaderName:lower() == mName:lower())
+        local mNorm = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$"):lower()
+        local isSelfMember = (mNorm == myNorm)
+        local isOnline = self:isMemberOnline(mName, isSelfMember)
+        local onlineDot = isOnline and "|cff00ff00●|r " or "|cff777777●|r "
 
-        local row = CreateFrame("Frame", nil, self._detailMemContent, template)
-        row:SetSize(540, rowHeight)
+        local row = self:_acquireDetailMemberRow(i)
+        row:ClearAllPoints()
         row:SetPoint("TOPLEFT", self._detailMemContent, "TOPLEFT", 0, -yOffset)
 
-        if row.SetBackdrop then
-            row:SetBackdrop(SUB_CONTAINER_BACKDROP)
-            row:SetBackdropColor(0.04, 0.025, 0.01, 0.70)
-            row:SetBackdropBorderColor(0.40, 0.28, 0.10, 0.65)
-        end
-
-        local cIcon = row:CreateTexture(nil, "ARTWORK")
-        cIcon:SetSize(20, 20)
-        cIcon:SetPoint("LEFT", row, "LEFT", 6, 0)
-        cIcon:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
         local coords = CLASS_ICON_COORDS[mClass] or { 0, 0.25, 0, 0.25 }
-        cIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+        row.cIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
 
-        local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        nameText:SetPoint("LEFT", cIcon, "RIGHT", 8, 0)
         local colored = getColoredMemberName(mName, mClass)
         if isLeader then
             colored = "👑 " .. colored .. " " .. leaderTagStr
         end
-        nameText:SetText(colored .. " |cff888888" .. string.format(lvlFmt, m.level or 1) .. "|r")
+        row.nameText:SetText(onlineDot .. colored .. " |cff888888" .. string.format(lvlFmt, m.level or 1) .. "|r")
 
-        -- Função (Role)
-        local roleText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        roleText:SetPoint("RIGHT", row, "RIGHT", canEdit and -70 or -10, 0)
-        roleText:SetText(getRoleFormatted(mRole))
+        row.roleText:ClearAllPoints()
+        row.roleText:SetPoint("RIGHT", row, "RIGHT", (canEdit or isSelfMember) and -70 or -10, 0)
+        row.roleText:SetText(getRoleFormatted(mRole))
 
-        -- Ações se puder editar
         if canEdit then
-            local removeBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-            removeBtn:SetSize(22, 20)
-            removeBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-            removeBtn:SetText("X")
-            removeBtn:SetScript("OnClick", function()
+            row.leaveBtn:Hide()
+            row.removeBtn:SetScript("OnClick", function()
                 if self._onRemoveMemberCallback then
-                    self._onRemoveMemberCallback(group:getId(), mName)
+                    self._onRemoveMemberCallback(groupId, mName)
                 end
             end)
+            row.removeBtn:Show()
 
             if not isLeader then
-                local makeLeaderBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-                makeLeaderBtn:SetSize(24, 20)
-                makeLeaderBtn:SetPoint("RIGHT", removeBtn, "LEFT", -4, 0)
-                makeLeaderBtn:SetText("👑")
-                makeLeaderBtn:SetScript("OnClick", function()
+                row.makeLeaderBtn:SetScript("OnClick", function()
                     if self._onSetLeaderCallback then
-                        self._onSetLeaderCallback(group:getId(), mName)
+                        self._onSetLeaderCallback(groupId, mName)
                     end
                 end)
+                row.makeLeaderBtn:Show()
+            else
+                row.makeLeaderBtn:Hide()
             end
         else
-            -- Se não pode editar, mas é o próprio jogador: permite sair do grupo
-            local mNorm = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$"):lower()
-            if mNorm == myNorm then
-                local leaveBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-                leaveBtn:SetSize(60, 20)
-                leaveBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-                leaveBtn:SetText(curL["GROUP_MODAL_LEAVE_BTN"] or "Sair")
-                leaveBtn:SetScript("OnClick", function()
+            row.removeBtn:Hide()
+            row.makeLeaderBtn:Hide()
+            if isSelfMember then
+                row.leaveBtn:SetText(curL["GROUP_MODAL_LEAVE_BTN"] or "Sair")
+                row.leaveBtn:SetScript("OnClick", function()
                     if self._onRemoveMemberCallback then
-                        self._onRemoveMemberCallback(group:getId(), mName)
+                        self._onRemoveMemberCallback(groupId, mName)
                     end
                 end)
+                row.leaveBtn:Show()
+            else
+                row.leaveBtn:Hide()
             end
         end
 
+        row:Show()
         table.insert(self._detailMemberFrames, row)
         yOffset = yOffset + rowHeight + 2
+    end
+
+    for i = #members + 1, #self._detailMemberPool do
+        self._detailMemberPool[i]:Hide()
     end
 
     self._detailMemContent:SetHeight(math.max(yOffset, 10))

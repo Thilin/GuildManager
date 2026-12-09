@@ -500,9 +500,12 @@ Locales.strings["enUS"] = {
     ["GROUP_MODAL_CANCEL_BTN"] = "Cancel",
     ["GROUP_MODAL_SUBMIT_CREATE"] = "Create Group",
     ["GROUP_MODAL_LEAVE_BTN"] = "Leave",
+    ["GROUP_PARTY_ADD_POPUP_TEXT"] = "|cffffd200%s|r joined your party/raid.\nDo you want to add them to your group |cff00bfff%s|r?",
+    ["GROUP_PARTY_ADD_POPUP_YES"] = "Yes, add",
+    ["GROUP_PARTY_ADD_POPUP_NO"] = "No, ignore",
 
-    ["GROUP_DETAIL_CAN_EDIT_NOTICE"] = "|cff00ff00You are the creator of this group and can edit or manage it.|r",
-    ["GROUP_DETAIL_READONLY_NOTICE"] = "|cffaaaaaa(Only the creator of this group can edit details or members)|r",
+    ["GROUP_DETAIL_CAN_EDIT_NOTICE"] = "|cff00ff00You are the leader of this group and can edit or manage it.|r",
+    ["GROUP_DETAIL_READONLY_NOTICE"] = "|cffaaaaaa(Only the leader of this group can edit details or members)|r",
 
     ["GROUP_ADD_MEM_MODAL_TITLE"] = "Add Member to Group",
     ["GROUP_ADD_MEM_NAME_LABEL"] = "Character Name (Guild):",
@@ -1815,9 +1818,12 @@ Locales.strings["ptBR"] = {
     ["GROUP_MODAL_CANCEL_BTN"] = "Cancelar",
     ["GROUP_MODAL_SUBMIT_CREATE"] = "Criar Grupo",
     ["GROUP_MODAL_LEAVE_BTN"] = "Sair",
+    ["GROUP_PARTY_ADD_POPUP_TEXT"] = "|cffffd200%s|r entrou na sua party/raide.\nDeseja adicioná-lo(a) ao seu grupo |cff00bfff%s|r?",
+    ["GROUP_PARTY_ADD_POPUP_YES"] = "Sim, adicionar",
+    ["GROUP_PARTY_ADD_POPUP_NO"] = "Não, ignorar",
 
-    ["GROUP_DETAIL_CAN_EDIT_NOTICE"] = "|cff00ff00Você é o criador deste grupo e pode editá-lo ou gerenciá-lo.|r",
-    ["GROUP_DETAIL_READONLY_NOTICE"] = "|cffaaaaaa(Apenas o criador deste grupo pode editar os detalhes ou membros)|r",
+    ["GROUP_DETAIL_CAN_EDIT_NOTICE"] = "|cff00ff00Você é o líder deste grupo e pode editá-lo ou gerenciá-lo.|r",
+    ["GROUP_DETAIL_READONLY_NOTICE"] = "|cffaaaaaa(Apenas o líder deste grupo pode editar os detalhes ou membros)|r",
 
     ["GROUP_ADD_MEM_MODAL_TITLE"] = "Adicionar Membro ao Grupo",
     ["GROUP_ADD_MEM_NAME_LABEL"] = "Nome do Personagem (Guilda):",

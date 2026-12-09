@@ -7,6 +7,57 @@
 GroupService = {}
 GroupService.__index = GroupService
 
+local LFG_MAX_TIME_CHARS = 40
+local LFG_MAX_DESC_CHARS = 120
+local GROUP_MAX_NAME_CHARS = 40
+local GROUP_MAX_TIME_CHARS = 40
+local GROUP_MAX_DESC_CHARS = 120
+
+local function getServerNow()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
+local function sanitizeTextField(str, maxChars)
+    if type(str) ~= "string" then return "" end
+    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
+    s = s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    if maxChars and maxChars > 0 then
+        local charCount = 0
+        local byteEnd = 0
+        local len = #s
+        local i = 1
+        while i <= len do
+            local b = string.byte(s, i)
+            local step = 1
+            if b >= 240 then step = 4
+            elseif b >= 224 then step = 3
+            elseif b >= 192 then step = 2
+            end
+            charCount = charCount + 1
+            if charCount > maxChars then
+                break
+            end
+            byteEnd = math.min(i + step - 1, len)
+            i = i + step
+        end
+        if charCount > maxChars then
+            s = s:sub(1, byteEnd)
+        end
+    end
+    return s
+end
+
 --- Construtor do serviço de grupos.
 ---@param groupRepository GroupRepository
 ---@param memberService MemberService|nil
@@ -162,26 +213,41 @@ function GroupService:createGroup(name, groupType, leaderName, leaderRole, timeS
         leaderRole = leaderRole or GroupRole.NONE
     end
 
-    local cleanName = name:match("^%s*(.-)%s*$")
-    local cleanLeader = leaderName:match("^%s*(.-)%s*$")
+    local cleanName = sanitizeTextField(name, GROUP_MAX_NAME_CHARS)
+    if cleanName == "" then
+        return nil, curL["GROUP_SVC_ERR_EMPTY_NAME"] or "O nome do grupo não pode ser vazio."
+    end
+    local cleanLeader = sanitizeTextField(leaderName, 40)
     local fullCreator = self:resolveCreatorName(creatorName)
     local classToken, level = self:getMemberDetails(cleanLeader)
+    local creatorGuid = (UnitGUID and UnitGUID("player")) or ""
+    if self._memberService and self._memberService.getMember then
+        local m = self._memberService:getMember(fullCreator)
+        if m and m.getGuid and m:getGuid() ~= "" then
+            creatorGuid = m:getGuid()
+        end
+    end
+
+    local now = getServerNow()
+    local cleanTime = sanitizeTextField(timeStr or "", GROUP_MAX_TIME_CHARS)
+    local cleanDesc = sanitizeTextField(descStr or "", GROUP_MAX_DESC_CHARS)
 
     local group = Group:new({
         name = cleanName,
         type = groupType,
         leader = cleanLeader,
         creator = fullCreator,
-        time = timeStr or "",
-        description = descStr or "",
-        note = timeStr or "",
-        createdAt = time(),
-        updatedAt = time(),
+        creatorGuid = creatorGuid,
+        time = cleanTime,
+        description = cleanDesc,
+        note = cleanTime,
+        createdAt = now,
+        updatedAt = now,
     })
 
     group:addMember(cleanLeader, leaderRole, classToken, level)
 
-    local saved = self._groupRepository:save(group)
+    local saved = self._groupRepository:save(group, true)
     if not saved then
         return nil, curL["GROUP_SVC_ERR_SAVE"] or "Falha ao persistir o grupo no banco de dados."
     end
@@ -191,7 +257,7 @@ function GroupService:createGroup(name, groupType, leaderName, leaderRole, timeS
         self:deleteLFGCardByCreator(cleanLeader)
     end)
 
-    -- Dispara sincronização (primeiro Criador -> Líder da guilda -> Outros membros)
+    -- Dispara sincronização P2P (fragmentada para suportar até 40 membros)
     if self._syncService and self._syncService.syncGroup then
         self._syncService:syncGroup(group, "CREATE")
     end
@@ -209,13 +275,15 @@ function GroupService:deleteGroup(groupId, requesterName)
     local group = self._groupRepository:findById(groupId)
     if not group then return false, "Grupo não encontrado." end
 
-    if requesterName and not group:canEdit(requesterName) then
-        return false, "Apenas o criador do grupo pode excluí-lo."
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not group:canEdit(requesterName, nil, myGuid) then
+        return false, "Apenas o líder do grupo pode excluí-lo."
     end
 
-    local ok = self._groupRepository:delete(groupId)
+    local deletedAt = getServerNow()
+    local ok = self._groupRepository:delete(groupId, deletedAt)
     if ok and self._syncService and self._syncService.syncGroupDelete then
-        self._syncService:syncGroupDelete(groupId)
+        self._syncService:syncGroupDelete(groupId, deletedAt)
     end
     return ok, nil
 end
@@ -235,39 +303,45 @@ function GroupService:updateGroupDetails(groupId, name, groupType, leaderName, t
     local group = self._groupRepository:findById(groupId)
     if not group then return false, curL["GROUP_SVC_ERR_NOT_FOUND"] or "Grupo não encontrado." end
 
-    if requesterName and not group:canEdit(requesterName) then
-        return false, "Apenas o criador do grupo tem permissão para editá-lo."
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not group:canEdit(requesterName, nil, myGuid) then
+        return false, "Apenas o líder do grupo tem permissão para editá-lo."
     end
 
     if name and not name:match("^%s*$") then
-        group:setName(name:match("^%s*(.-)%s*$"))
+        local cleanName = sanitizeTextField(name, GROUP_MAX_NAME_CHARS)
+        if cleanName ~= "" then
+            group:setName(cleanName)
+        end
     end
 
-    if groupType and RAW_GROUP_TYPES and RAW_GROUP_TYPES[groupType] then
+    if groupType and GroupType and GroupType[groupType] then
         group:setType(groupType)
     end
 
     if timeStr ~= nil then
-        group:setTime(timeStr:match("^%s*(.-)%s*$") or "")
+        group:setTime(sanitizeTextField(timeStr, GROUP_MAX_TIME_CHARS))
     end
 
     if descStr ~= nil then
-        group:setDescription(descStr:match("^%s*(.-)%s*$") or "")
+        group:setDescription(sanitizeTextField(descStr, GROUP_MAX_DESC_CHARS))
     end
 
     if leaderName and not leaderName:match("^%s*$") then
-        local cleanLeader = leaderName:match("^%s*(.-)%s*$")
-        if not group:hasMember(cleanLeader) then
-            local classToken, level = self:getMemberDetails(cleanLeader)
-            local defaultRole = (group:getType() ~= GroupType.MISC) and GroupRole.DPS or GroupRole.NONE
-            group:addMember(cleanLeader, defaultRole, classToken, level)
+        local cleanLeader = sanitizeTextField(leaderName, 40)
+        if cleanLeader ~= "" then
+            if not group:hasMember(cleanLeader) then
+                local classToken, level = self:getMemberDetails(cleanLeader)
+                local defaultRole = (group:getType() ~= GroupType.MISC) and GroupRole.DPS or GroupRole.NONE
+                group:addMember(cleanLeader, defaultRole, classToken, level)
+            end
+            group:setLeader(cleanLeader)
         end
-        group:setLeader(cleanLeader)
     end
 
-    group:setUpdatedAt(time())
+    group:setUpdatedAt(getServerNow())
 
-    local ok = self._groupRepository:save(group)
+    local ok = self._groupRepository:save(group, true)
     if ok and self._syncService and self._syncService.syncGroup then
         self._syncService:syncGroup(group, "UPDATE")
     end
@@ -294,8 +368,9 @@ function GroupService:addMemberToGroup(groupId, memberName, role, requesterName)
         return false, curL["GROUP_SVC_ERR_NOT_FOUND"] or "Grupo não encontrado."
     end
 
-    if requesterName and not group:canEdit(requesterName) then
-        return false, "Apenas o criador do grupo tem permissão para adicionar membros."
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not group:canEdit(requesterName, nil, myGuid) then
+        return false, "Apenas o líder do grupo tem permissão para adicionar membros."
     end
 
     local cleanName = memberName:match("^%s*(.-)%s*$")
@@ -314,9 +389,9 @@ function GroupService:addMemberToGroup(groupId, memberName, role, requesterName)
 
     local classToken, level = self:getMemberDetails(cleanName)
     group:addMember(cleanName, role, classToken, level)
-    group:setUpdatedAt(time())
+    group:setUpdatedAt(getServerNow())
 
-    local ok = self._groupRepository:save(group)
+    local ok = self._groupRepository:save(group, true)
     if ok then
         -- REQUISITO: Se o membro entrar no grupo, a atualização deve acontecer na hora!
         -- 1. Se o membro possuía card no Procurando Grupo, exclui e sincroniza a remoção imediatamente
@@ -353,11 +428,12 @@ function GroupService:removeMemberFromGroup(groupId, memberName, requesterName)
     local group = self._groupRepository:findById(groupId)
     if not group then return false, curL["GROUP_SVC_ERR_NOT_FOUND"] or "Grupo não encontrado." end
 
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
     if requesterName then
         local reqClean = (requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$"):lower()
         local memClean = (memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$"):lower()
-        if reqClean ~= memClean and not group:canEdit(requesterName) then
-            return false, "Apenas o criador do grupo pode remover outros membros."
+        if reqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
+            return false, "Apenas o líder do grupo pode remover outros membros."
         end
     end
 
@@ -366,8 +442,8 @@ function GroupService:removeMemberFromGroup(groupId, memberName, requesterName)
         return false, curL["GROUP_SVC_ERR_MEMBER_NOT_IN"] or "Membro não encontrado no grupo."
     end
 
-    group:setUpdatedAt(time())
-    self._groupRepository:save(group)
+    group:setUpdatedAt(getServerNow())
+    self._groupRepository:save(group, true)
 
     if self._syncService and self._syncService.syncGroup then
         self._syncService:syncGroup(group, "UPDATE")
@@ -388,8 +464,9 @@ function GroupService:setGroupLeader(groupId, newLeaderName, requesterName)
     local group = self._groupRepository:findById(groupId)
     if not group then return false, curL["GROUP_SVC_ERR_NOT_FOUND"] or "Grupo não encontrado." end
 
-    if requesterName and not group:canEdit(requesterName) then
-        return false, "Apenas o criador do grupo pode alterar o líder."
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
+    if requesterName and not group:canEdit(requesterName, nil, myGuid) then
+        return false, "Apenas o líder do grupo pode alterar o líder."
     end
 
     if not group:hasMember(newLeaderName) then
@@ -397,8 +474,8 @@ function GroupService:setGroupLeader(groupId, newLeaderName, requesterName)
     end
 
     group:setLeader(newLeaderName)
-    group:setUpdatedAt(time())
-    self._groupRepository:save(group)
+    group:setUpdatedAt(getServerNow())
+    self._groupRepository:save(group, true)
 
     if self._syncService and self._syncService.syncGroup then
         self._syncService:syncGroup(group, "UPDATE")
@@ -420,18 +497,19 @@ function GroupService:setMemberRole(groupId, memberName, role, requesterName)
     local group = self._groupRepository:findById(groupId)
     if not group then return false, curL["GROUP_SVC_ERR_NOT_FOUND"] or "Grupo não encontrado." end
 
+    local myGuid = (UnitGUID and UnitGUID("player")) or ""
     if requesterName then
         local reqClean = (requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$"):lower()
         local memClean = (memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$"):lower()
-        if reqClean ~= memClean and not group:canEdit(requesterName) then
+        if reqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
             return false, "Sem permissão para alterar função deste membro."
         end
     end
 
     local ok = group:setMemberRole(memberName, role)
     if ok then
-        group:setUpdatedAt(time())
-        self._groupRepository:save(group)
+        group:setUpdatedAt(getServerNow())
+        self._groupRepository:save(group, true)
         if self._syncService and self._syncService.syncGroup then
             self._syncService:syncGroup(group, "UPDATE")
         end
@@ -465,41 +543,8 @@ end
 -- MÉTODOS DE PROCURANDO GRUPO (LFG DASHBOARD)
 -- =========================================================================
 
-local LFG_MAX_TIME_CHARS = 40
-local LFG_MAX_DESC_CHARS = 120
-
-local function getServerNow()
-    if GetServerTime then
-        local st = GetServerTime()
-        if st and st > 0 then return st end
-    end
-    if time then
-        local t = time()
-        if t and t > 0 then return t end
-    end
-    if os and os.time then
-        return os.time()
-    end
-    return 0
-end
-
 local function sanitizeLFGField(str, maxChars)
-    if type(str) ~= "string" then return "" end
-    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
-    s = s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-    if maxChars and maxChars > 0 and #s > maxChars then
-        -- Corta preservando fronteira de caractere UTF-8
-        local cut = maxChars
-        while cut > 0 do
-            local b = string.byte(s, cut + 1)
-            if not b or b < 128 or b >= 192 then
-                break
-            end
-            cut = cut - 1
-        end
-        s = s:sub(1, cut)
-    end
-    return s
+    return sanitizeTextField(str, maxChars)
 end
 
 --- Cria um card de Procurando Grupo (LFG).
@@ -720,7 +765,10 @@ function GroupService:inviteGroupToParty(groupId)
     if not group then return 0 end
 
     local members = group:getMembers() or {}
-    local myName = UnitName and UnitName("player") or ""
+    local myName = (UnitName and UnitName("player")) or ""
+    local myFullName = self:resolveCreatorName() or myName
+    local myFirstLower = ((myName:match("^[^-]+") or myName):match("^(%S+)") or ""):lower()
+    local myFullLower = ((myFullName:match("^[^-]+") or myFullName):match("^%s*(.-)%s*$") or ""):lower()
     local invited = 0
 
     local totalMembers = #members
@@ -733,14 +781,20 @@ function GroupService:inviteGroupToParty(groupId)
     end
 
     for _, m in ipairs(members) do
-        local target = m.name
-        if target and target ~= "" and target:lower() ~= myName:lower() then
-            if C_PartyInfo and C_PartyInfo.InviteUnit then
-                pcall(C_PartyInfo.InviteUnit, target)
-                invited = invited + 1
-            elseif InviteUnit then
-                pcall(InviteUnit, target)
-                invited = invited + 1
+        local rawTarget = m.name
+        if rawTarget and rawTarget ~= "" then
+            local noRealm = (rawTarget:match("^[^-]+") or rawTarget):match("^%s*(.-)%s*$") or ""
+            local firstOnly = noRealm:match("^(%S+)") or noRealm
+            local isSelfTarget = (noRealm:lower() == myFullLower)
+                or (myFirstLower ~= "" and firstOnly:lower() == myFirstLower)
+            if not isSelfTarget and firstOnly ~= "" then
+                if C_PartyInfo and C_PartyInfo.InviteUnit then
+                    pcall(C_PartyInfo.InviteUnit, firstOnly)
+                    invited = invited + 1
+                elseif InviteUnit then
+                    pcall(InviteUnit, firstOnly)
+                    invited = invited + 1
+                end
             end
         end
     end

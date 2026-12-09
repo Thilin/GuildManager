@@ -60,14 +60,30 @@ GroupRole = setmetatable({}, enumMetaRoles)
 ---@field private _type GroupType @Tipo: DUNGEON, RAID, MISC, FARM, QUESTS, PVP
 ---@field private _leader string @Nome do membro líder do grupo
 ---@field private _creator string @Nome do criador do grupo (nome e sobrenome)
+---@field private _creatorGuid string @GUID do criador do grupo (opcional)
 ---@field private _time string @Horário previsto do grupo
 ---@field private _description string @Descrição detalhada do grupo
 ---@field private _note string @Anotação legada / compatibilidade
----@field private _createdAt number @Timestamp de criação
----@field private _updatedAt number @Timestamp da última alteração
+---@field private _createdAt number @Timestamp do servidor de criação
+---@field private _updatedAt number @Timestamp do servidor da última alteração
 ---@field private _members GroupMemberData[] @Lista de membros do grupo
 Group = {}
 Group.__index = Group
+
+local function getServerNow()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
 
 --- Construtor da entidade Group.
 ---@param data table|nil @Tabela com os atributos iniciais do grupo
@@ -75,17 +91,19 @@ Group.__index = Group
 function Group:new(data)
     local instance = setmetatable({}, self)
     data = data or {}
+    local now = getServerNow()
 
-    instance._id = data.id or (string.format("grp_%d_%d", time(), math.random(1000, 9999)))
+    instance._id = data.id or (string.format("grp_%d_%d", now, math.random(1000, 9999)))
     instance._name = data.name or "Novo Grupo"
     instance._type = data.type or GroupType.DUNGEON
     instance._leader = data.leader or ""
     instance._creator = data.creator or instance._leader or ""
+    instance._creatorGuid = data.creatorGuid or ""
     instance._time = data.time or data.note or ""
     instance._description = data.description or ""
     instance._note = data.note or instance._time or ""
-    instance._createdAt = tonumber(data.createdAt) or time()
-    instance._updatedAt = tonumber(data.updatedAt) or instance._createdAt or time()
+    instance._createdAt = tonumber(data.createdAt) or now
+    instance._updatedAt = tonumber(data.updatedAt) or instance._createdAt or now
     instance._members = {}
 
     if type(data.members) == "table" then
@@ -96,7 +114,7 @@ function Group:new(data)
                     role = m.role or GroupRole.NONE,
                     class = m.class or "",
                     level = tonumber(m.level) or 1,
-                    addedAt = m.addedAt or time(),
+                    addedAt = tonumber(m.addedAt) or now,
                 })
             end
         end
@@ -135,9 +153,12 @@ end
 function Group:setCreator(creatorName)
     if type(creatorName) == "string" then
         self._creator = creatorName
-        self._updatedAt = time()
+        self._updatedAt = getServerNow()
     end
 end
+
+function Group:getCreatorGuid() return self._creatorGuid or "" end
+function Group:setCreatorGuid(g) self._creatorGuid = g or "" end
 
 function Group:getTime()
     if self._time and self._time ~= "" then
@@ -149,25 +170,26 @@ end
 function Group:setTime(timeStr)
     self._time = timeStr or ""
     self._note = self._time
-    self._updatedAt = time()
+    self._updatedAt = getServerNow()
 end
 
 function Group:getDescription() return self._description or "" end
 function Group:setDescription(desc)
     self._description = desc or ""
-    self._updatedAt = time()
+    self._updatedAt = getServerNow()
 end
 
 function Group:getNote() return self:getTime() end
 function Group:setNote(note)
     self._note = note or ""
     self._time = note or ""
-    self._updatedAt = time()
+    self._updatedAt = getServerNow()
 end
 
 function Group:getCreatedAt() return self._createdAt end
-function Group:getUpdatedAt() return self._updatedAt or self._createdAt or time() end
-function Group:setUpdatedAt(ts) self._updatedAt = tonumber(ts) or time() end
+function Group:setCreatedAt(ts) self._createdAt = tonumber(ts) or getServerNow() end
+function Group:getUpdatedAt() return self._updatedAt or self._createdAt or getServerNow() end
+function Group:setUpdatedAt(ts) self._updatedAt = tonumber(ts) or getServerNow() end
 
 function Group:getMembers() return self._members end
 
@@ -214,7 +236,7 @@ function Group:addMember(name, role, class, level)
         role = role,
         class = class or "",
         level = tonumber(level) or 1,
-        addedAt = time(),
+        addedAt = getServerNow(),
     })
     return true
 end
@@ -274,12 +296,12 @@ function Group:getRoleCounts()
     return counts
 end
 
-function Group:isCreator(playerName)
-    if not playerName or playerName == "" then
-        return false
-    end
-    local creator = self:getCreator()
-    if not creator or creator == "" then
+--- Helper interno para comparar se dois nomes de personagem representam a mesma pessoa (evitando colisão de primeiro nome).
+---@param nameA string|nil
+---@param nameB string|nil
+---@return boolean
+local function isSameCharacterName(nameA, nameB)
+    if not nameA or nameA == "" or not nameB or nameB == "" then
         return false
     end
 
@@ -288,30 +310,72 @@ function Group:isCreator(playerName)
         return c:lower()
     end
 
-    local pNorm = normalize(playerName)
-    local cNorm = normalize(creator)
+    local aNorm = normalize(nameA)
+    local bNorm = normalize(nameB)
+    if aNorm == bNorm then return true end
 
-    if pNorm == cNorm then return true end
-
-    local pFirst = pNorm:match("^(%S+)") or pNorm
-    local cFirst = cNorm:match("^(%S+)") or cNorm
-    if pFirst == cFirst then return true end
-
+    local aResolved = aNorm
+    local bResolved = bNorm
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
-        local pResolved = normalize(_G.GM.memberService:resolveFullName(playerName) or "")
-        local cResolved = normalize(_G.GM.memberService:resolveFullName(creator) or "")
-        if pResolved ~= "" and (pResolved == cNorm or pResolved == cResolved) then return true end
-        if cResolved ~= "" and (cResolved == pNorm or cResolved == pResolved) then return true end
+        local aRes = normalize(_G.GM.memberService:resolveFullName(nameA) or "")
+        local bRes = normalize(_G.GM.memberService:resolveFullName(nameB) or "")
+        if aRes ~= "" then aResolved = aRes end
+        if bRes ~= "" then bResolved = bRes end
+        if aResolved == bResolved or aResolved == bNorm or bResolved == aNorm then
+            return true
+        end
     end
 
-    return false
+    -- Se ambos possuem sobrenome após resolução e são diferentes, NÃO são a mesma pessoa!
+    local aHasSurname = aResolved:find("%s") ~= nil
+    local bHasSurname = bResolved:find("%s") ~= nil
+    if aHasSurname and bHasSurname then
+        return false
+    end
+
+    local aFirst = aResolved:match("^(%S+)") or aResolved
+    local bFirst = bResolved:match("^(%S+)") or bResolved
+    return aFirst == bFirst
 end
 
-function Group:canEdit(playerName, isGuildLeader)
-    if isGuildLeader == true or (IsGuildLeader and IsGuildLeader() == true) then
-        return true
+function Group:isLeader(playerName, playerGuid)
+    local leader = self:getLeader()
+    if not leader or leader == "" then
+        return false
     end
-    return self:isCreator(playerName)
+    if playerGuid and playerGuid ~= "" and _G.GM and _G.GM.memberService and _G.GM.memberService.getMember then
+        local m = _G.GM.memberService:getMember(leader)
+        if m and m.getGuid and m:getGuid() ~= "" then
+            return playerGuid == m:getGuid()
+        end
+    end
+    return isSameCharacterName(playerName, leader)
+end
+
+function Group:isCreator(playerName, playerGuid)
+    if playerGuid and playerGuid ~= "" and self._creatorGuid and self._creatorGuid ~= "" then
+        return playerGuid == self._creatorGuid
+    end
+    local creator = self:getCreator()
+    if not creator or creator == "" then
+        return false
+    end
+    return isSameCharacterName(playerName, creator)
+end
+
+--- Verifica se o jogador pode editar/gerenciar o grupo.
+--- Regra: SOMENTE o líder atual do grupo criado pode editar o grupo.
+--- (Fallback apenas se o grupo estiver órfão sem líder definido.)
+---@param playerName string|nil
+---@param _isGuildLeader boolean|nil @Ignorado — apenas o líder do grupo pode editar
+---@param playerGuid string|nil
+---@return boolean
+function Group:canEdit(playerName, _isGuildLeader, playerGuid)
+    local leader = self:getLeader()
+    if leader and leader ~= "" then
+        return self:isLeader(playerName, playerGuid)
+    end
+    return self:isCreator(playerName, playerGuid)
 end
 
 function Group:serialize()
@@ -332,6 +396,7 @@ function Group:serialize()
         type = self._type,
         leader = self._leader,
         creator = self:getCreator(),
+        creatorGuid = self._creatorGuid or "",
         time = self:getTime(),
         description = self:getDescription(),
         note = self._note,

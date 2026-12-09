@@ -86,7 +86,7 @@ function GroupController:initHooks()
                 pcall(function() self:refreshGroups() end)
                 return true
             else
-                print("|cffff4444[GuildManager]|r " .. (err or "Apenas o criador do grupo pode excluí-lo."))
+                print("|cffff4444[GuildManager]|r " .. (err or "Apenas o líder do grupo pode excluí-lo."))
                 return false, err
             end
         end)
@@ -319,9 +319,14 @@ function GroupController:show()
         _G.GM.minimapButton:clearGroupNotifications()
     end
 
-    -- Solicita cards LFG atualizados de colegas online (pedido leve com cooldown de 60s)
-    if _G.GM and _G.GM.syncService and _G.GM.syncService.requestLFGSync then
-        pcall(function() _G.GM.syncService:requestLFGSync() end)
+    -- Solicita grupos e cards LFG atualizados de colegas online (pedidos leves com cooldown de 60s)
+    if _G.GM and _G.GM.syncService then
+        if _G.GM.syncService.requestGroupsSync then
+            pcall(function() _G.GM.syncService:requestGroupsSync() end)
+        end
+        if _G.GM.syncService.requestLFGSync then
+            pcall(function() _G.GM.syncService:requestLFGSync() end)
+        end
     end
 
     self:refreshGroups()

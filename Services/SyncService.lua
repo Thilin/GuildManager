@@ -87,7 +87,7 @@ local MAX_OUTBOX_SIZE = 150           -- Limite máximo de itens simultâneos na
 local MAX_QUEUE_SIZE = 250            -- Capacidade máxima da fila compassada para proteção contra vazamento de memória
 local BULK_SYNC_BATCH_SIZE = 4        -- Quantidade de membros processados por tick durante sync completo (zero travamento de frame)
 local LFG_SYNC_INTERVAL = 3 * 60      -- Transmissão periódica de cards de LFG ativos (3 minutos = 180s)
-local GROUPS_SYNC_INTERVAL = 60 * 60  -- Sincronização periódica de grupos criados (1 hora = 3600s)
+local GROUPS_SYNC_INTERVAL = 3 * 60   -- Sincronização periódica P2P de grupos criados (3 minutos = 180s)
 
 --- Envia mensagem de addon com suporte a ChatThrottleLib para proteção total contra limite de mensagens
 local function safeSendAddonMessage(prefix, text, channel, target, prio)
@@ -178,6 +178,13 @@ function SyncService:new(memberService, locationService, settingsService, guildR
     instance._lastLFGReqSent = 0
     instance._lfgP2PResponseScheduled = false
     instance._lfgPartyPopupPrompted = false
+
+    -- Controle P2P e remontagem de chunks de Grupos
+    instance._recentGroupSeen = {}
+    instance._lastGroupReqSent = 0
+    instance._groupP2PResponseScheduled = false
+    instance._incomingGroupChunks = {}
+    instance._partyGroupAddPrompted = {}
     instance._syncChatFrame = nil
     instance._previousGroupMembers = nil
 
@@ -700,25 +707,10 @@ function SyncService:processBulkSyncStep()
             end)
         end
 
-        local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-        if isLeader then
-            pcall(function()
-                self:broadcastAllGroups(true)
-            end)
-        else
-            pcall(function()
-                local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
-                if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll then
-                    for _, g in ipairs(_G.GM.groupRepository:findAll()) do
-                        if g:isCreator(myName) then
-                            self:syncGroup(g, "UPDATE", true)
-                        end
-                    end
-                end
-            end)
-        end
-
-        -- Retransmissão P2P de LFG: qualquer membro online compartilha os cards ativos e tombstones conhecidos (com supressão de duplicatas)
+        -- Retransmissão P2P de Grupos e LFG: qualquer membro online compartilha grupos/cards ativos e tombstones (com supressão de duplicatas)
+        pcall(function()
+            self:broadcastKnownGroupsP2P(true, 45)
+        end)
         pcall(function()
             self:broadcastKnownLFGCardsP2P(true, 45)
         end)
@@ -1712,24 +1704,50 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
     -- =========================================================================
-    -- PROPOSTA DE GRUPO (GRP_PROP: Criador -> Todos os membros + Líder da Guilda)
+    -- SOLICITAÇÃO LEVE DE GRUPOS (GRP_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
-    elseif tag == "GRP_PROP" then
-        local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
+    elseif tag == "GRP_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        if not self._groupP2PResponseScheduled then
+            self._groupP2PResponseScheduled = true
+            local jitter = 0.5 + (math.random(0, 30) / 10.0) -- 0.5s a 3.5s
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._groupP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    pcall(function() self:broadcastKnownGroupsP2P(true, 45) end)
+                end)
+            else
+                self._groupP2PResponseScheduled = false
+                pcall(function() self:broadcastKnownGroupsP2P(true, 45) end)
+            end
+        end
 
+    -- =========================================================================
+    -- PROTOCOLO FRAGMENTADO DE GRUPO (GRP_HDR / GRP_DESC / GRP_MEM — suporta até 40 membros)
+    -- =========================================================================
+    elseif tag == "GRP_HDR" then
         local action = arg1 or "UPDATE"
         local groupId = arg2
         if not groupId or groupId == "" then return end
 
-        if action == "DELETE" then
-            if _G.GM and _G.GM.groupRepository then
-                _G.GM.groupRepository:delete(groupId)
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentGroupSeen = self._recentGroupSeen or {}
+        self._incomingGroupChunks = self._incomingGroupChunks or {}
+
+        -- Se o grupo possui tombstone local de exclusão, rejeita e avisa com counter-DELETE
+        if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.isDeleted and _G.GM.groupRepository:isDeleted(groupId) then
+            local delMap = _G.GM.groupRepository.getDeletedMap and _G.GM.groupRepository:getDeletedMap() or {}
+            local delTs = delMap[groupId] or getCurrentTimestamp()
+            local cbKey = "GRP_DEL:" .. groupId
+            if not self._lastCounterBroadcast[cbKey] or (nowMono - self._lastCounterBroadcast[cbKey]) >= COUNTER_BROADCAST_COOLDOWN then
+                self._lastCounterBroadcast[cbKey] = nowMono
+                self:syncGroupDelete(groupId, delTs, true)
             end
-            if isLocalLeader then
-                local payload = string.format("GRP_DATA~DELETE~%s", groupId)
-                safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-            end
-            self:refreshActiveViews()
             return
         end
 
@@ -1737,7 +1755,162 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         local gTime = arg4 or ""
         local gLeader = arg5 or ""
         local gCreator = arg6 or ""
-        local gUpdatedAt = tonumber(arg7) or time()
+        local gCreatedAt = tonumber(arg7) or getCurrentTimestamp()
+        local gUpdatedAt = tonumber(arg8) or gCreatedAt
+        local totalChunks = tonumber(arg9) or 0
+        local hasDesc = (arg10 == "1")
+        local gName = arg11 or "Novo Grupo"
+
+        local buf = self._incomingGroupChunks[groupId]
+        if not buf or gUpdatedAt > (buf.updatedAt or 0) then
+            buf = {
+                updatedAt = gUpdatedAt,
+                receivedAt = nowMono,
+                chunks = {},
+                receivedChunkCount = 0,
+                desc = "",
+                descReceived = false,
+            }
+            self._incomingGroupChunks[groupId] = buf
+        elseif gUpdatedAt < (buf.updatedAt or 0) then
+            return
+        end
+
+        buf.header = {
+            action = action,
+            id = groupId,
+            type = gType,
+            time = gTime,
+            leader = gLeader,
+            creator = gCreator,
+            createdAt = gCreatedAt,
+            updatedAt = gUpdatedAt,
+            name = gName,
+        }
+        buf.totalChunks = totalChunks
+        buf.hasDesc = hasDesc
+        buf.receivedAt = nowMono
+        buf.senderClean = senderClean
+
+        self:_tryAssembleIncomingGroup(groupId)
+
+    elseif tag == "GRP_DESC" then
+        local groupId = arg1
+        local gUpdatedAt = tonumber(arg2) or 0
+        local gDesc = arg3 or ""
+        if not groupId or groupId == "" then return end
+        if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.isDeleted and _G.GM.groupRepository:isDeleted(groupId) then
+            return
+        end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._incomingGroupChunks = self._incomingGroupChunks or {}
+        local buf = self._incomingGroupChunks[groupId]
+        if not buf or gUpdatedAt > (buf.updatedAt or 0) then
+            buf = {
+                updatedAt = gUpdatedAt,
+                receivedAt = nowMono,
+                chunks = {},
+                receivedChunkCount = 0,
+                desc = "",
+                descReceived = false,
+                senderClean = senderClean,
+            }
+            self._incomingGroupChunks[groupId] = buf
+        elseif gUpdatedAt < (buf.updatedAt or 0) then
+            return
+        end
+
+        buf.desc = gDesc
+        buf.descReceived = true
+        buf.receivedAt = nowMono
+        self:_tryAssembleIncomingGroup(groupId)
+
+    elseif tag == "GRP_MEM" then
+        local groupId = arg1
+        local gUpdatedAt = tonumber(arg2) or 0
+        local chunkIdx = tonumber(arg3) or 0
+        local totalChunks = tonumber(arg4) or 0
+        local membersCsv = arg5 or ""
+        if not groupId or groupId == "" or chunkIdx < 1 then return end
+        if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.isDeleted and _G.GM.groupRepository:isDeleted(groupId) then
+            return
+        end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._incomingGroupChunks = self._incomingGroupChunks or {}
+        local buf = self._incomingGroupChunks[groupId]
+        if not buf or gUpdatedAt > (buf.updatedAt or 0) then
+            buf = {
+                updatedAt = gUpdatedAt,
+                receivedAt = nowMono,
+                chunks = {},
+                receivedChunkCount = 0,
+                desc = "",
+                descReceived = false,
+                totalChunks = totalChunks,
+                senderClean = senderClean,
+            }
+            self._incomingGroupChunks[groupId] = buf
+        elseif gUpdatedAt < (buf.updatedAt or 0) then
+            return
+        end
+
+        if not buf.chunks[chunkIdx] then
+            buf.receivedChunkCount = (buf.receivedChunkCount or 0) + 1
+        end
+        buf.chunks[chunkIdx] = membersCsv
+        if totalChunks > 0 and not buf.totalChunks then
+            buf.totalChunks = totalChunks
+        end
+        buf.receivedAt = nowMono
+        self:_tryAssembleIncomingGroup(groupId)
+
+    -- =========================================================================
+    -- EXCLUSÃO E COMPATIBILIDADE LEGADA DE GRUPO (GRP_PROP / GRP_DATA)
+    -- =========================================================================
+    elseif tag == "GRP_PROP" or tag == "GRP_DATA" then
+        local action = arg1 or "UPDATE"
+        local groupId = arg2
+        if not groupId or groupId == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentGroupSeen = self._recentGroupSeen or {}
+
+        if action == "DELETE" then
+            local deletedAt = tonumber(arg3) or getCurrentTimestamp()
+            self._recentGroupSeen["DEL:" .. groupId] = nowMono
+            if self._incomingGroupChunks then
+                self._incomingGroupChunks[groupId] = nil
+            end
+            if _G.GM and _G.GM.groupRepository then
+                if _G.GM.groupRepository.markDeleted then
+                    _G.GM.groupRepository:markDeleted(groupId, deletedAt)
+                else
+                    _G.GM.groupRepository:delete(groupId, deletedAt)
+                end
+            end
+            self:refreshActiveViews()
+            return
+        end
+
+        -- Se já existe tombstone local, rejeita e devolve counter-DELETE
+        if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.isDeleted and _G.GM.groupRepository:isDeleted(groupId) then
+            local delMap = _G.GM.groupRepository.getDeletedMap and _G.GM.groupRepository:getDeletedMap() or {}
+            local delTs = delMap[groupId] or getCurrentTimestamp()
+            local cbKey = "GRP_DEL:" .. groupId
+            if not self._lastCounterBroadcast[cbKey] or (nowMono - self._lastCounterBroadcast[cbKey]) >= COUNTER_BROADCAST_COOLDOWN then
+                self._lastCounterBroadcast[cbKey] = nowMono
+                self:syncGroupDelete(groupId, delTs, true)
+            end
+            return
+        end
+
+        local gType = arg3 or "DUNGEON"
+        local gTime = arg4 or ""
+        local gLeader = arg5 or ""
+        local gCreator = arg6 or ""
+        local gUpdatedAt = tonumber(arg7) or getCurrentTimestamp()
         local gName = arg8 or "Novo Grupo"
         local gDesc = arg9 or ""
         local membersCsv = arg10 or ""
@@ -1752,7 +1925,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
                         role = r or "NONE",
                         class = c or "",
                         level = tonumber(l) or 1,
-                        addedAt = time(),
+                        addedAt = getCurrentTimestamp(),
                     })
                 end
             end
@@ -1771,85 +1944,17 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
             members = membersList,
         })
 
+        local prevSeen = self._recentGroupSeen[groupId]
+        if type(prevSeen) ~= "table" or gUpdatedAt >= (prevSeen.updatedAt or 0) then
+            self._recentGroupSeen[groupId] = { time = nowMono, updatedAt = gUpdatedAt }
+        end
+
+        local saved = false
         if _G.GM and _G.GM.groupRepository then
-            _G.GM.groupRepository:save(group)
+            saved = _G.GM.groupRepository:save(group)
         end
 
-        if action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
-            self._notifiedGroupIds[groupId] = true
-            if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
-                local author = (gCreator ~= "" and gCreator) or (gLeader ~= "" and gLeader) or senderClean
-                _G.GM.minimapButton:notifyGroupOrLFG("GROUP", gName, author)
-            end
-        end
-
-        -- Líder também replica como dado oficial para persistência (GRP_DATA)
-        if isLocalLeader then
-            local payload = string.format("GRP_DATA~%s~%s~%s~%s~%s~%s~%d~%s~%s~%s",
-                action, groupId, gType, gTime, gLeader, gCreator, gUpdatedAt, gName, gDesc, membersCsv)
-            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-        end
-        self:refreshActiveViews()
-
-    -- =========================================================================
-    -- DADOS OFICIAIS DE GRUPO (GRP_DATA: Líder/Membros -> Todos os membros)
-    -- =========================================================================
-    elseif tag == "GRP_DATA" then
-        local action = arg1 or "UPDATE"
-        local groupId = arg2
-        if not groupId or groupId == "" then return end
-
-        if action == "DELETE" then
-            if _G.GM and _G.GM.groupRepository then
-                _G.GM.groupRepository:delete(groupId)
-            end
-            self:refreshActiveViews()
-            return
-        end
-
-        local gType = arg3 or "DUNGEON"
-        local gTime = arg4 or ""
-        local gLeader = arg5 or ""
-        local gCreator = arg6 or ""
-        local gUpdatedAt = tonumber(arg7) or time()
-        local gName = arg8 or "Novo Grupo"
-        local gDesc = arg9 or ""
-        local membersCsv = arg10 or ""
-
-        local membersList = {}
-        if membersCsv ~= "" then
-            for item in membersCsv:gmatch("[^;]+") do
-                local n, r, c, l = item:match("^(.-)/(.-)/(.-)/(.-)$")
-                if n and n ~= "" then
-                    table.insert(membersList, {
-                        name = n,
-                        role = r or "NONE",
-                        class = c or "",
-                        level = tonumber(l) or 1,
-                        addedAt = time(),
-                    })
-                end
-            end
-        end
-
-        local group = Group:new({
-            id = groupId,
-            name = gName,
-            type = gType,
-            time = gTime,
-            leader = gLeader,
-            creator = gCreator,
-            description = gDesc,
-            note = gTime,
-            updatedAt = gUpdatedAt,
-            members = membersList,
-        })
-
-        if _G.GM and _G.GM.groupRepository then
-            _G.GM.groupRepository:save(group)
-        end
-
-        if action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
+        if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
             self._notifiedGroupIds[groupId] = true
             if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
                 local author = (gCreator ~= "" and gCreator) or (gLeader ~= "" and gLeader) or senderClean
@@ -2279,68 +2384,8 @@ function SyncService:requestOrdersSync()
     self:enqueuePacket(payload, "GUILD")
 end
 
-local function serializeGroupMembers(members)
-    if type(members) ~= "table" then return "" end
-    local parts = {}
-    for _, m in ipairs(members) do
-        local mName = (m.name or ""):gsub("[~/;]", "-")
-        local mRole = m.role or "NONE"
-        local mClass = m.class or ""
-        local mLvl = tostring(m.level or 1)
-        table.insert(parts, string.format("%s/%s/%s/%s", mName, mRole, mClass, mLvl))
-    end
-    return table.concat(parts, ";")
-end
-
---- Sincroniza criação ou alteração de um grupo.
---- Regra: O sync acontece primeiro entre o criador e o líder da guilda,
---- e então do líder da guilda para os outros membros da guilda.
----@param group Group
----@param action string|nil @"CREATE", "UPDATE"
----@param queuedOnly boolean|nil
-function SyncService:syncGroup(group, action, queuedOnly)
-    if not group or not group.getId then return end
-    action = action or "UPDATE"
-    local gId = group:getId()
-    local gType = group:getType() or "DUNGEON"
-    local gTime = (group:getTime() or ""):gsub("[~]", "-")
-    local gLeader = (group:getLeader() or ""):gsub("[~]", "-")
-    local gCreator = (group:getCreator() or ""):gsub("[~]", "-")
-    local gUpdatedAt = tonumber(group:getUpdatedAt()) or time()
-    local gName = (group:getName() or ""):gsub("[~]", "-")
-    local gDesc = (group:getDescription() or ""):gsub("[~]", "-")
-    local membersCsv = serializeGroupMembers(group:getMembers())
-
-    local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-    local tag = isLocalLeader and "GRP_DATA" or "GRP_PROP"
-
-    local payload = string.format("%s~%s~%s~%s~%s~%s~%s~%d~%s~%s~%s",
-        tag, action, gId, gType, gTime, gLeader, gCreator, gUpdatedAt, gName, gDesc, membersCsv)
-
-    if IsInGuild and IsInGuild() then
-        if queuedOnly then
-            self:enqueuePacket(payload, "GUILD")
-        else
-            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-        end
-    end
-end
-
---- Sincroniza a exclusão de um grupo.
----@param groupId string
-function SyncService:syncGroupDelete(groupId)
-    if not groupId or groupId == "" then return end
-    local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-    local tag = isLocalLeader and "GRP_DATA" or "GRP_PROP"
-    local payload = string.format("%s~DELETE~%s", tag, groupId)
-
-    if IsInGuild and IsInGuild() then
-        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-    end
-end
-
---- Sanitiza texto de LFG removendo quebras de linha, tabs, pipes e separadores (~) para envio seguro no canal Addon.
-local function sanitizeLFGText(str)
+--- Sanitiza texto removendo quebras de linha, tabs, pipes e separadores (~) para envio seguro no canal Addon.
+local function sanitizeAddonText(str)
     if type(str) ~= "string" then return "" end
     local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
     return s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
@@ -2359,6 +2404,255 @@ local function truncateUtf8Bytes(str, maxBytes)
         cut = cut - 1
     end
     return str:sub(1, cut)
+end
+
+--- Fragmenta a lista de membros de um grupo em chunks seguros (<= maxChunkBytes cada) para suportar até 40 membros.
+---@param members table[]
+---@param maxChunkBytes number|nil
+---@return string[]
+local function buildGroupMemberChunks(members, maxChunkBytes)
+    if type(members) ~= "table" or #members == 0 then return {} end
+    local limit = maxChunkBytes or 180
+    local chunks = {}
+    local currentParts = {}
+    local currentLen = 0
+
+    for _, m in ipairs(members) do
+        local mName = truncateUtf8Bytes(sanitizeAddonText(m.name or ""):gsub("[/;]", "-"), 36)
+        local mRole = sanitizeAddonText(m.role or "NONE"):gsub("[/;]", "-")
+        local mClass = sanitizeAddonText(m.class or ""):gsub("[/;]", "-")
+        local mLvl = tostring(tonumber(m.level) or 1)
+        local item = string.format("%s/%s/%s/%s", mName, mRole, mClass, mLvl)
+        local addedLen = (currentLen > 0 and (#item + 1) or #item)
+        if currentLen > 0 and (currentLen + addedLen) > limit then
+            table.insert(chunks, table.concat(currentParts, ";"))
+            currentParts = { item }
+            currentLen = #item
+        else
+            table.insert(currentParts, item)
+            currentLen = currentLen + addedLen
+        end
+    end
+
+    if #currentParts > 0 then
+        table.insert(chunks, table.concat(currentParts, ";"))
+    end
+    return chunks
+end
+
+--- Tenta remontar um grupo recebido via protocolo fragmentado (GRP_HDR + GRP_DESC + GRP_MEM).
+---@param groupId string
+function SyncService:_tryAssembleIncomingGroup(groupId)
+    if not self._incomingGroupChunks then return end
+    local buf = self._incomingGroupChunks[groupId]
+    if not buf or not buf.header then return end
+
+    local totalChunks = buf.totalChunks or 0
+    if buf.hasDesc and not buf.descReceived then return end
+    if (buf.receivedChunkCount or 0) < totalChunks then return end
+
+    local membersList = {}
+    local nowServer = getCurrentTimestamp()
+    for i = 1, totalChunks do
+        local csv = buf.chunks[i]
+        if csv and csv ~= "" then
+            for item in csv:gmatch("[^;]+") do
+                local n, r, c, l = item:match("^(.-)/(.-)/(.-)/(.-)$")
+                if n and n ~= "" then
+                    table.insert(membersList, {
+                        name = n,
+                        role = r or "NONE",
+                        class = c or "",
+                        level = tonumber(l) or 1,
+                        addedAt = nowServer,
+                    })
+                end
+            end
+        end
+    end
+
+    local h = buf.header
+    local group = Group:new({
+        id = h.id,
+        name = h.name,
+        type = h.type,
+        time = h.time,
+        leader = h.leader,
+        creator = h.creator,
+        description = buf.desc or "",
+        note = h.time,
+        createdAt = h.createdAt,
+        updatedAt = h.updatedAt,
+        members = membersList,
+    })
+
+    local nowMono = (GetTime and GetTime()) or 0
+    self._recentGroupSeen = self._recentGroupSeen or {}
+    local prevSeen = self._recentGroupSeen[groupId]
+    if type(prevSeen) ~= "table" or h.updatedAt >= (prevSeen.updatedAt or 0) then
+        self._recentGroupSeen[groupId] = { time = nowMono, updatedAt = h.updatedAt }
+    end
+
+    local saved = false
+    if _G.GM and _G.GM.groupRepository then
+        saved = _G.GM.groupRepository:save(group)
+    end
+
+    local senderClean = buf.senderClean or ""
+    self._incomingGroupChunks[groupId] = nil
+
+    if saved and h.action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
+        self._notifiedGroupIds[groupId] = true
+        if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
+            local author = (h.creator ~= "" and h.creator) or (h.leader ~= "" and h.leader) or senderClean
+            _G.GM.minimapButton:notifyGroupOrLFG("GROUP", h.name, author)
+        end
+    end
+
+    self:refreshActiveViews()
+end
+
+--- Sincroniza criação ou alteração de um grupo via protocolo P2P fragmentado (suporta até 40 membros dentro do limite de 255 bytes).
+---@param group Group
+---@param action string|nil @"CREATE", "UPDATE"
+---@param queuedOnly boolean|nil
+function SyncService:syncGroup(group, action, queuedOnly)
+    if not group or not group.getId then return end
+    action = action or "UPDATE"
+    local gId = sanitizeAddonText(group:getId())
+    local gType = sanitizeAddonText(group:getType() or "DUNGEON")
+    local gTime = truncateUtf8Bytes(sanitizeAddonText(group:getTime() or ""), 35)
+    local gLeader = truncateUtf8Bytes(sanitizeAddonText(group:getLeader() or ""), 32)
+    local gCreator = truncateUtf8Bytes(sanitizeAddonText(group:getCreator() or ""), 32)
+    local gCreatedAt = tonumber(group.getCreatedAt and group:getCreatedAt()) or getCurrentTimestamp()
+    local gUpdatedAt = tonumber(group.getUpdatedAt and group:getUpdatedAt()) or gCreatedAt
+    local gName = sanitizeAddonText(group:getName() or "Novo Grupo")
+    local gDesc = sanitizeAddonText(group:getDescription() or "")
+
+    local memberChunks = buildGroupMemberChunks(group:getMembers(), 180)
+    local totalChunks = #memberChunks
+    local hasDesc = (gDesc ~= "") and "1" or "0"
+
+    local hdrPrefix = string.format("GRP_HDR~%s~%s~%s~%s~%s~%s~%d~%d~%d~%s~",
+        action, gId, gType, gTime, gLeader, gCreator, gCreatedAt, gUpdatedAt, totalChunks, hasDesc)
+    local maxNameBytes = 250 - #hdrPrefix
+    if maxNameBytes < 1 then maxNameBytes = 1 end
+    gName = truncateUtf8Bytes(gName, maxNameBytes)
+    local hdrPayload = hdrPrefix .. gName
+
+    local packets = { hdrPayload }
+
+    if hasDesc == "1" then
+        local descPrefix = string.format("GRP_DESC~%s~%d~", gId, gUpdatedAt)
+        local maxDescBytes = 250 - #descPrefix
+        if maxDescBytes < 0 then maxDescBytes = 0 end
+        table.insert(packets, descPrefix .. truncateUtf8Bytes(gDesc, maxDescBytes))
+    end
+
+    for idx, chunkCsv in ipairs(memberChunks) do
+        local memPrefix = string.format("GRP_MEM~%s~%d~%d~%d~", gId, gUpdatedAt, idx, totalChunks)
+        local maxCsvBytes = 250 - #memPrefix
+        if maxCsvBytes < 0 then maxCsvBytes = 0 end
+        table.insert(packets, memPrefix .. truncateUtf8Bytes(chunkCsv, maxCsvBytes))
+    end
+
+    self._recentGroupSeen = self._recentGroupSeen or {}
+    self._recentGroupSeen[gId] = { time = (GetTime and GetTime()) or 0, updatedAt = gUpdatedAt }
+
+    if IsInGuild and IsInGuild() then
+        for _, pkt in ipairs(packets) do
+            if queuedOnly then
+                self:enqueuePacket(pkt, "GUILD")
+            else
+                safeSendAddonMessage(SYNC_PREFIX, pkt, "GUILD", nil, "NORMAL")
+            end
+        end
+    end
+end
+
+--- Sincroniza a exclusão de um grupo (com timestamp de tombstone).
+---@param groupId string
+---@param deletedAt number|nil
+---@param queuedOnly boolean|nil
+function SyncService:syncGroupDelete(groupId, deletedAt, queuedOnly)
+    if not groupId or groupId == "" then return end
+    local delTs = tonumber(deletedAt) or getCurrentTimestamp()
+    local payload = string.format("GRP_DATA~DELETE~%s~%d", sanitizeAddonText(groupId), delTs)
+
+    self._recentGroupSeen = self._recentGroupSeen or {}
+    self._recentGroupSeen["DEL:" .. groupId] = (GetTime and GetTime()) or 0
+
+    if IsInGuild and IsInGuild() then
+        if queuedOnly then
+            self:enqueuePacket(payload, "GUILD")
+        else
+            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+        end
+    end
+end
+
+--- Solicita aos colegas online da guilda os grupos ativos e exclusões recentes (pedido leve GRP_REQ).
+---@param force boolean|nil
+function SyncService:requestGroupsSync(force)
+    if not IsInGuild or not IsInGuild() then return end
+    local now = (GetTime and GetTime()) or 0
+    if not force and self._lastGroupReqSent and (now - self._lastGroupReqSent) < 60 then
+        return
+    end
+    self._lastGroupReqSent = now
+    local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Player"
+    self:enqueuePacket(string.format("GRP_REQ~%s", sanitizeAddonText(myName)), "GUILD")
+end
+
+--- Retransmite P2P todos os grupos ativos e tombstones conhecidos por este membro (não depende do criador ou do Líder).
+--- Aplica janela de supressão (suppressWindow) para evitar flood caso outro colega já tenha transmitido o mesmo grupo recentemente.
+---@param queuedOnly boolean|nil
+---@param suppressWindow number|nil @Segundos de supressão (padrão 45s)
+function SyncService:broadcastKnownGroupsP2P(queuedOnly, suppressWindow)
+    if not IsInGuild or not IsInGuild() then return end
+    if not (_G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll) then return end
+
+    local window = suppressWindow
+    if window == nil then window = 45 end
+    local nowMono = (GetTime and GetTime()) or 0
+    self._recentGroupSeen = self._recentGroupSeen or {}
+
+    local groups = _G.GM.groupRepository:findAll() or {}
+    for _, g in ipairs(groups) do
+        if g and g.getId then
+            local gId = g:getId()
+            local gUpd = (g.getUpdatedAt and g:getUpdatedAt()) or (g.getCreatedAt and g:getCreatedAt()) or 0
+            local seen = self._recentGroupSeen[gId]
+            local suppressed = (window > 0 and type(seen) == "table"
+                and (nowMono - (seen.time or 0)) < window
+                and (seen.updatedAt or 0) >= gUpd)
+            if not suppressed then
+                self:syncGroup(g, "UPDATE", queuedOnly ~= false)
+            end
+        end
+    end
+
+    if _G.GM.groupRepository.getDeletedMap then
+        local delMap = _G.GM.groupRepository:getDeletedMap() or {}
+        local delList = {}
+        for id, ts in pairs(delMap) do
+            table.insert(delList, { id = id, ts = tonumber(ts) or 0 })
+        end
+        table.sort(delList, function(a, b) return a.ts > b.ts end)
+        local limit = math.min(#delList, 20)
+        for i = 1, limit do
+            local entry = delList[i]
+            local seenDel = self._recentGroupSeen["DEL:" .. entry.id]
+            local suppressed = (window > 0 and type(seenDel) == "number" and (nowMono - seenDel) < window)
+            if not suppressed then
+                self:syncGroupDelete(entry.id, entry.ts, queuedOnly ~= false)
+            end
+        end
+    end
+end
+
+local function sanitizeLFGText(str)
+    return sanitizeAddonText(str)
 end
 
 --- Sincroniza criação ou alteração de um card de Procurando Grupo (LFG) via P2P para toda a guilda.
@@ -2485,23 +2779,11 @@ function SyncService:broadcastKnownLFGCardsP2P(queuedOnly, suppressWindow)
     end
 end
 
---- Transmite todos os grupos criados para a guilda (sincronização periódica a cada 1 hora).
+--- Transmite grupos ativos conhecidos para a guilda via P2P (ciclo periódico de 3 min com supressão anti-flood de 150s).
 ---@param queuedOnly boolean|nil
-function SyncService:broadcastAllGroups(queuedOnly)
-    if not IsInGuild or not IsInGuild() then return end
-    if not (_G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll) then return end
-
-    local myFullName = self._myFullName or (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName()) or ""
-    local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
-    local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-
-    local groups = _G.GM.groupRepository:findAll()
-    for _, g in ipairs(groups or {}) do
-        local canBroadcast = isLeader or (g.canEdit and (g:canEdit(myFullName) or g:canEdit(myName)))
-        if canBroadcast then
-            self:syncGroup(g, "UPDATE", queuedOnly ~= false)
-        end
-    end
+---@param suppressWindow number|nil
+function SyncService:broadcastAllGroups(queuedOnly, suppressWindow)
+    self:broadcastKnownGroupsP2P(queuedOnly, suppressWindow ~= nil and suppressWindow or 150)
 end
 
 --- Transmite cards de LFG ativos para a guilda de forma P2P (qualquer membro retransmite cards conhecidos com supressão anti-flood).
@@ -2606,8 +2888,47 @@ function SyncService:promptRemoveLFGCardsOnPartyJoin(cardCount, playerName, play
     pcall(StaticPopup_Show, "GM_CONFIRM_REMOVE_LFG_ON_PARTY")
 end
 
+--- Exibe popup perguntando ao criador/líder se deseja adicionar um colega da party ao grupo do addon.
+---@param groupId string
+---@param groupName string
+---@param memberName string
+---@param role string
+---@param requesterName string
+function SyncService:promptAddPartyMemberToAddonGroup(groupId, groupName, memberName, role, requesterName)
+    if not StaticPopupDialogs or not StaticPopup_Show then
+        return
+    end
+    local textFmt = L("GROUP_PARTY_ADD_POPUP_TEXT", memberName, groupName)
+    if textFmt == "GROUP_PARTY_ADD_POPUP_TEXT" then
+        textFmt = string.format("|cffffd200%s|r entrou na sua party/raide.\nDeseja adicioná-lo(a) ao seu grupo |cff00bfff%s|r?", memberName, groupName)
+    end
+    local yesText = L("GROUP_PARTY_ADD_POPUP_YES")
+    if yesText == "GROUP_PARTY_ADD_POPUP_YES" then yesText = "Sim, adicionar" end
+    local noText = L("GROUP_PARTY_ADD_POPUP_NO")
+    if noText == "GROUP_PARTY_ADD_POPUP_NO" then noText = "Não, ignorar" end
+
+    StaticPopupDialogs["GM_CONFIRM_ADD_PARTY_MEMBER_TO_GROUP"] = {
+        text = textFmt,
+        button1 = yesText,
+        button2 = noText,
+        OnAccept = function()
+            if _G.GM and _G.GM.groupService and _G.GM.groupService.addMemberToGroup then
+                _G.GM.groupService:addMemberToGroup(groupId, memberName, role, requesterName)
+                if _G.GM.groupController and _G.GM.groupController.refreshGroups then
+                    pcall(function() _G.GM.groupController:refreshGroups() end)
+                end
+            end
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+        preferredIndex = 3,
+    }
+    pcall(StaticPopup_Show, "GM_CONFIRM_ADD_PARTY_MEMBER_TO_GROUP")
+end
+
 --- Chamado quando a composição do grupo in-game muda (GROUP_ROSTER_UPDATE).
---- Pergunta via popup ao jogador local se deseja remover seus cards LFG ao entrar em grupo.
+--- Pergunta via popup ao jogador local sobre remoção de cards LFG e adição de colegas de party ao grupo do addon.
 function SyncService:onGroupRosterUpdate()
     if not IsInGuild or not IsInGuild() then return end
 
@@ -2615,9 +2936,10 @@ function SyncService:onGroupRosterUpdate()
     local groupCount = 0
     for _ in pairs(currentMembers) do groupCount = groupCount + 1 end
 
-    -- Ao sair do grupo (voltar a ficar solo), reabilita o popup para a próxima party/raid
+    -- Ao sair do grupo (voltar a ficar solo), reabilita os popups para a próxima party/raid
     if groupCount <= 1 then
         self._lfgPartyPopupPrompted = false
+        self._partyGroupAddPrompted = {}
     end
 
     if not self._previousGroupMembers then
@@ -2642,7 +2964,7 @@ function SyncService:onGroupRosterUpdate()
     local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
     local myGuid = (UnitGUID and UnitGUID("player")) or ""
 
-    -- Se o jogador local entrou em um grupo e possui cards de LFG ativos, pergunta via popup se deseja removê-los
+    -- 1. Se o jogador local entrou em um grupo e possui cards de LFG ativos, pergunta via popup se deseja removê-los
     if not self._lfgPartyPopupPrompted and _G.GM and _G.GM.groupService and _G.GM.groupService.getMyActiveLFGCards then
         local myCards = _G.GM.groupService:getMyActiveLFGCards(myFullName ~= "" and myFullName or myName, myGuid)
         if myCards and #myCards > 0 then
@@ -2651,34 +2973,50 @@ function SyncService:onGroupRosterUpdate()
         end
     end
 
+    -- 2. Se o jogador local é criador/líder de um grupo do addon, pergunta via popup se deseja adicionar o novo colega da party
+    self._partyGroupAddPrompted = self._partyGroupAddPrompted or {}
+    local promptedThisUpdate = false
     for _, newMemberName in ipairs(newlyJoined) do
-        -- Se o jogador local for líder/criador de um grupo do addon, adiciona o novo membro na hora
+        if promptedThisUpdate then break end
         if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll then
-            for _, g in ipairs(_G.GM.groupRepository:findAll()) do
-                local isLeaderOfGroup = (g.getLeader and (g:getLeader():lower() == myName:lower() or g:getLeader():lower() == myFullName:lower()))
-                local isCreatorOfGroup = (g.getCreator and (g:getCreator():lower() == myName:lower() or g:getCreator():lower() == myFullName:lower()))
-                if isLeaderOfGroup or isCreatorOfGroup then
-                    if not g:hasMember(newMemberName) then
-                        local isGuildMember = false
-                        if self._memberService and self._memberService.getMember then
-                            isGuildMember = (self._memberService:getMember(newMemberName) ~= nil)
-                        end
-                        if not isGuildMember and UnitIsInMyGuild then
-                            for i = 1, 40 do
-                                local u = (IsInRaid and IsInRaid() and ("raid" .. i)) or ("party" .. i)
-                                if UnitName(u) == newMemberName then
-                                    isGuildMember = UnitIsInMyGuild(u)
-                                    break
+            local resolvedMember = newMemberName
+            if self._memberService and self._memberService.resolveFullName then
+                local r = self._memberService:resolveFullName(newMemberName)
+                if r and r ~= "" then resolvedMember = r end
+            end
+
+            local isGuildMember = false
+            if self._memberService and self._memberService.getMember then
+                isGuildMember = (self._memberService:getMember(resolvedMember) ~= nil)
+                    or (self._memberService:getMember(newMemberName) ~= nil)
+            end
+            if not isGuildMember and UnitIsInMyGuild then
+                for i = 1, 40 do
+                    local u = (IsInRaid and IsInRaid() and ("raid" .. i)) or ("party" .. i)
+                    if UnitName(u) == newMemberName then
+                        isGuildMember = UnitIsInMyGuild(u)
+                        break
+                    end
+                end
+            end
+
+            if isGuildMember then
+                for _, g in ipairs(_G.GM.groupRepository:findAll()) do
+                    local canManageGroup = (g.canEdit and g:canEdit(myFullName ~= "" and myFullName or myName, false, myGuid)) or false
+                    if canManageGroup then
+                        if not g:hasMember(newMemberName) and not g:hasMember(resolvedMember) then
+                            local promptKey = g:getId() .. ":" .. resolvedMember:lower()
+                            if not self._partyGroupAddPrompted[promptKey] then
+                                self._partyGroupAddPrompted[promptKey] = true
+                                local role = "DPS"
+                                if UnitGroupRolesAssigned then
+                                    local r = UnitGroupRolesAssigned(newMemberName)
+                                    if r and r ~= "NONE" then role = r end
                                 end
+                                self:promptAddPartyMemberToAddonGroup(g:getId(), g:getName(), resolvedMember, role, myFullName ~= "" and myFullName or myName)
+                                promptedThisUpdate = true
+                                break
                             end
-                        end
-                        if isGuildMember and _G.GM.groupService and _G.GM.groupService.addMemberToGroup then
-                            local role = "DPS"
-                            if UnitGroupRolesAssigned then
-                                local r = UnitGroupRolesAssigned(newMemberName)
-                                if r and r ~= "NONE" then role = r end
-                            end
-                            _G.GM.groupService:addMemberToGroup(g:getId(), newMemberName, role, myFullName)
                         end
                     end
                 end
@@ -2686,8 +3024,6 @@ function SyncService:onGroupRosterUpdate()
         end
     end
 
-    -- Dispara sincronização imediata dos grupos e atualização de telas na hora!
-    self:broadcastAllGroups()
     self:refreshActiveViews()
 end
 
@@ -2751,13 +3087,9 @@ function SyncService:forceSyncAll()
         end)
     end
 
-    -- 4. Sincroniza grupos (se Líder) e cards de Procurando Grupo (P2P por qualquer membro)
-    if isLeader then
-        pcall(function()
-            self:broadcastAllGroups()
-        end)
-    end
+    -- 4. Sincroniza grupos e cards de Procurando Grupo (P2P por qualquer membro, sem supressão)
     pcall(function()
+        self:broadcastKnownGroupsP2P(true, 0)
         self:broadcastAllLFGCards()
     end)
 
@@ -2902,16 +3234,17 @@ function SyncService:initHooks()
                 -- 2. Solicita os dados mais recentes aos outros membros
                 self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
 
-                -- 3. Solicita pedidos de fabricação ativos e cards de LFG da guilda
+                -- 3. Solicita pedidos de fabricação ativos, grupos e cards de LFG da guilda
                 pcall(function() self:requestOrdersSync() end)
+                pcall(function() self:requestGroupsSync(true) end)
                 pcall(function() self:requestLFGSync(true) end)
 
-                -- 4. Transmite profissões, cards de LFG conhecidos (P2P) e grupos com espaçamento suave adicional
+                -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
                 C_Timer.After(4.0, function()
                     if IsInGuild and IsInGuild() then
                         pcall(function() self:broadcastMemberProfessions() end)
                         pcall(function() self:syncActiveLFGCards(true, 30) end)
-                        pcall(function() self:broadcastAllGroups() end)
+                        pcall(function() self:broadcastAllGroups(true, 30) end)
                     end
                 end)
             end)
@@ -3002,7 +3335,7 @@ function SyncService:initHooks()
                 pcall(function() self:syncActiveLFGCards(true) end)
             end
 
-            -- Sincronização periódica de Grupos Criados (A cada 1 hora)
+            -- Sincronização periódica P2P de Grupos Criados (A cada 3 minutos com supressão de duplicatas)
             groupsSyncTicker = groupsSyncTicker + elapsed
             if groupsSyncTicker >= GROUPS_SYNC_INTERVAL then
                 groupsSyncTicker = 0
@@ -3044,6 +3377,21 @@ function SyncService:initHooks()
                     local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
                     if (now - ts) > 1800.0 then
                         self._recentLFGSeen[k] = nil
+                    end
+                end
+            end
+            if self._recentGroupSeen then
+                for k, v in pairs(self._recentGroupSeen) do
+                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                    if (now - ts) > 1800.0 then
+                        self._recentGroupSeen[k] = nil
+                    end
+                end
+            end
+            if self._incomingGroupChunks then
+                for gId, buf in pairs(self._incomingGroupChunks) do
+                    if (now - (buf.receivedAt or 0)) > 60.0 then
+                        self._incomingGroupChunks[gId] = nil
                     end
                 end
             end
