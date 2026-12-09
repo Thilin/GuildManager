@@ -1091,11 +1091,11 @@ function AuditView:createUI()
     hThumb:SetTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
     hThumb:SetSize(36, 14)
     hSlider:SetThumbTexture(hThumb)
-    hSlider:SetMinMaxValues(0, 100)
-    hSlider:SetValue(0)
     hSlider:SetScript("OnValueChanged", function(_, val)
         self:setHorizontalOffset(val, true)
     end)
+    hSlider:SetMinMaxValues(0, 100)
+    hSlider:SetValue(0)
     self._hSlider = hSlider
 
     -- Mensagem de aviso caso lista vazia

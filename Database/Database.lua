@@ -142,7 +142,59 @@ local function matchGuildKey(key, targetGuildName)
     return false, ""
 end
 
---- Retorna a lista de chaves existentes em GM_DB.guilds que representam a mesma guilda (incluindo splits sem nome do reino).
+--- Verifica se duas partições de guilda (ou uma partição e o roster atual da Blizzard) pertencem
+--- comprovadamente à mesma guilda através de sobreposição de GUIDs de membros.
+---@param dbA table|nil
+---@param dbB table|nil
+---@return boolean
+local function hasSharedGuildMemberGuids(dbA, dbB)
+    if type(dbA) ~= "table" or type(dbA.members) ~= "table" then return false end
+    local guidsA = {}
+    local countA = 0
+    for _, m in pairs(dbA.members) do
+        if type(m) == "table" and type(m.guid) == "string" and m.guid ~= "" then
+            guidsA[m.guid] = true
+            countA = countA + 1
+        end
+    end
+    if countA == 0 then return false end
+
+    local shared = 0
+    if type(dbB) == "table" and type(dbB.members) == "table" then
+        for _, m in pairs(dbB.members) do
+            if type(m) == "table" and type(m.guid) == "string" and m.guid ~= "" and guidsA[m.guid] then
+                shared = shared + 1
+                if shared >= 3 then return true end
+            end
+        end
+        if shared >= 1 and countA <= 3 then
+            return true
+        end
+    end
+
+    -- Fallback: compara com o roster ao vivo da Blizzard (se já carregado)
+    if GetNumGuildMembers and GetGuildRosterInfo then
+        local num = GetNumGuildMembers() or 0
+        if num > 0 then
+            local liveShared = 0
+            for i = 1, num do
+                local _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, guid = GetGuildRosterInfo(i)
+                if guid and guid ~= "" and guidsA[guid] then
+                    liveShared = liveShared + 1
+                    if liveShared >= 3 then return true end
+                end
+            end
+            if liveShared >= 1 and countA <= 3 then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+--- Retorna a lista de chaves existentes em GM_DB.guilds que representam a mesma guilda (incluindo splits sem nome do reino
+--- ou partições órfãs criadas após mudança de nome de reino/cluster com os mesmos GUIDs de membros).
 ---@param gName string
 ---@param rName string
 ---@return table[] @Lista de { key = string, realm = string }
@@ -153,16 +205,32 @@ function Database:_findMatchingGuildKeys(gName, rName)
     end
 
     local rLower = (rName or ""):lower()
+    local otherRealmCandidates = {}
+    local referenceDb = nil
+
     for existingKey, existingVal in pairs(_G.GM_DB.guilds) do
         if type(existingVal) == "table" then
             local matched, realmPart = matchGuildKey(existingKey, gName)
             if matched then
-                -- Se o reino atual é conhecido, só combina chaves do mesmo reino ou chaves sem reino (criadas quando GetRealmName() falhou).
+                -- Se o reino atual é conhecido, combina chaves do mesmo reino ou chaves sem reino (criadas quando GetRealmName() falhou).
                 -- Se o reino atual está vazio, combina todas as partições desta guilda para evitar criar novo banco vazio.
                 if rLower == "" or realmPart == "" or realmPart:lower() == rLower then
                     table.insert(matches, { key = existingKey, realm = realmPart })
+                    if not referenceDb or (rLower ~= "" and realmPart:lower() == rLower) then
+                        referenceDb = existingVal
+                    end
+                else
+                    table.insert(otherRealmCandidates, { key = existingKey, realm = realmPart, db = existingVal })
                 end
             end
+        end
+    end
+
+    -- Detecta também partições da mesma guilda salvas sob um nome antigo de reino/cluster (ex: US1 Realm 4 -> US2 Realm 2)
+    -- confirmando via sobreposição de GUIDs de membros para nunca misturar guildas homônimas de reinos distintos.
+    for _, cand in ipairs(otherRealmCandidates) do
+        if hasSharedGuildMemberGuids(cand.db, referenceDb) then
+            table.insert(matches, { key = cand.key, realm = cand.realm })
         end
     end
 

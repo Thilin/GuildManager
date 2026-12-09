@@ -545,7 +545,8 @@ function MemberController:hookCommunitiesUI()
     end
 
     -- Hook na configuração das linhas da lista de membros do CommunitiesFrame
-    if CommunitiesMemberListEntry_SetUp then
+    if CommunitiesMemberListEntry_SetUp and not self._communitiesEntryHooked then
+        self._communitiesEntryHooked = true
         hooksecurefunc("CommunitiesMemberListEntry_SetUp", function(button, memberInfo)
             if button and not button._gmHooked then
                 button._gmHooked = true
@@ -605,13 +606,15 @@ function MemberController:hookClassicGuildFrame()
         end)
     end
 
-    if GuildFrame_Update then
+    if GuildFrame_Update and not self._guildFrameUpdateHooked then
+        self._guildFrameUpdateHooked = true
         hooksecurefunc("GuildFrame_Update", function()
             self:hookGuildRosterButtons()
         end)
     end
 
-    if SetGuildRosterSelection then
+    if SetGuildRosterSelection and not self._rosterSelectionHooked then
+        self._rosterSelectionHooked = true
         hooksecurefunc("SetGuildRosterSelection", function(index)
             if index and index > 0 then
                 self:handleMemberClick(index)
@@ -2252,6 +2255,110 @@ function MemberController:requestGuildEventLog(force)
     end
 end
 
+--- Migra chaves legadas "tipo:p1:p2:rank:ts" = true para o formato agrupado [prefix] = { ts1, ... }
+--- para eliminar milhares de chaves acumuladas no SavedVariables por oscilação de horário relativo.
+---@param store table
+local function migrateLegacyProcessedEvents(store)
+    if type(store) ~= "table" then return end
+    local legacyKeys = nil
+    for k, v in pairs(store) do
+        if type(v) ~= "table" then
+            legacyKeys = legacyKeys or {}
+            table.insert(legacyKeys, k)
+        end
+    end
+    if not legacyKeys then return end
+
+    for _, key in ipairs(legacyKeys) do
+        store[key] = nil
+        if type(key) == "string" then
+            local prefix, tsStr = key:match("^(.-):(%d+)$")
+            local ts = tonumber(tsStr)
+            if prefix and prefix ~= "" and ts then
+                store[prefix] = store[prefix] or {}
+                local list = store[prefix]
+                local dup = false
+                for _, existingTs in ipairs(list) do
+                    if math.abs(existingTs - ts) <= 7200 then
+                        dup = true
+                        break
+                    end
+                end
+                if not dup and #list < 20 then
+                    table.insert(list, ts)
+                end
+            end
+        end
+    end
+end
+
+--- Verifica se um evento com mesmo prefixo já foi processado dentro da janela de tolerância.
+--- Usa ±2h para eventos recentes e ±3 dias para eventos com mais de 25 dias (onde a API arredonda em meses).
+---@param store table
+---@param prefix string
+---@param eventTs number
+---@param ageSeconds number|nil
+---@return boolean
+local function isGuildEventAlreadyProcessed(store, prefix, eventTs, ageSeconds)
+    local list = store[prefix]
+    if type(list) ~= "table" then return false end
+    local tolerance = (ageSeconds and ageSeconds >= 25 * 86400) and (3 * 86400) or (2 * 3600)
+    for _, savedTs in ipairs(list) do
+        if eventTs == 0 and savedTs == 0 then
+            return true
+        elseif eventTs > 0 and savedTs > 0 and math.abs(savedTs - eventTs) <= tolerance then
+            return true
+        end
+    end
+    return false
+end
+
+--- Registra o timestamp de um evento de guilda processado sob seu prefixo.
+---@param store table
+---@param prefix string
+---@param eventTs number
+local function markGuildEventProcessed(store, prefix, eventTs)
+    store[prefix] = store[prefix] or {}
+    local list = store[prefix]
+    if #list >= 20 then
+        table.remove(list, 1)
+    end
+    table.insert(list, eventTs or 0)
+end
+
+--- Remove entradas processadas muito mais antigas do que o evento mais antigo ainda presente no log da Blizzard.
+---@param store table
+---@param oldestSeenTs number|nil
+local function pruneProcessedGuildEvents(store, oldestSeenTs)
+    if type(store) ~= "table" or not oldestSeenTs or oldestSeenTs <= 0 then return end
+    local cutoff = oldestSeenTs - (7 * 86400)
+    if cutoff <= 0 then return end
+
+    local emptyPrefixes = nil
+    for prefix, list in pairs(store) do
+        if type(list) == "table" then
+            for i = #list, 1, -1 do
+                local ts = list[i]
+                if type(ts) ~= "number" or (ts > 0 and ts < cutoff) then
+                    table.remove(list, i)
+                end
+            end
+            if #list == 0 then
+                emptyPrefixes = emptyPrefixes or {}
+                table.insert(emptyPrefixes, prefix)
+            end
+        else
+            emptyPrefixes = emptyPrefixes or {}
+            table.insert(emptyPrefixes, prefix)
+        end
+    end
+    if emptyPrefixes then
+        for _, prefix in ipairs(emptyPrefixes) do
+            store[prefix] = nil
+        end
+    end
+end
+
 --- Verifica o registro de eventos de guilda da Blizzard para associar recrutadores,
 --- registrar expulsões (KICK) e registrar saídas voluntárias do passado (LEFT).
 function MemberController:checkGuildEventLog()
@@ -2263,19 +2370,32 @@ function MemberController:checkGuildEventLog()
         self._processedEventLogKeys = self._processedEventLogKeys or {}
     end
 
+    local store = self._processedEventLogKeys
+    if not self._processedEventsMigrated then
+        self._processedEventsMigrated = true
+        migrateLegacyProcessedEvents(store)
+    end
+
+    local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
+
     if C_GuildInfo and C_GuildInfo.GetGuildEventLog then
         local success, logEntries = pcall(C_GuildInfo.GetGuildEventLog)
         if success and type(logEntries) == "table" then
+            local oldestSeenTs = nil
             for _, entry in ipairs(logEntries) do
                 if entry then
-                    local entryKey = string.format("%s:%s:%s:%s:%s",
+                    local evtTs = tonumber(entry.time) or 0
+                    local ageSec = (now > 0 and evtTs > 0 and now > evtTs) and (now - evtTs) or 0
+                    if evtTs > 0 and (not oldestSeenTs or evtTs < oldestSeenTs) then
+                        oldestSeenTs = evtTs
+                    end
+                    local prefix = string.format("%s:%s:%s:%s",
                         tostring(entry.type):lower(),
                         tostring(entry.player1 or entry.sourceName or ""):lower(),
                         tostring(entry.player2 or entry.name or ""):lower(),
-                        tostring(entry.rank or entry.rankName or ""):lower(),
-                        tostring(entry.time or 0))
-                    if not self._processedEventLogKeys[entryKey] then
-                        self._processedEventLogKeys[entryKey] = true
+                        tostring(entry.rank or entry.rankName or ""):lower())
+                    if not isGuildEventAlreadyProcessed(store, prefix, evtTs, ageSec) then
+                        markGuildEventProcessed(store, prefix, evtTs)
                         if entry.type == "invite" or entry.type == 1 then
                             -- Apenas convite enviado: NÃO é JOINED, apenas guarda recrutador pendente
                             local recruit = entry.player2 or entry.name
@@ -2318,6 +2438,7 @@ function MemberController:checkGuildEventLog()
                     end
                 end
             end
+            pruneProcessedGuildEvents(store, oldestSeenTs)
             return
         end
     end
@@ -2328,29 +2449,32 @@ function MemberController:checkGuildEventLog()
         local success, count = pcall(getNum)
         if success and type(count) == "number" and count > 0 then
             local limit = math.min(count, 100)
+            local oldestSeenTs = nil
             for i = 1, limit do
                 local s, eventType, p1, p2, rank, years, months, days, hours = pcall(getInfo, i)
                 if s and eventType then
                     local eventTimestamp = nil
                     local approxEventTime = 0
+                    local secAgo = 0
                     if days or hours or months or years then
-                        local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
-                        local secAgo = ((years or 0) * 365 + (months or 0) * 30 + (days or 0)) * 86400 + (hours or 0) * 3600
-                        approxEventTime = math.floor((now - secAgo) / 3600) * 3600
+                        secAgo = ((years or 0) * 365 + (months or 0) * 30 + (days or 0)) * 86400 + (hours or 0) * 3600
                         if now > secAgo then
                             eventTimestamp = now - secAgo
+                            approxEventTime = math.floor(eventTimestamp / 3600) * 3600
+                            if not oldestSeenTs or approxEventTime < oldestSeenTs then
+                                oldestSeenTs = approxEventTime
+                            end
                         end
                     end
 
-                    local entryKey = string.format("%s:%s:%s:%s:%d",
+                    local prefix = string.format("%s:%s:%s:%s",
                         tostring(eventType):lower(),
                         tostring(p1 or ""):lower(),
                         tostring(p2 or ""):lower(),
-                        tostring(rank or ""):lower(),
-                        approxEventTime)
+                        tostring(rank or ""):lower())
 
-                    if not self._processedEventLogKeys[entryKey] then
-                        self._processedEventLogKeys[entryKey] = true
+                    if not isGuildEventAlreadyProcessed(store, prefix, approxEventTime, secAgo) then
+                        markGuildEventProcessed(store, prefix, approxEventTime)
                         local evtLower = tostring(eventType):lower()
 
                         if evtLower == "invite" or evtLower:find("invite") or evtLower:find("convida") then
@@ -2395,6 +2519,7 @@ function MemberController:checkGuildEventLog()
                     end
                 end
             end
+            pruneProcessedGuildEvents(store, oldestSeenTs)
         end
     end
 end

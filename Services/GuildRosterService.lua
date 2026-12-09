@@ -31,8 +31,11 @@ function GuildRosterService:requestRosterUpdate()
     return true
 end
 
+local ROSTER_SCAN_THROTTLE = 15.0
+
 --- Varre todos os membros do roster da guilda através da API da Blizzard,
 --- transformando os dados recebidos em entidades Member persistidas pelo MemberService.
+--- Em guilds grandes usa throttle de 15s com varredura final agendada (trailing) para evitar picos de CPU.
 ---@param force boolean|nil @Se verdadeiro, ignora o intervalo mínimo de throttle entre varreduras
 ---@return number @Quantidade de membros processados com sucesso
 function GuildRosterService:scanRoster(force)
@@ -41,11 +44,34 @@ function GuildRosterService:scanRoster(force)
     end
 
     if not force and InCombatLockdown and InCombatLockdown() then
+        if _G.GM and _G.GM.memberController then
+            _G.GM.memberController._pendingRosterScanAfterCombat = true
+        end
         return self._activeMemberList and #self._activeMemberList or 0
     end
 
     local now = GetTime and GetTime() or 0
-    if not force and self._activeMemberList and #self._activeMemberList > 0 and (now - (self._lastScanTime or 0)) < 1.5 then
+    local elapsed = now - (self._lastScanTime or 0)
+    if not force and self._activeMemberList and #self._activeMemberList > 0 and elapsed < ROSTER_SCAN_THROTTLE then
+        if not self._trailingScanScheduled and C_Timer and C_Timer.After then
+            self._trailingScanScheduled = true
+            local waitTime = math.max(0.5, ROSTER_SCAN_THROTTLE - elapsed + 0.1)
+            C_Timer.After(waitTime, function()
+                self._trailingScanScheduled = false
+                if InCombatLockdown and InCombatLockdown() then
+                    if _G.GM and _G.GM.memberController then
+                        _G.GM.memberController._pendingRosterScanAfterCombat = true
+                    end
+                    return
+                end
+                if IsInGuild and IsInGuild() then
+                    self:scanRoster(false)
+                    if _G.GM and _G.GM.auditController and _G.GM.auditController.refreshAudit and _G.GM.auditView and _G.GM.auditView.isShown and _G.GM.auditView:isShown() then
+                        _G.GM.auditController:refreshAudit(true)
+                    end
+                end
+            end)
+        end
         return #self._activeMemberList
     end
 
@@ -60,6 +86,7 @@ function GuildRosterService:scanRoster(force)
     end
 
     self._lastScanTime = now
+    self._trailingScanScheduled = false
     self._officerCacheValue = nil
     self._officerCacheTime = nil
 
