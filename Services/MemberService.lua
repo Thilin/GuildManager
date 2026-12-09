@@ -80,21 +80,69 @@ function MemberService:getLogService()
     return self._logService
 end
 
---- Registra um recrutador pendente na memória do serviço.
+--- Registra um recrutador pendente na memória do serviço (com TTL de 15 minutos e índice por primeiro nome).
 ---@param memberName string @Nome do membro
 ---@param recruiterName string @Nome de quem o recrutou
 function MemberService:setPendingRecruiter(memberName, recruiterName)
     if not memberName or memberName == "" or not recruiterName or recruiterName == "" then return end
     self._pendingRecruiters = self._pendingRecruiters or {}
-    self._pendingRecruiters[memberName:lower()] = recruiterName
+    local lower = memberName:lower()
+    local first = memberName:match("^(%S+)")
+    local firstLower = first and first:lower() or nil
+    local entry = {
+        recruiter = recruiterName,
+        time = getCurrentTimestamp(),
+    }
+    self._pendingRecruiters[lower] = entry
+    if firstLower and firstLower ~= lower then
+        self._pendingRecruiters[firstLower] = entry
+    end
 end
 
---- Obtém o recrutador pendente registrado para o jogador.
+--- Obtém o recrutador pendente registrado para o jogador (expira após 15 minutos).
 ---@param memberName string @Nome do membro
 ---@return string|nil
 function MemberService:getPendingRecruiter(memberName)
-    if not memberName or not self._pendingRecruiters then return nil end
-    return self._pendingRecruiters[memberName:lower()]
+    if not memberName or memberName == "" or not self._pendingRecruiters then return nil end
+    local lower = memberName:lower()
+    local first = memberName:match("^(%S+)")
+    local firstLower = first and first:lower() or nil
+
+    local key = nil
+    local val = self._pendingRecruiters[lower]
+    if val then
+        key = lower
+    elseif firstLower and firstLower ~= lower and self._pendingRecruiters[firstLower] then
+        val = self._pendingRecruiters[firstLower]
+        key = firstLower
+    end
+
+    if not val then return nil end
+    if type(val) == "string" then
+        return val
+    end
+    if type(val) == "table" then
+        local now = getCurrentTimestamp()
+        if now > 0 and val.time and val.time > 0 and (now - val.time) > 900 then
+            self._pendingRecruiters[key] = nil
+            return nil
+        end
+        return val.recruiter
+    end
+    return nil
+end
+
+--- Limpa o recrutador pendente registrado para o jogador (evita contaminação em re-recrutamentos).
+---@param memberName string @Nome do membro
+function MemberService:clearPendingRecruiter(memberName)
+    if not memberName or memberName == "" or not self._pendingRecruiters then return end
+    local lower = memberName:lower()
+    local first = memberName:match("^(%S+)")
+    local firstLower = first and first:lower() or nil
+    self._pendingRecruiters[lower] = nil
+    if firstLower and firstLower ~= lower then
+        self._pendingRecruiters[firstLower] = nil
+    end
 end
 
 --- Registra que um membro acabou de ingressar na guilda (para período de carência contra falsos positivos).
@@ -194,6 +242,7 @@ function MemberService:_markMemberLeftGuild(member, dateStr, timestamp)
     member:setTimesLeft((member:getTimesLeft() or 0) + 1)
     self._repository:save(member)
 
+    self:clearPendingRecruiter(memberName)
     self:recordRecentLeave(memberName)
     self:unlinkMemberOnGuildLeave(memberName)
 end
@@ -597,10 +646,27 @@ function MemberService:processRosterMember(rosterData)
             self:recordRecentJoin(member:getName())
         end
 
-        -- Se o membro ainda não tiver recrutador registrado, associa o recrutador pendente ou vindo dos dados
-        if member:getRecruiter() == "" then
+        -- Atualiza o recrutador:
+        -- Em retorno (re-recrutamento), sempre sobrescreve o recrutador antigo pelo atual ou limpa para aguardar o log da Blizzard.
+        if isReturning then
             if pendingRecruiter and pendingRecruiter ~= "" then
                 member:setRecruiter(self:resolveRecruiterFullName(pendingRecruiter))
+                self:clearPendingRecruiter(member:getName())
+            elseif rosterData.recruiter and rosterData.recruiter ~= "" then
+                member:setRecruiter(self:resolveRecruiterFullName(rosterData.recruiter))
+            else
+                member:setRecruiter("")
+                local mc = _G.GM and _G.GM.memberController
+                if mc and mc.markAwaitingRecruiterFromEventLog then
+                    mc:markAwaitingRecruiterFromEventLog(member:getName())
+                elseif QueryGuildEventLog then
+                    pcall(QueryGuildEventLog)
+                end
+            end
+        elseif member:getRecruiter() == "" then
+            if pendingRecruiter and pendingRecruiter ~= "" then
+                member:setRecruiter(self:resolveRecruiterFullName(pendingRecruiter))
+                self:clearPendingRecruiter(member:getName())
             elseif rosterData.recruiter and rosterData.recruiter ~= "" then
                 member:setRecruiter(self:resolveRecruiterFullName(rosterData.recruiter))
             end

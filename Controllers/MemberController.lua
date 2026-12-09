@@ -63,6 +63,8 @@ function MemberController:new(memberService, guildRosterService, memberView, log
     instance._guildFrameHooked = false
     instance._pendingInvites = {}
     instance._recentRecruits = {}
+    instance._awaitingRecruiterFromEventLog = {}
+    instance._latestEventLogInvite = {}
     instance._lastPlayerInvite = nil
     instance._guildInviteHooked = false
     instance._cGuildInviteHooked = false
@@ -960,6 +962,93 @@ local function getNow()
     return 0
 end
 
+local function extractFirstNameLower(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local first = name:match("^(%S+)")
+    return first and first:lower() or nil
+end
+
+--- Limpa caches em memória de convites/recrutadores para um membro (usado ao sair/ser expulso).
+---@param memberName string
+function MemberController:clearStaleRecruiterCache(memberName)
+    local cleanName = self:sanitizeCharacterName(memberName)
+    if not cleanName or cleanName == "" then
+        return
+    end
+    local lowerName = cleanName:lower()
+    local firstLower = extractFirstNameLower(cleanName)
+
+    if self._pendingInvites then
+        self._pendingInvites[lowerName] = nil
+        if firstLower and firstLower ~= lowerName then
+            local entry = self._pendingInvites[firstLower]
+            if entry then
+                local eTarget = (entry.target or ""):lower()
+                if eTarget == lowerName or eTarget == firstLower then
+                    self._pendingInvites[firstLower] = nil
+                end
+            end
+        end
+    end
+    if self._recentRecruits then
+        self._recentRecruits[lowerName] = nil
+        if firstLower then self._recentRecruits[firstLower] = nil end
+    end
+    if self._awaitingRecruiterFromEventLog then
+        self._awaitingRecruiterFromEventLog[lowerName] = nil
+        if firstLower then self._awaitingRecruiterFromEventLog[firstLower] = nil end
+    end
+    if self._latestEventLogInvite then
+        self._latestEventLogInvite[lowerName] = nil
+        if firstLower and firstLower ~= lowerName then
+            local entry = self._latestEventLogInvite[firstLower]
+            if entry then
+                local eTarget = (entry.target or ""):lower()
+                if eTarget == lowerName or eTarget == firstLower then
+                    self._latestEventLogInvite[firstLower] = nil
+                end
+            end
+        end
+    end
+    if self._lastPlayerInvite then
+        local lastTarget = (self._lastPlayerInvite.target or ""):lower()
+        local lastFirst = extractFirstNameLower(self._lastPlayerInvite.target or "")
+        if lastTarget == lowerName or (firstLower and (lastTarget == firstLower or lastFirst == firstLower)) then
+            self._lastPlayerInvite = nil
+        end
+    end
+    if self._memberService and self._memberService.clearPendingRecruiter then
+        self._memberService:clearPendingRecruiter(cleanName)
+    end
+end
+
+--- Marca que um membro entrou/retornou sem recrutador conhecido e aguarda confirmação do Log de Eventos da Blizzard.
+---@param memberName string
+function MemberController:markAwaitingRecruiterFromEventLog(memberName)
+    local cleanName = self:sanitizeCharacterName(memberName)
+    if not cleanName or cleanName == "" then return end
+    local lowerName = cleanName:lower()
+    local firstLower = extractFirstNameLower(cleanName)
+    local nowServer = getCurrentTimestamp()
+
+    self._awaitingRecruiterFromEventLog = self._awaitingRecruiterFromEventLog or {}
+    self._awaitingRecruiterFromEventLog[lowerName] = nowServer
+    if firstLower and firstLower ~= lowerName then
+        self._awaitingRecruiterFromEventLog[firstLower] = nowServer
+    end
+
+    if QueryGuildEventLog then
+        pcall(QueryGuildEventLog)
+        if C_Timer and C_Timer.After then
+            C_Timer.After(2.0, function()
+                if IsInGuild and IsInGuild() and self._awaitingRecruiterFromEventLog and self._awaitingRecruiterFromEventLog[lowerName] then
+                    pcall(QueryGuildEventLog)
+                end
+            end)
+        end
+    end
+end
+
 --- Registra um convite emitido em memória e o transmite aos demais membros da guilda.
 ---@param targetName string @Nome do jogador convidado
 ---@param recruiterName string @Nome de quem emitiu o convite
@@ -969,7 +1058,8 @@ function MemberController:recordPendingInvite(targetName, recruiterName)
         return
     end
 
-    local recruiter = self:sanitizeCharacterName(recruiterName)
+    local rawRecruiter = self:sanitizeCharacterName(recruiterName)
+    local recruiter = rawRecruiter
     if not recruiter or recruiter == "" then
         recruiter = self:resolvePlayerFullName()
     elseif self._memberService and self._memberService.resolveRecruiterFullName then
@@ -977,14 +1067,35 @@ function MemberController:recordPendingInvite(targetName, recruiterName)
     end
 
     local currentTime = getNow()
-    self._pendingInvites[cleanTarget:lower()] = {
+    local targetLower = cleanTarget:lower()
+    local targetFirst = extractFirstNameLower(cleanTarget)
+    local entry = {
         target = cleanTarget,
         recruiter = recruiter,
         time = currentTime,
     }
+    self._pendingInvites[targetLower] = entry
+    if targetFirst and targetFirst ~= targetLower then
+        self._pendingInvites[targetFirst] = entry
+    end
 
-    local myName = UnitName and UnitName("player") or ""
-    if recruiter == self:sanitizeCharacterName(myName) then
+    local myName = self:sanitizeCharacterName(UnitName and UnitName("player") or "")
+    local myFull = (self.resolvePlayerFullName and self:resolvePlayerFullName()) or myName
+    local myNameLower = myName:lower()
+    local myFullLower = myFull:lower()
+    local recLower = (recruiter or ""):lower()
+    local recFirst = extractFirstNameLower(recruiter) or ""
+    local rawLower = (rawRecruiter or ""):lower()
+
+    local isSelf = (myNameLower ~= "" and (
+        recLower == myNameLower
+        or recLower == myFullLower
+        or recFirst == myNameLower
+        or rawLower == myNameLower
+        or rawLower == myFullLower
+    ))
+
+    if isSelf then
         self._lastPlayerInvite = {
             target = cleanTarget,
             recruiter = recruiter,
@@ -1570,28 +1681,79 @@ function MemberController:handleGuildJoin(newMemberName)
     end
 
     local lowerName = cleanName:lower()
+    local firstLower = extractFirstNameLower(cleanName)
+    local nowMonotonic = getNow()
+    local nowServer = getCurrentTimestamp()
     local recruiter = ""
 
-    -- 1. Verifica se há convite pendente registrado
-    if self._pendingInvites and self._pendingInvites[lowerName] then
-        recruiter = self._pendingInvites[lowerName].recruiter or ""
-        self._pendingInvites[lowerName] = nil
-    elseif self._lastPlayerInvite and GetTime and (GetTime() - (self._lastPlayerInvite.time or 0) < 300) then
-        if self._lastPlayerInvite.target:lower() == lowerName or self._lastPlayerInvite.target == "" then
-            recruiter = self._lastPlayerInvite.recruiter or (UnitName and UnitName("player")) or ""
+    -- 1. Verifica se há convite pendente recente (TTL estrito de 5 minutos) por nome completo ou primeiro nome
+    if self._pendingInvites then
+        local matchedKey = nil
+        local pending = self._pendingInvites[lowerName]
+        if pending then
+            matchedKey = lowerName
+        elseif firstLower and firstLower ~= lowerName and self._pendingInvites[firstLower] then
+            pending = self._pendingInvites[firstLower]
+            matchedKey = firstLower
+        end
+
+        if pending then
+            local age = nowMonotonic - (pending.time or 0)
+            if age >= -5 and age <= 300 and pending.recruiter and pending.recruiter ~= "" then
+                recruiter = pending.recruiter
+            end
+            self._pendingInvites[lowerName] = nil
+            if matchedKey then self._pendingInvites[matchedKey] = nil end
+            if firstLower then
+                local fEntry = self._pendingInvites[firstLower]
+                if fEntry and ((fEntry.target or ""):lower() == lowerName or (fEntry.target or ""):lower() == firstLower) then
+                    self._pendingInvites[firstLower] = nil
+                end
+            end
         end
     end
 
-    -- 2. Se ainda não encontrado, verifica histórico recente
-    if recruiter == "" and self._recentRecruits and self._recentRecruits[lowerName] then
-        recruiter = self._recentRecruits[lowerName]
+    -- 2. Verifica último convite enviado pelo jogador local (TTL de 5 minutos)
+    if recruiter == "" and self._lastPlayerInvite then
+        local age = nowMonotonic - (self._lastPlayerInvite.time or 0)
+        if age >= -5 and age <= 300 then
+            local lastTarget = (self._lastPlayerInvite.target or ""):lower()
+            local lastFirst = extractFirstNameLower(self._lastPlayerInvite.target or "")
+            if lastTarget == lowerName or lastTarget == "" or (firstLower and (lastTarget == firstLower or lastFirst == firstLower)) then
+                recruiter = self._lastPlayerInvite.recruiter or (self.resolvePlayerFullName and self:resolvePlayerFullName()) or (UnitName and UnitName("player")) or ""
+                self._lastPlayerInvite = nil
+            end
+        else
+            self._lastPlayerInvite = nil
+        end
     end
 
-    -- Registra no histórico recente e no serviço
+    -- 3. Verifica convite mais recente já lido no Log de Eventos da Blizzard (últimos 15 minutos)
+    -- (resolve a corrida em que checkGuildEventLog processa o 'invite' segundos antes do alvo clicar em Aceitar)
+    if recruiter == "" and self._latestEventLogInvite and nowServer > 0 then
+        local latest = self._latestEventLogInvite[lowerName] or (firstLower and self._latestEventLogInvite[firstLower])
+        if latest and latest.recruiter and latest.recruiter ~= "" and latest.time and latest.time > 0 then
+            local ageServer = nowServer - latest.time
+            if ageServer >= -60 and ageServer <= 900 then
+                recruiter = latest.recruiter
+            end
+        end
+    end
+
+    -- Normaliza o nome do recrutador para incluir sobrenome, se conhecido
+    if recruiter ~= "" and self._memberService and self._memberService.resolveRecruiterFullName then
+        recruiter = self._memberService:resolveRecruiterFullName(recruiter)
+    end
+
+    -- Registra no histórico recente e no serviço somente quando recrutador atual foi identificado
     if recruiter ~= "" then
         self._recentRecruits[lowerName] = recruiter
         if self._memberService and self._memberService.setPendingRecruiter then
             self._memberService:setPendingRecruiter(cleanName, recruiter)
+        end
+        if self._awaitingRecruiterFromEventLog then
+            self._awaitingRecruiterFromEventLog[lowerName] = nil
+            if firstLower then self._awaitingRecruiterFromEventLog[firstLower] = nil end
         end
     end
 
@@ -1600,7 +1762,7 @@ function MemberController:handleGuildJoin(newMemberName)
         self._memberService:clearRecentLeave(cleanName)
     end
 
-    -- 3. Atualiza ou cria a entidade no banco de dados imediatamente
+    -- 4. Atualiza ou cria a entidade no banco de dados imediatamente
     local today = (date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or ""
     local member = self._memberService:getMember(cleanName)
 
@@ -1626,8 +1788,24 @@ function MemberController:handleGuildJoin(newMemberName)
             end
         end
 
+        if not isReturning and self._logService and self._logService.getRecentLeaveOrKickDate then
+            local lDate = self._logService:getRecentLeaveOrKickDate(cleanName)
+            if lDate and lDate ~= "" then
+                isReturning = true
+                previousDateLeft = lDate
+                if self._logService.getRecentRankBeforeLeave then
+                    previousLastRank = self._logService:getRecentRankBeforeLeave(cleanName)
+                end
+                timesLeft = 1
+                member:setTimesLeft(1)
+            end
+        end
+
         if recruiter ~= "" then
             member:setRecruiter(recruiter)
+        elseif isReturning then
+            -- Retorno sem recrutador identificado ainda: limpa o recrutador antigo para não exibir dados desatualizados
+            member:setRecruiter("")
         end
         -- Membro ingressando/retornando agora: garante ativo e atualiza sempre a data de entrada para a data atual
         member:setInGuild(true)
@@ -1636,9 +1814,8 @@ function MemberController:handleGuildJoin(newMemberName)
             member:setDateJoin(today)
         end
         if member.setCustomDataTimestamp then
-            local nowTs = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
-            if nowTs > 0 then
-                member:setCustomDataTimestamp(nowTs)
+            if nowServer > 0 then
+                member:setCustomDataTimestamp(nowServer)
             end
         end
         local shouldSyncJoin = (IsGuildLeader and IsGuildLeader() == true) or false
@@ -1653,18 +1830,16 @@ function MemberController:handleGuildJoin(newMemberName)
         })
         self._memberService:saveMember(newMember)
         member = newMember
-    end
 
-    if not isReturning and self._logService and self._logService.getRecentLeaveOrKickDate then
-        local lDate = self._logService:getRecentLeaveOrKickDate(cleanName)
-        if lDate and lDate ~= "" then
-            isReturning = true
-            previousDateLeft = lDate
-            if self._logService.getRecentRankBeforeLeave then
-                previousLastRank = self._logService:getRecentRankBeforeLeave(cleanName)
-            end
-            timesLeft = 1
-            if member then
+        if self._logService and self._logService.getRecentLeaveOrKickDate then
+            local lDate = self._logService:getRecentLeaveOrKickDate(cleanName)
+            if lDate and lDate ~= "" then
+                isReturning = true
+                previousDateLeft = lDate
+                if self._logService.getRecentRankBeforeLeave then
+                    previousLastRank = self._logService:getRecentRankBeforeLeave(cleanName)
+                end
+                timesLeft = 1
                 member:setTimesLeft(1)
                 if today ~= "" then
                     member:setDateJoin(today)
@@ -1691,7 +1866,7 @@ function MemberController:handleGuildJoin(newMemberName)
         end
     end
 
-    -- 4. Notificação no chat com destaque visual
+    -- 5. Notificação no chat com destaque visual
     local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
     if isReturning then
         if recruiter ~= "" then
@@ -1711,6 +1886,8 @@ function MemberController:handleGuildJoin(newMemberName)
         if viewingName:lower() == cleanName:lower() then
             if recruiter ~= "" then
                 self._memberView._currentMember:setRecruiter(recruiter)
+            elseif isReturning then
+                self._memberView._currentMember:setRecruiter("")
             end
             if self._memberView.updateRecruiterButtonVisual then
                 self._memberView:updateRecruiterButtonVisual()
@@ -1718,7 +1895,7 @@ function MemberController:handleGuildJoin(newMemberName)
         end
     end
 
-    -- 5. Dispara sincronização do roster com a Blizzard
+    -- 6. Dispara sincronização do roster com a Blizzard
     if C_Timer and C_Timer.After then
         C_Timer.After(1.0, function()
             if IsInGuild and IsInGuild() then
@@ -1729,9 +1906,9 @@ function MemberController:handleGuildJoin(newMemberName)
         self._guildRosterService:requestRosterUpdate()
     end
 
-    -- 6. Consulta o log oficial de eventos da guilda caso o recrutador ainda não tenha sido definido
-    if recruiter == "" and QueryGuildEventLog then
-        pcall(QueryGuildEventLog)
+    -- 7. Consulta o log oficial de eventos da guilda caso o recrutador ainda não tenha sido definido
+    if recruiter == "" then
+        self:markAwaitingRecruiterFromEventLog(cleanName)
     end
 end
 
@@ -1808,8 +1985,9 @@ function MemberController:handleGuildLeave(memberName, eventTimestamp)
         member = newMember
     end
 
-    -- Desvincula imediatamente da lista de alts
+    -- Desvincula imediatamente da lista de alts e limpa caches de convite/recrutador antigos
     local unlinked = self._memberService:unlinkMemberOnGuildLeave(cleanName)
+    self:clearStaleRecruiterCache(cleanName)
     if self._memberService and self._memberService.recordRecentLeave then
         self._memberService:recordRecentLeave(cleanName)
     end
@@ -1943,8 +2121,9 @@ function MemberController:handleGuildKick(kickedName, kickerName, eventTimestamp
         member = newMember
     end
 
-    -- Desvincula imediatamente da lista de alts
+    -- Desvincula imediatamente da lista de alts e limpa caches de convite/recrutador antigos
     self._memberService:unlinkMemberOnGuildLeave(cleanKicked)
+    self:clearStaleRecruiterCache(cleanKicked)
     if self._memberService and self._memberService.recordRecentLeave then
         self._memberService:recordRecentLeave(cleanKicked)
     end
@@ -2202,12 +2381,21 @@ function MemberController:handleAddonChatMessage(prefix, msg, channel, sender)
         if target and target ~= "" and recruiter and recruiter ~= "" then
             local cleanTarget = self:sanitizeCharacterName(target)
             local cleanRecruiter = self:sanitizeCharacterName(recruiter)
+            if self._memberService and self._memberService.resolveRecruiterFullName then
+                cleanRecruiter = self._memberService:resolveRecruiterFullName(cleanRecruiter)
+            end
             local currentTime = getNow()
-            self._pendingInvites[cleanTarget:lower()] = {
+            local targetLower = cleanTarget:lower()
+            local targetFirst = extractFirstNameLower(cleanTarget)
+            local entry = {
                 target = cleanTarget,
                 recruiter = cleanRecruiter,
                 time = currentTime,
             }
+            self._pendingInvites[targetLower] = entry
+            if targetFirst and targetFirst ~= targetLower then
+                self._pendingInvites[targetFirst] = entry
+            end
         end
     end
 end
@@ -2377,11 +2565,57 @@ function MemberController:checkGuildEventLog()
     end
 
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
+    self._latestEventLogInvite = self._latestEventLogInvite or {}
+    self._awaitingRecruiterFromEventLog = self._awaitingRecruiterFromEventLog or {}
+
+    local function recordLatestInvite(latestInvites, recruitRaw, recruiterRaw, evtTs, isNew)
+        local cleanRecruit = self:sanitizeCharacterName(recruitRaw)
+        local cleanRecruiter = self:sanitizeCharacterName(recruiterRaw)
+        if cleanRecruit == "" or cleanRecruiter == "" then return end
+        local ts = tonumber(evtTs) or 0
+        local rLower = cleanRecruit:lower()
+        local rFirst = extractFirstNameLower(cleanRecruit)
+
+        local prev = latestInvites[rLower]
+        if not prev or ts >= (prev.time or 0) then
+            latestInvites[rLower] = {
+                recruit = cleanRecruit,
+                recruiter = cleanRecruiter,
+                time = ts,
+                isNew = isNew or (prev and ts == (prev.time or 0) and prev.isNew) or false,
+            }
+        end
+
+        local stored = self._latestEventLogInvite[rLower]
+        if not stored or ts >= (stored.time or 0) then
+            local obj = { target = cleanRecruit, recruiter = cleanRecruiter, time = ts }
+            self._latestEventLogInvite[rLower] = obj
+            if rFirst and rFirst ~= rLower then
+                local fStored = self._latestEventLogInvite[rFirst]
+                if not fStored or ts >= (fStored.time or 0) then
+                    self._latestEventLogInvite[rFirst] = obj
+                end
+            end
+        end
+    end
+
+    local function applyCollectedInvites(latestInvites)
+        for rLower, info in pairs(latestInvites) do
+            local rFirst = extractFirstNameLower(info.recruit)
+            local isAwaiting = (self._awaitingRecruiterFromEventLog[rLower] ~= nil)
+                or (rFirst ~= nil and self._awaitingRecruiterFromEventLog[rFirst] ~= nil)
+            if info.isNew or isAwaiting then
+                self:applyRecruiterIfEmpty(info.recruit, info.recruiter, info.time, info.isNew)
+            end
+        end
+    end
 
     if C_GuildInfo and C_GuildInfo.GetGuildEventLog then
         local success, logEntries = pcall(C_GuildInfo.GetGuildEventLog)
         if success and type(logEntries) == "table" then
             local oldestSeenTs = nil
+            local latestInvites = {}
+            local deferredEvents = {}
             for _, entry in ipairs(logEntries) do
                 if entry then
                     local evtTs = tonumber(entry.time) or 0
@@ -2394,47 +2628,59 @@ function MemberController:checkGuildEventLog()
                         tostring(entry.player1 or entry.sourceName or ""):lower(),
                         tostring(entry.player2 or entry.name or ""):lower(),
                         tostring(entry.rank or entry.rankName or ""):lower())
-                    if not isGuildEventAlreadyProcessed(store, prefix, evtTs, ageSec) then
+
+                    local isInvite = (entry.type == "invite" or entry.type == 1)
+                    local isNew = not isGuildEventAlreadyProcessed(store, prefix, evtTs, ageSec)
+                    if isNew then
                         markGuildEventProcessed(store, prefix, evtTs)
-                        if entry.type == "invite" or entry.type == 1 then
-                            -- Apenas convite enviado: NÃO é JOINED, apenas guarda recrutador pendente
-                            local recruit = entry.player2 or entry.name
-                            local recruiter = entry.player1 or entry.sourceName
-                            if recruit and recruiter and recruit ~= "" and recruiter ~= "" then
-                                self:applyRecruiterIfEmpty(recruit, recruiter, entry.time)
-                            end
-                        elseif entry.type == "join" or entry.type == "joined" then
-                            -- Membro de fato entrou na guilda!
-                            local joinedName = entry.player1 or entry.name or entry.player2 or ""
-                            if joinedName and joinedName ~= "" then
-                                self:handleOfflineGuildJoin(joinedName, entry.time)
-                            end
-                        elseif entry.type == "remove" or entry.type == 4 or entry.type == "kick" then
-                            local kicker = entry.player1 or entry.sourceName or ""
-                            local kicked = entry.player2 or entry.name or ""
-                            if kicked and kicked ~= "" then
-                                self:handleGuildKick(kicked, kicker, entry.time)
-                            end
-                        elseif entry.type == "quit" or entry.type == 5 or entry.type == "leave" then
-                            local quitter = entry.player1 or entry.name or ""
-                            if quitter and quitter ~= "" then
-                                self:handleGuildLeave(quitter, entry.time)
-                            end
-                        elseif entry.type == "promote" or entry.type == 3 or entry.type == "promoted" then
-                            local promoter = entry.player1 or entry.sourceName or ""
-                            local promoted = entry.player2 or entry.name or ""
-                            local newRank = entry.rank or entry.rankName or ""
-                            if promoted and promoted ~= "" then
-                                self:handleGuildPromote(promoted, promoter, newRank, entry.time)
-                            end
-                        elseif entry.type == "demote" or entry.type == "demoted" then
-                            local demoter = entry.player1 or entry.sourceName or ""
-                            local demoted = entry.player2 or entry.name or ""
-                            local newRank = entry.rank or entry.rankName or ""
-                            if demoted and demoted ~= "" then
-                                self:handleGuildDemote(demoted, demoter, newRank, entry.time)
-                            end
+                    end
+
+                    if isInvite then
+                        -- Rastreia sempre o convite mais recente por alvo (mesmo já processado), evitando sobrescrever com convites antigos
+                        local recruit = entry.player2 or entry.name
+                        local recruiter = entry.player1 or entry.sourceName
+                        if recruit and recruiter and recruit ~= "" and recruiter ~= "" then
+                            recordLatestInvite(latestInvites, recruit, recruiter, entry.time, isNew)
                         end
+                    elseif isNew then
+                        table.insert(deferredEvents, entry)
+                    end
+                end
+            end
+
+            -- Aplica primeiro o convite mais recente de cada alvo, para que joins offline enxerguem o recrutador real
+            applyCollectedInvites(latestInvites)
+
+            for _, entry in ipairs(deferredEvents) do
+                if entry.type == "join" or entry.type == "joined" then
+                    local joinedName = entry.player1 or entry.name or entry.player2 or ""
+                    if joinedName and joinedName ~= "" then
+                        self:handleOfflineGuildJoin(joinedName, entry.time)
+                    end
+                elseif entry.type == "remove" or entry.type == 4 or entry.type == "kick" then
+                    local kicker = entry.player1 or entry.sourceName or ""
+                    local kicked = entry.player2 or entry.name or ""
+                    if kicked and kicked ~= "" then
+                        self:handleGuildKick(kicked, kicker, entry.time)
+                    end
+                elseif entry.type == "quit" or entry.type == 5 or entry.type == "leave" then
+                    local quitter = entry.player1 or entry.name or ""
+                    if quitter and quitter ~= "" then
+                        self:handleGuildLeave(quitter, entry.time)
+                    end
+                elseif entry.type == "promote" or entry.type == 3 or entry.type == "promoted" then
+                    local promoter = entry.player1 or entry.sourceName or ""
+                    local promoted = entry.player2 or entry.name or ""
+                    local newRank = entry.rank or entry.rankName or ""
+                    if promoted and promoted ~= "" then
+                        self:handleGuildPromote(promoted, promoter, newRank, entry.time)
+                    end
+                elseif entry.type == "demote" or entry.type == "demoted" then
+                    local demoter = entry.player1 or entry.sourceName or ""
+                    local demoted = entry.player2 or entry.name or ""
+                    local newRank = entry.rank or entry.rankName or ""
+                    if demoted and demoted ~= "" then
+                        self:handleGuildDemote(demoted, demoter, newRank, entry.time)
                     end
                 end
             end
@@ -2450,6 +2696,8 @@ function MemberController:checkGuildEventLog()
         if success and type(count) == "number" and count > 0 then
             local limit = math.min(count, 100)
             local oldestSeenTs = nil
+            local latestInvites = {}
+            local deferredEvents = {}
             for i = 1, limit do
                 local s, eventType, p1, p2, rank, years, months, days, hours = pcall(getInfo, i)
                 if s and eventType then
@@ -2467,55 +2715,70 @@ function MemberController:checkGuildEventLog()
                         end
                     end
 
+                    local evtLower = tostring(eventType):lower()
                     local prefix = string.format("%s:%s:%s:%s",
-                        tostring(eventType):lower(),
+                        evtLower,
                         tostring(p1 or ""):lower(),
                         tostring(p2 or ""):lower(),
                         tostring(rank or ""):lower())
 
-                    if not isGuildEventAlreadyProcessed(store, prefix, approxEventTime, secAgo) then
+                    local isInvite = (evtLower == "invite" or evtLower:find("invite") or evtLower:find("convida"))
+                    local isNew = not isGuildEventAlreadyProcessed(store, prefix, approxEventTime, secAgo)
+                    if isNew then
                         markGuildEventProcessed(store, prefix, approxEventTime)
-                        local evtLower = tostring(eventType):lower()
+                    end
 
-                        if evtLower == "invite" or evtLower:find("invite") or evtLower:find("convida") then
-                            -- Apenas convite enviado: NÃO é JOINED, apenas guarda recrutador pendente
-                            local recruiter = p1
-                            local recruit = p2
-                            if recruit and recruiter and recruit ~= "" and recruiter ~= "" then
-                                self:applyRecruiterIfEmpty(recruit, recruiter, eventTimestamp)
-                            end
-                        elseif evtLower == "join" or evtLower == "joined" or evtLower:find("join") or evtLower:find("entra") then
-                            -- Membro de fato entrou na guilda!
-                            local joinedName = p1 or p2 or ""
-                            if joinedName and joinedName ~= "" then
-                                self:handleOfflineGuildJoin(joinedName, eventTimestamp)
-                            end
-                        elseif evtLower == "remove" or evtLower == "kick" or evtLower:find("remove") or evtLower:find("kick") then
-                            local kicker = p1
-                            local kicked = p2
-                            if kicked and kicked ~= "" then
-                                self:handleGuildKick(kicked, kicker, eventTimestamp)
-                            end
-                        elseif evtLower == "quit" or evtLower == "leave" or evtLower:find("quit") or evtLower:find("leave") or evtLower:find("saiu") then
-                            local quitter = p1
-                            if quitter and quitter ~= "" then
-                                self:handleGuildLeave(quitter, eventTimestamp)
-                            end
-                        elseif evtLower == "promote" or evtLower == "promoted" or evtLower:find("promote") or evtLower:find("promov") then
-                            local promoter = p1
-                            local promoted = p2
-                            local newRank = rank or ""
-                            if promoted and promoted ~= "" then
-                                self:handleGuildPromote(promoted, promoter, newRank, eventTimestamp)
-                            end
-                        elseif evtLower == "demote" or evtLower == "demoted" or evtLower:find("demote") or evtLower:find("rebaix") then
-                            local demoter = p1
-                            local demoted = p2
-                            local newRank = rank or ""
-                            if demoted and demoted ~= "" then
-                                self:handleGuildDemote(demoted, demoter, newRank, eventTimestamp)
-                            end
+                    if isInvite then
+                        local recruiter = p1
+                        local recruit = p2
+                        if recruit and recruiter and recruit ~= "" and recruiter ~= "" then
+                            recordLatestInvite(latestInvites, recruit, recruiter, eventTimestamp, isNew)
                         end
+                    elseif isNew then
+                        table.insert(deferredEvents, {
+                            evtLower = evtLower,
+                            p1 = p1,
+                            p2 = p2,
+                            rank = rank,
+                            eventTimestamp = eventTimestamp,
+                        })
+                    end
+                end
+            end
+
+            applyCollectedInvites(latestInvites)
+
+            for _, ev in ipairs(deferredEvents) do
+                local evtLower = ev.evtLower
+                if evtLower == "join" or evtLower == "joined" or evtLower:find("join") or evtLower:find("entra") then
+                    local joinedName = ev.p1 or ev.p2 or ""
+                    if joinedName and joinedName ~= "" then
+                        self:handleOfflineGuildJoin(joinedName, ev.eventTimestamp)
+                    end
+                elseif evtLower == "remove" or evtLower == "kick" or evtLower:find("remove") or evtLower:find("kick") then
+                    local kicker = ev.p1
+                    local kicked = ev.p2
+                    if kicked and kicked ~= "" then
+                        self:handleGuildKick(kicked, kicker, ev.eventTimestamp)
+                    end
+                elseif evtLower == "quit" or evtLower == "leave" or evtLower:find("quit") or evtLower:find("leave") or evtLower:find("saiu") then
+                    local quitter = ev.p1
+                    if quitter and quitter ~= "" then
+                        self:handleGuildLeave(quitter, ev.eventTimestamp)
+                    end
+                elseif evtLower == "promote" or evtLower == "promoted" or evtLower:find("promote") or evtLower:find("promov") then
+                    local promoter = ev.p1
+                    local promoted = ev.p2
+                    local newRank = ev.rank or ""
+                    if promoted and promoted ~= "" then
+                        self:handleGuildPromote(promoted, promoter, newRank, ev.eventTimestamp)
+                    end
+                elseif evtLower == "demote" or evtLower == "demoted" or evtLower:find("demote") or evtLower:find("rebaix") then
+                    local demoter = ev.p1
+                    local demoted = ev.p2
+                    local newRank = ev.rank or ""
+                    if demoted and demoted ~= "" then
+                        self:handleGuildDemote(demoted, demoter, newRank, ev.eventTimestamp)
                     end
                 end
             end
@@ -2529,41 +2792,112 @@ end
 ---@param recruitName string
 ---@param recruiterName string
 ---@param eventTimestamp number|nil
-function MemberController:applyRecruiterIfEmpty(recruitName, recruiterName, eventTimestamp)
+---@param isNewInviteEvent boolean|nil
+function MemberController:applyRecruiterIfEmpty(recruitName, recruiterName, eventTimestamp, isNewInviteEvent)
     local cleanRecruit = self:sanitizeCharacterName(recruitName)
     local cleanRecruiter = self:sanitizeCharacterName(recruiterName)
     if cleanRecruit == "" or cleanRecruiter == "" then
         return
     end
 
-    -- 1. Registra como recrutador pendente (caso a pessoa venha a aceitar o convite e ingressar)
-    if self._memberService and self._memberService.setPendingRecruiter then
-        self._memberService:setPendingRecruiter(cleanRecruit, cleanRecruiter)
+    if self._memberService and self._memberService.resolveRecruiterFullName then
+        cleanRecruiter = self._memberService:resolveRecruiterFullName(cleanRecruiter)
     end
-    if self._pendingInvites then
-        self._pendingInvites[cleanRecruit:lower()] = {
-            target = cleanRecruit,
-            recruiter = cleanRecruiter,
-            time = eventTimestamp or (GetTime and GetTime()) or 0,
-        }
+
+    local nowServer = getCurrentTimestamp()
+    local nowMonotonic = getNow()
+    local lowerRecruit = cleanRecruit:lower()
+    local firstLower = extractFirstNameLower(cleanRecruit)
+
+    -- 1. Só guarda em _pendingInvites / _pendingRecruiters se o convite for recente (últimos 15 min)
+    -- Evita que convites históricos (dias/semanas atrás) do log da Blizzard contaminem caches de convite em tempo real!
+    local isFreshInvite = (not eventTimestamp or eventTimestamp <= 0)
+        or (nowServer > 0 and (nowServer - eventTimestamp) <= 900 and (eventTimestamp - nowServer) <= 60)
+
+    if isFreshInvite then
+        if self._memberService and self._memberService.setPendingRecruiter then
+            self._memberService:setPendingRecruiter(cleanRecruit, cleanRecruiter)
+        end
+        if self._pendingInvites then
+            local entry = {
+                target = cleanRecruit,
+                recruiter = cleanRecruiter,
+                time = nowMonotonic,
+            }
+            self._pendingInvites[lowerRecruit] = entry
+            if firstLower and firstLower ~= lowerRecruit then
+                self._pendingInvites[firstLower] = entry
+            end
+        end
     end
+
+    -- Verifica se este membro está aguardando confirmação do recrutador após entrada/retorno recente
+    local awaitingTs = nil
+    if self._awaitingRecruiterFromEventLog then
+        awaitingTs = self._awaitingRecruiterFromEventLog[lowerRecruit]
+            or (firstLower and self._awaitingRecruiterFromEventLog[firstLower])
+        if awaitingTs and nowServer > 0 and (nowServer - awaitingTs) > 300 then
+            self._awaitingRecruiterFromEventLog[lowerRecruit] = nil
+            if firstLower then self._awaitingRecruiterFromEventLog[firstLower] = nil end
+            awaitingTs = nil
+        end
+    end
+
+    -- Um convite só satisfaz a espera de retorno/entrada se for recente (no máximo 1h antes da entrada)
+    local isAwaitingMatch = (awaitingTs ~= nil)
+        and (not eventTimestamp or eventTimestamp <= 0 or (awaitingTs - eventTimestamp) <= 3600)
 
     -- 2. Se o membro JÁ está na guilda, atualiza o recrutador na entidade
     local member = self._memberService:getMember(cleanRecruit)
     if member and member:isInGuild() then
-        if member:getRecruiter() == "" or member:getRecruiter() == "Desconhecido" then
+        local curRec = member:getRecruiter() or ""
+        local isEmptyRec = (curRec == "" or curRec == "Desconhecido" or curRec == "Unknown")
+        local isRecentNewInvite = (isNewInviteEvent == true)
+            and eventTimestamp and eventTimestamp > 0 and nowServer > 0
+            and (nowServer - eventTimestamp) <= 86400
+
+        -- Se o membro está aguardando confirmação de retorno/entrada recente (awaitingTs ativo),
+        -- NUNCA aceita um convite antigo (>1h antes da entrada) mesmo que o campo recruiter esteja vazio!
+        local shouldUpdate = false
+        if awaitingTs ~= nil then
+            shouldUpdate = isAwaitingMatch
+        else
+            shouldUpdate = isEmptyRec or isRecentNewInvite
+        end
+        if shouldUpdate and curRec:lower() ~= cleanRecruiter:lower() then
             member:setRecruiter(cleanRecruiter)
-            self._memberService:saveMember(member)
+            if member.setCustomDataTimestamp and nowServer > 0 then
+                member:setCustomDataTimestamp(nowServer)
+            end
+            local shouldSync = (IsGuildLeader and IsGuildLeader() == true) or false
+            self._memberService:saveMember(member, shouldSync)
+
+            if self._memberView and self._memberView._currentMember then
+                local viewingName = self._memberView._currentMember:getName() or ""
+                if viewingName:lower() == member:getName():lower() then
+                    self._memberView._currentMember:setRecruiter(cleanRecruiter)
+                    if self._memberView.updateRecruiterButtonVisual then
+                        self._memberView:updateRecruiterButtonVisual()
+                    end
+                end
+            end
+
             local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
             print(string.format(curL["MEMBER_REC_UPDATED_FMT"] or "|cff00ff00[GuildManager]|r Recruiter for |cffffff00%s|r updated from log: |cff00bfff%s|r", cleanRecruit, cleanRecruiter))
         end
 
-        -- Se o membro possui log recente de REJOINED, apenas atualiza o nome do recrutador no log existente
+        if isAwaitingMatch and self._awaitingRecruiterFromEventLog then
+            self._awaitingRecruiterFromEventLog[lowerRecruit] = nil
+            if firstLower then self._awaitingRecruiterFromEventLog[firstLower] = nil end
+        end
+
+        -- Se o membro possui log recente de REJOINED, atualiza o recrutador no log existente (inclusive sobrescrevendo recrutador antigo em retorno)
         if self._logService and self._logService._repository and self._logService._repository.findRecentRejoinLog then
             local rejoinLog = self._logService._repository:findRecentRejoinLog(cleanRecruit, 3600)
             if rejoinLog then
-                local curRecruiter = rejoinLog:getRecruiter()
-                if curRecruiter == "" or curRecruiter == "Desconhecido" then
+                local curRecruiter = rejoinLog:getRecruiter() or ""
+                local isLogEmpty = (curRecruiter == "" or curRecruiter == "Desconhecido" or curRecruiter == "Unknown")
+                if (isLogEmpty or isAwaitingMatch or isRecentNewInvite) and curRecruiter:lower() ~= cleanRecruiter:lower() then
                     rejoinLog:setRecruiter(cleanRecruiter)
                     local recClass = ""
                     local r = self._memberService:getMember(cleanRecruiter)
@@ -2577,12 +2911,12 @@ function MemberController:applyRecruiterIfEmpty(recruitName, recruiterName, even
             end
         end
 
-        -- Se o membro já possui um log de JOINED, apenas atualiza o nome do recrutador no log existente
+        -- Se o membro já possui um log de JOINED sem recrutador, preenche com o recrutador encontrado
         if self._logService and self._logService._repository and self._logService._repository.findJoinedLog then
             local existingLog = self._logService._repository:findJoinedLog(cleanRecruit, member:getGuid())
             if existingLog then
-                local curRecruiter = existingLog:getRecruiter()
-                if curRecruiter == "" or curRecruiter == "Desconhecido" then
+                local curRecruiter = existingLog:getRecruiter() or ""
+                if curRecruiter == "" or curRecruiter == "Desconhecido" or curRecruiter == "Unknown" then
                     existingLog:setRecruiter(cleanRecruiter)
                     existingLog:setMessage(self._logService:formatJoinedMessage(cleanRecruit, cleanRecruiter))
                     local recClass = ""
@@ -2660,18 +2994,6 @@ function MemberController:handleOfflineGuildJoin(joinedName, eventTimestamp)
         self._memberService:recordRecentJoin(cleanName)
     end
 
-    -- Busca o recrutador correspondente (caso tenha havido um convite prévio registrado)
-    local recruiter = ""
-    local lowerName = cleanName:lower()
-    if self._pendingInvites and self._pendingInvites[lowerName] then
-        recruiter = self._pendingInvites[lowerName].recruiter or ""
-    elseif self._memberService and self._memberService.getPendingRecruiter then
-        recruiter = self._memberService:getPendingRecruiter(cleanName) or ""
-    end
-    if recruiter == "" and member and member:getRecruiter() ~= "" then
-        recruiter = member:getRecruiter()
-    end
-
     local isReturning = false
     local previousDateLeft = ""
     local previousLastRank = ""
@@ -2687,30 +3009,77 @@ function MemberController:handleOfflineGuildJoin(joinedName, eventTimestamp)
         if timesLeft > 0 then
             isReturning = true
         end
+    end
 
-        -- Se for um retorno registrado no log de eventos da guilda com data mais recente que a atual, atualiza dateJoin
-        if isReturning then
-            local eventDay = ""
-            if eventTimestamp and eventTimestamp > 0 then
-                if date then
-                    eventDay = date("%Y-%m-%d", eventTimestamp)
-                elseif os and os.date then
-                    eventDay = os.date("%Y-%m-%d", eventTimestamp)
-                end
-            else
-                eventDay = (date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or ""
+    -- Busca o recrutador real correspondente ao ingresso atual (priorizando o convite mais recente)
+    local recruiter = ""
+    local lowerName = cleanName:lower()
+    local firstLower = extractFirstNameLower(cleanName)
+    local nowMonotonic = getNow()
+
+    if self._pendingInvites then
+        local pending = self._pendingInvites[lowerName] or (firstLower and self._pendingInvites[firstLower])
+        if pending and pending.recruiter and pending.recruiter ~= "" then
+            local age = nowMonotonic - (pending.time or 0)
+            if age >= -5 and age <= 300 then
+                recruiter = pending.recruiter
             end
-            local curJoin = member:getDateJoin() or ""
-            if eventDay ~= "" and (curJoin == "" or eventDay > curJoin) then
-                member:setDateJoin(eventDay)
-                if member.setCustomDataTimestamp then
-                    local nowTs = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
-                    if nowTs > 0 then
-                        member:setCustomDataTimestamp(nowTs)
-                    end
-                end
-                self._memberService:saveMember(member, (IsGuildLeader and IsGuildLeader() == true) or false)
+        end
+    end
+
+    if recruiter == "" and self._latestEventLogInvite then
+        local latest = self._latestEventLogInvite[lowerName] or (firstLower and self._latestEventLogInvite[firstLower])
+        if latest and latest.recruiter and latest.recruiter ~= "" then
+            if not eventTimestamp or eventTimestamp <= 0 or not latest.time or latest.time <= 0
+                or (latest.time <= eventTimestamp + 3600 and (eventTimestamp - latest.time) <= 86400 * 7) then
+                recruiter = latest.recruiter
             end
+        end
+    end
+
+    if recruiter == "" and self._memberService and self._memberService.getPendingRecruiter then
+        recruiter = self._memberService:getPendingRecruiter(cleanName) or ""
+    end
+
+    -- Só usa o recrutador já salvo na ficha como fallback quando NÃO for um retorno (para nunca reaproveitar recrutador antigo)
+    if recruiter == "" and not isReturning and member and member:getRecruiter() ~= "" then
+        recruiter = member:getRecruiter()
+    end
+
+    if recruiter ~= "" and self._memberService and self._memberService.resolveRecruiterFullName then
+        recruiter = self._memberService:resolveRecruiterFullName(recruiter)
+    end
+
+    if member and isReturning then
+        -- Se for um retorno registrado no log de eventos da guilda com data mais recente ou recrutador novo, atualiza a entidade
+        local dirty = false
+        local eventDay = ""
+        if eventTimestamp and eventTimestamp > 0 then
+            if date then
+                eventDay = date("%Y-%m-%d", eventTimestamp)
+            elseif os and os.date then
+                eventDay = os.date("%Y-%m-%d", eventTimestamp)
+            end
+        else
+            eventDay = (date and date("%Y-%m-%d")) or (os and os.date and os.date("%Y-%m-%d")) or ""
+        end
+        local curJoin = member:getDateJoin() or ""
+        if eventDay ~= "" and (curJoin == "" or eventDay > curJoin) then
+            member:setDateJoin(eventDay)
+            dirty = true
+        end
+        if recruiter ~= "" and recruiter:lower() ~= (member:getRecruiter() or ""):lower() then
+            member:setRecruiter(recruiter)
+            dirty = true
+        end
+        if dirty then
+            if member.setCustomDataTimestamp then
+                local nowTs = getCurrentTimestamp()
+                if nowTs > 0 then
+                    member:setCustomDataTimestamp(nowTs)
+                end
+            end
+            self._memberService:saveMember(member, (IsGuildLeader and IsGuildLeader() == true) or false)
         end
     end
 
