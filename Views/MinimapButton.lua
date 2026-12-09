@@ -188,6 +188,8 @@ function MinimapButton:createUI()
             if angleDeg < 0 then
                 angleDeg = angleDeg + 360
             end
+            angleDeg = math.floor(angleDeg)
+            self._lastDraggedAngle = angleDeg
 
             if _G.GM_DB and _G.GM_DB.settings then
                 _G.GM_DB.settings.minimapPos = angleDeg
@@ -201,6 +203,9 @@ function MinimapButton:createUI()
         if isDragging then
             isDragging = false
             f:SetScript("OnUpdate", nil)
+            if self._lastDraggedAngle and _G.GM and _G.GM.settingsService and _G.GM.settingsService.set then
+                _G.GM.settingsService:set("minimapPos", self._lastDraggedAngle)
+            end
         end
     end)
 

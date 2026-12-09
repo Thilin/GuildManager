@@ -566,11 +566,28 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     targetDb.logs = mergedLogs
     stats.mergedLogs = #mergedLogs
 
-    -- 4. Preserva configurações mais recentes e flags de inicialização
+    -- 4. Mescla configurações preservando valores não-vazios de ambas as partições (mais recente vence em conflito)
+    local mergedSettings = {}
+    if type(olderDb.settings) == "table" then
+        for k, v in pairs(olderDb.settings) do
+            mergedSettings[k] = v
+        end
+    end
     if type(newerDb.settings) == "table" then
-        targetDb.settings = newerDb.settings
-    elseif type(olderDb.settings) == "table" and type(targetDb.settings) ~= "table" then
-        targetDb.settings = olderDb.settings
+        for k, v in pairs(newerDb.settings) do
+            if type(v) == "table" then
+                if next(v) ~= nil or mergedSettings[k] == nil then
+                    mergedSettings[k] = v
+                end
+            elseif v ~= nil and v ~= "" then
+                mergedSettings[k] = v
+            elseif mergedSettings[k] == nil then
+                mergedSettings[k] = v
+            end
+        end
+    end
+    if next(mergedSettings) ~= nil then
+        targetDb.settings = mergedSettings
     end
     targetDb.rosterInitialized = (olderDb.rosterInitialized == true) or (newerDb.rosterInitialized == true) or (stats.mergedMembers > 0)
 

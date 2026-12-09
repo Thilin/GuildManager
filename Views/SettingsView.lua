@@ -77,6 +77,8 @@ function SettingsView:new()
 
     instance._frame = nil
     instance._widgets = {}
+    instance._lastRenderedRankDays = {}
+    instance._hasRenderedRankRows = false
     instance._onSaveCallback = nil
     instance._onResetCallback = nil
     instance._onPurgeLogsCallback = nil
@@ -1454,6 +1456,12 @@ function SettingsView:renderRankPromotionRows(settings)
     end
 
     local rankDays = (settings and settings.getRankPromotionDays and settings:getRankPromotionDays()) or {}
+    self._lastRenderedRankDays = {}
+    if type(rankDays) == "table" then
+        for rk, rv in pairs(rankDays) do
+            self._lastRenderedRankDays[rk] = rv
+        end
+    end
     local L = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
 
     local eligibleRanks = {}
@@ -1465,9 +1473,11 @@ function SettingsView:renderRankPromotionRows(settings)
     end
 
     if #eligibleRanks == 0 then
+        self._hasRenderedRankRows = false
         container:SetHeight(20)
         return
     end
+    self._hasRenderedRankRows = true
 
     local rowHeight = 26
     local yOffset = 0
@@ -1543,17 +1553,32 @@ function SettingsView:renderRankPromotionRows(settings)
 end
 
 --- Coleta os dias configurados para promoção por cargo.
+--- Preserva os valores salvos anteriormente caso os cargos da guilda não estejam carregados na UI.
 ---@return table
 function SettingsView:gatherRankPromotionDays()
     local res = {}
+    if type(self._lastRenderedRankDays) == "table" then
+        for k, v in pairs(self._lastRenderedRankDays) do
+            res[k] = v
+        end
+    end
+    if not self._hasRenderedRankRows then
+        return res
+    end
+
+    local anyShown = false
     for _, row in ipairs(self._widgets.rankRows or {}) do
         if row:IsShown() and row.eb and row.eb.rankName then
+            anyShown = true
             local val = tonumber(row.eb:GetText()) or 0
             res[row.eb.rankName] = val
             if row.eb.rankIndex ~= nil then
                 res[tostring(row.eb.rankIndex)] = val
             end
         end
+    end
+    if not anyShown then
+        return res
     end
     return res
 end
@@ -1593,7 +1618,7 @@ function SettingsView:gatherFormData()
         autoScanRoster = w.autoScanRoster:GetChecked() == true,
         showOfflineMembers = w.showOfflineMembers:GetChecked() == true,
         notifyNewRecruit = w.notifyNewRecruit:GetChecked() == true,
-        notifyMemberLevelUp = false,
+        notifyMemberLevelUp = (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("notifyMemberLevelUp") == true) or false,
         logLevelUp = w.logLevelUp:GetChecked() == true,
         logPromoteDemote = w.logPromoteDemote:GetChecked() == true,
         logNotes = w.logNotes:GetChecked() == true,

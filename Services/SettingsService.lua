@@ -1,5 +1,6 @@
 ---@class SettingsService
----@field private _db table
+---@field private _db table @Tabela raiz persistente (_G.GM_DB)
+---@field private _guildDb table|nil @Tabela da partição da guilda ativa (para configs por guilda e estatísticas)
 ---@field private _settings GMSettings
 ---@field private _logRepository LogRepository|nil
 ---@field private _memberService MemberService|nil
@@ -8,30 +9,116 @@
 SettingsService = {}
 SettingsService.__index = SettingsService
 
+-- Chaves específicas por guilda (também espelhadas em _G.GM_DB.settings para retrocompatibilidade)
+local GUILD_SCOPED_KEYS = {
+    guildTagline = true,
+    enableJoinDatePromotions = true,
+    rankPromotionDays = true,
+}
+
+local function copyShallow(tbl)
+    local out = {}
+    if type(tbl) == "table" then
+        for k, v in pairs(tbl) do
+            out[k] = v
+        end
+    end
+    return out
+end
+
+--- Migra configurações salvas em partições antigas (_G.GM_DB.guilds[k].settings) para a tabela raiz _G.GM_DB.settings
+--- uma única vez, recuperando preferências que ficaram presas por guilda em versões anteriores.
+---@param rootDb table
+---@param activeGuildDb table|nil
+local function migrateLegacyGuildSettingsToRoot(rootDb, activeGuildDb)
+    if type(rootDb) ~= "table" then return end
+    if type(rootDb.settings) ~= "table" then rootDb.settings = {} end
+    if rootDb.settings._settingsMigratedV2 == true then return end
+
+    local defaults = GMSettings:getDefaults()
+    local candidates = {}
+
+    if type(activeGuildDb) == "table" and type(activeGuildDb.settings) == "table" then
+        table.insert(candidates, activeGuildDb.settings)
+    end
+    if type(rootDb.guilds) == "table" then
+        -- Ordena partições pela quantidade de chaves não-padrão para priorizar a partição mais configurada
+        local extra = {}
+        for _, gDb in pairs(rootDb.guilds) do
+            if type(gDb) == "table" and type(gDb.settings) == "table" and gDb ~= activeGuildDb then
+                local score = 0
+                for k, v in pairs(gDb.settings) do
+                    if defaults[k] ~= nil and v ~= defaults[k] then
+                        score = score + 1
+                    end
+                end
+                if score > 0 then
+                    table.insert(extra, { tbl = gDb.settings, score = score })
+                end
+            end
+        end
+        table.sort(extra, function(a, b) return a.score > b.score end)
+        for _, item in ipairs(extra) do
+            table.insert(candidates, item.tbl)
+        end
+    end
+
+    for _, src in ipairs(candidates) do
+        for k, v in pairs(src) do
+            if defaults[k] ~= nil then
+                local cur = rootDb.settings[k]
+                local isRootUnset = (cur == nil) or (type(cur) == "table" and next(cur) == nil)
+                if isRootUnset then
+                    if type(v) == "table" then
+                        if next(v) ~= nil then
+                            rootDb.settings[k] = copyShallow(v)
+                        end
+                    else
+                        rootDb.settings[k] = v
+                    end
+                end
+            end
+        end
+    end
+
+    rootDb.settings._settingsMigratedV2 = true
+end
+
 --- Construtor do serviço de configurações.
----@param db table @Tabela raiz GM_DB
+--- Ancora sempre na tabela raiz persistente (_G.GM_DB) para que configurações JAMAIS sejam salvas em tabelas temporárias.
+---@param db table @Tabela raiz GM_DB (ou partição ativa como fallback)
 ---@param logRepository LogRepository|nil
 ---@param memberService MemberService|nil
 ---@param guildRosterService GuildRosterService|nil
+---@param guildDb table|nil @Tabela da guilda ativa (opcional)
 ---@return SettingsService
-function SettingsService:new(db, logRepository, memberService, guildRosterService)
+function SettingsService:new(db, logRepository, memberService, guildRosterService, guildDb)
     local instance = setmetatable({}, self)
 
-    instance._db = db or {}
+    -- Garante que self._db seja SEMPRE a tabela raiz persistente _G.GM_DB quando disponível
+    local rootDb = (type(_G.GM_DB) == "table" and _G.GM_DB) or db or {}
+    instance._db = rootDb
+    instance._guildDb = (type(guildDb) == "table" and guildDb ~= rootDb) and guildDb or nil
+
     if type(instance._db.settings) ~= "table" then
         instance._db.settings = {}
     end
-    instance._db.settings.notifyMemberLevelUp = false
 
-    -- Garante que a flag de mensagens de sincronização no chat inicie como false por padrão
-    if not instance._db.settings._syncChatFlagInit then
-        instance._db.settings.enableSyncChatLog = false
+    -- Migração única de configurações presas em partições de guilda (versões anteriores)
+    migrateLegacyGuildSettingsToRoot(instance._db, instance._guildDb)
+
+    -- Flags únicas de migração (agora preservadas em disco porque save() atualiza in-place!)
+    if instance._db.settings._syncChatFlagInit ~= true then
+        if instance._db.settings.enableSyncChatLog == nil then
+            instance._db.settings.enableSyncChatLog = false
+        end
         instance._db.settings._syncChatFlagInit = true
     end
 
-    -- Garante que a fixação de pinos na borda do minimapa inicie como false por padrão
-    if not instance._db.settings._clampPinsInit then
-        instance._db.settings.clampMinimapPins = false
+    if instance._db.settings._clampPinsInit ~= true then
+        if instance._db.settings.clampMinimapPins == nil then
+            instance._db.settings.clampMinimapPins = false
+        end
         instance._db.settings._clampPinsInit = true
     end
 
@@ -40,15 +127,63 @@ function SettingsService:new(db, logRepository, memberService, guildRosterServic
     instance._guildRosterService = guildRosterService
     instance._listeners = {}
 
-    -- Carrega entidade GMSettings mesclando com os dados persistidos
+    -- Carrega entidade GMSettings mesclando com os dados persistidos na raiz
     instance._settings = GMSettings:new(instance._db.settings)
+    if instance._guildDb then
+        instance:_loadGuildScopedSettings(instance._guildDb)
+    end
+
     if _G.GM and _G.GM.SetLocale then
         _G.GM.SetLocale(instance._settings:getLanguage(), true)
     end
-    -- Garante sincronismo inicial dos dados
+    -- Garante sincronismo inicial dos dados preservando metadados
     instance:save()
 
     return instance
+end
+
+--- Carrega chaves específicas da guilda (tagline, promoção por data) da partição da guilda ativa.
+---@param guildDb table|nil
+function SettingsService:_loadGuildScopedSettings(guildDb)
+    if type(guildDb) ~= "table" or type(guildDb.settings) ~= "table" then return end
+    local gs = guildDb.settings
+    if gs.guildTagline ~= nil and gs.guildTagline ~= "" then
+        self._settings:setGuildTagline(gs.guildTagline)
+    end
+    if gs.enableJoinDatePromotions ~= nil then
+        self._settings:setJoinDatePromotionsEnabled(gs.enableJoinDatePromotions == true)
+    end
+    if type(gs.rankPromotionDays) == "table" and next(gs.rankPromotionDays) ~= nil then
+        self._settings:setRankPromotionDays(copyShallow(gs.rankPromotionDays))
+    end
+end
+
+--- Atualiza a referência da partição de guilda ativa (chamado por GM.switchActiveGuild).
+--- Nunca desconecta _db de _G.GM_DB!
+---@param guildDb table|nil
+function SettingsService:setGuildDatabase(guildDb)
+    if type(_G.GM_DB) == "table" and self._db ~= _G.GM_DB then
+        self._db = _G.GM_DB
+        if type(self._db.settings) ~= "table" then
+            self._db.settings = {}
+        end
+    end
+
+    -- Só vincula _guildDb se for realmente uma tabela de guilda persistente (não fallback vazio)
+    local isPersistedGuild = false
+    if type(guildDb) == "table" and type(_G.GM_DB) == "table" and type(_G.GM_DB.guilds) == "table" then
+        for _, g in pairs(_G.GM_DB.guilds) do
+            if g == guildDb then
+                isPersistedGuild = true
+                break
+            end
+        end
+    end
+
+    self._guildDb = isPersistedGuild and guildDb or nil
+    if self._guildDb then
+        self:_loadGuildScopedSettings(self._guildDb)
+    end
 end
 
 --- Retorna a entidade de configurações em memória.
@@ -93,10 +228,31 @@ function SettingsService:set(key, val)
     self:notifyListeners(key, val)
 end
 
---- Salva a entidade de configurações na tabela GM_DB.settings.
+--- Salva a entidade de configurações IN-PLACE na tabela raiz GM_DB.settings (preservando metadados e flags de migração)
+--- e espelha chaves específicas da guilda na partição da guilda ativa.
 function SettingsService:save()
-    if self._db and self._settings then
-        self._db.settings = self._settings:serialize()
+    if not self._settings then return end
+    if type(_G.GM_DB) == "table" then
+        self._db = _G.GM_DB
+    end
+    if not self._db then return end
+    if type(self._db.settings) ~= "table" then
+        self._db.settings = {}
+    end
+
+    local serialized = self._settings:serialize()
+    for k, v in pairs(serialized) do
+        self._db.settings[k] = v
+    end
+
+    if type(self._guildDb) == "table" then
+        if type(self._guildDb.settings) ~= "table" then
+            self._guildDb.settings = {}
+        end
+        for k in pairs(GUILD_SCOPED_KEYS) do
+            local v = serialized[k]
+            self._guildDb.settings[k] = (type(v) == "table") and copyShallow(v) or v
+        end
     end
 end
 
@@ -154,24 +310,28 @@ function SettingsService:getGuildStats()
         if name and name ~= "" then gName = name end
     end
 
+    local activeDb = self._guildDb
+        or (_G.GM and _G.GM.database and _G.GM.database.getActiveDatabase and _G.GM.database:getActiveDatabase())
+        or self._db
+
     local totalMembers = 0
     if self._memberService and self._memberService.getAllMembers then
         local mList = self._memberService:getAllMembers()
         totalMembers = mList and #mList or 0
-    elseif self._db and type(self._db.members) == "table" then
-        for _ in pairs(self._db.members) do totalMembers = totalMembers + 1 end
+    elseif activeDb and type(activeDb.members) == "table" then
+        for _ in pairs(activeDb.members) do totalMembers = totalMembers + 1 end
     end
 
     local totalGroups = 0
-    if self._db and type(self._db.groups) == "table" then
-        for _ in pairs(self._db.groups) do totalGroups = totalGroups + 1 end
+    if activeDb and type(activeDb.groups) == "table" then
+        for _ in pairs(activeDb.groups) do totalGroups = totalGroups + 1 end
     end
 
     local totalLogs = 0
     if self._logRepository and self._logRepository.count then
         totalLogs = self._logRepository:count()
-    elseif self._db and type(self._db.logs) == "table" then
-        totalLogs = #self._db.logs
+    elseif activeDb and type(activeDb.logs) == "table" then
+        totalLogs = #activeDb.logs
     end
 
     return {
@@ -179,7 +339,7 @@ function SettingsService:getGuildStats()
         totalMembers = totalMembers,
         totalGroups = totalGroups,
         totalLogs = totalLogs,
-        version = (self._db and self._db.version) or "1.2.4",
+        version = (self._db and self._db.version) or "1.2.5",
     }
 end
 

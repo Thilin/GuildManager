@@ -52,6 +52,16 @@ local DEFAULTS = {
     enableSyncChatLog = false,        -- Exibir mensagens de sincronização P2P no chat (desativado por padrão)
 }
 
+local function shallowCopyTable(tbl)
+    local out = {}
+    if type(tbl) == "table" then
+        for k, v in pairs(tbl) do
+            out[k] = v
+        end
+    end
+    return out
+end
+
 --- Construtor da entidade GMSettings.
 ---@param data table|nil
 ---@return GMSettings
@@ -60,10 +70,19 @@ function GMSettings:new(data)
     data = data or {}
 
     for k, defaultVal in pairs(DEFAULTS) do
-        if data[k] ~= nil then
-            instance["_" .. k] = data[k]
+        local raw = data[k]
+        if raw ~= nil then
+            if type(defaultVal) == "table" then
+                instance["_" .. k] = (type(raw) == "table") and shallowCopyTable(raw) or shallowCopyTable(defaultVal)
+            else
+                instance["_" .. k] = raw
+            end
         else
-            instance["_" .. k] = defaultVal
+            if type(defaultVal) == "table" then
+                instance["_" .. k] = shallowCopyTable(defaultVal)
+            else
+                instance["_" .. k] = defaultVal
+            end
         end
     end
 
@@ -72,7 +91,9 @@ end
 
 function GMSettings:getDefaults()
     local copy = {}
-    for k, v in pairs(DEFAULTS) do copy[k] = v end
+    for k, v in pairs(DEFAULTS) do
+        copy[k] = (type(v) == "table") and shallowCopyTable(v) or v
+    end
     return copy
 end
 
@@ -183,12 +204,29 @@ function GMSettings:setNotifyMemberLevelUp(val) self._notifyMemberLevelUp = (val
 function GMSettings:setLogRejoin(val) self._logRejoin = (val == true) end
 function GMSettings:setSyncChatLogEnabled(val) self._enableSyncChatLog = (val == true) end
 
---- Serializa as configurações para uma tabela limpa.
+-- Aliases com os nomes exatos das chaves de DEFAULTS para SettingsService:get/set sempre invocarem os métodos validados
+GMSettings.isEnableChatMentions = GMSettings.isChatMentionsEnabled
+GMSettings.setEnableChatMentions = GMSettings.setChatMentionsEnabled
+GMSettings.isEnableMentionSound = GMSettings.isMentionSoundEnabled
+GMSettings.setEnableMentionSound = GMSettings.setMentionSoundEnabled
+GMSettings.isEnableMentionFlash = GMSettings.isMentionFlashEnabled
+GMSettings.setEnableMentionFlash = GMSettings.setMentionFlashEnabled
+GMSettings.isEnableJoinDatePromotions = GMSettings.isJoinDatePromotionsEnabled
+GMSettings.setEnableJoinDatePromotions = GMSettings.setJoinDatePromotionsEnabled
+GMSettings.isEnableSyncChatLog = GMSettings.isSyncChatLogEnabled
+GMSettings.setEnableSyncChatLog = GMSettings.setSyncChatLogEnabled
+
+--- Serializa as configurações para uma tabela limpa (com cópia isolada de subtabelas).
 ---@return table
 function GMSettings:serialize()
     local result = {}
-    for k in pairs(DEFAULTS) do
-        result[k] = self["_" .. k]
+    for k, defaultVal in pairs(DEFAULTS) do
+        local val = self["_" .. k]
+        if type(defaultVal) == "table" then
+            result[k] = shallowCopyTable(val)
+        else
+            result[k] = val
+        end
     end
     return result
 end

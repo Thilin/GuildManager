@@ -85,9 +85,9 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         local agendaView = AgendaView:new()
         local agendaController = AgendaController:new(eventService, memberService, guildRosterService, agendaView)
 
+        -- SettingsService ancora SEMPRE em _G.GM_DB (raiz SavedVariables), garantindo persistência mesmo se a guilda ainda não carregou no ADDON_LOADED
+        local settingsService = SettingsService:new(_G.GM_DB, logRepository, memberService, guildRosterService, dbTable)
         local minimapButton = MinimapButton:new()
-
-        local settingsService = SettingsService:new(dbTable, logRepository, memberService, guildRosterService)
         local settingsView = SettingsView:new()
         local settingsController = SettingsController:new(settingsService, settingsView, memberService, guildRosterService, logService, minimapButton)
 
@@ -365,6 +365,9 @@ function GM.switchActiveGuild(guildName, realmName, force)
         if GM.craftOrderRepository and GM.craftOrderRepository.setDatabase then
             GM.craftOrderRepository:setDatabase(targetDb)
         end
+        if GM.settingsService and GM.settingsService.setGuildDatabase then
+            GM.settingsService:setGuildDatabase(guildDb)
+        end
 
         if GM.guildRosterService and GM.guildRosterService.clearActiveRoster then
             GM.guildRosterService:clearActiveRoster()
@@ -397,7 +400,9 @@ guildWatchFrame:SetScript("OnEvent", function(_, event)
     end
     if event == "PLAYER_ENTERING_WORLD" then
         local shouldDisable = true
-        if _G.GM_DB and _G.GM_DB.settings and _G.GM_DB.settings.disableChatFading == false then
+        if GM.settingsService and GM.settingsService.get then
+            shouldDisable = (GM.settingsService:get("disableChatFading") ~= false)
+        elseif _G.GM_DB and _G.GM_DB.settings and _G.GM_DB.settings.disableChatFading == false then
             shouldDisable = false
         end
         if GM.chatMentionController and GM.chatMentionController.disableChatFading then
