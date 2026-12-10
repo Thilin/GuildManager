@@ -74,6 +74,10 @@ function IntroView:new()
 
     instance._introFrame = nil
     instance._noGuildFrame = nil
+    instance._rolePromptFrame = nil
+    instance._rolePromptPlayerName = nil
+    instance._rolePromptClassToken = nil
+    instance._rolePromptClosingBySelect = false
     instance._currentStep = 1
     instance._maxSteps = 7
     instance._stepContainers = {}
@@ -84,6 +88,8 @@ function IntroView:new()
     instance._onCompleteCallback = nil
     instance._onSkipCallback = nil
     instance._onBirthdaySubmittedCallback = nil
+    instance._onRoleSelectedCallback = nil
+    instance._onRoleDismissedCallback = nil
 
     instance._onOpenAuditCallback = nil
     instance._onOpenLogsCallback = nil
@@ -99,6 +105,8 @@ end
 function IntroView:setOnCompleteCallback(cb) self._onCompleteCallback = cb end
 function IntroView:setOnSkipCallback(cb) self._onSkipCallback = cb end
 function IntroView:setOnBirthdaySubmittedCallback(cb) self._onBirthdaySubmittedCallback = cb end
+function IntroView:setOnRoleSelectedCallback(cb) self._onRoleSelectedCallback = cb end
+function IntroView:setOnRoleDismissedCallback(cb) self._onRoleDismissedCallback = cb end
 function IntroView:setOnOpenAuditCallback(cb) self._onOpenAuditCallback = cb end
 function IntroView:setOnOpenLogsCallback(cb) self._onOpenLogsCallback = cb end
 function IntroView:setOnOpenAgendaCallback(cb) self._onOpenAgendaCallback = cb end
@@ -223,6 +231,293 @@ function IntroView:hideNoGuildDialog()
     if self._noGuildFrame then
         self._noGuildFrame:Hide()
     end
+end
+
+-- =========================================================================
+-- JANELA: POPUP DE SELEÇÃO DE FUNÇÃO / ROLE AO LOGAR
+-- =========================================================================
+
+local ROLE_PROMPT_DEFS = {
+    {
+        id = "TANK",
+        labelKey = "ROLE_TANK",
+        defaultLabel = "Tank",
+        descKey = "ROLE_PROMPT_TANK_DESC",
+        defaultDesc = "Lidera o grupo e segura o dano na linha de frente.",
+        icon = "Interface\\Icons\\Ability_Defend",
+        hex = "|cff4a90e2",
+        color = { 0.29, 0.56, 0.88 },
+    },
+    {
+        id = "HEALER",
+        labelKey = "ROLE_HEALER",
+        defaultLabel = "Curador",
+        descKey = "ROLE_PROMPT_HEALER_DESC",
+        defaultDesc = "Mantém os aliados vivos com curas e suporte.",
+        icon = "Interface\\Icons\\Spell_Holy_Heal02",
+        hex = "|cff2ecc71",
+        color = { 0.18, 0.80, 0.44 },
+    },
+    {
+        id = "DPS",
+        labelKey = "ROLE_DPS",
+        defaultLabel = "Dano",
+        descKey = "ROLE_PROMPT_DPS_DESC",
+        defaultDesc = "Foco em causar dano para derrotar inimigos rapidamente.",
+        icon = "Interface\\Icons\\Ability_DualWield",
+        hex = "|cffe74c3c",
+        color = { 0.91, 0.30, 0.24 },
+    },
+}
+
+--- Cria a janela modal para o jogador escolher sua função (TANK / HEALER / DPS) ao logar.
+function IntroView:createRolePromptUI()
+    if self._rolePromptFrame then return end
+
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local frame = CreateFrame("Frame", "GuildManagerRolePromptFrame", UIParent, template)
+    self._rolePromptFrame = frame
+
+    frame:SetSize(520, 305)
+    frame:SetFrameStrata("DIALOG")
+    frame:SetToplevel(true)
+    frame:SetClampedToScreen(true)
+    frame:EnableMouse(true)
+    frame:SetMovable(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", function(f) f:StartMoving() end)
+    frame:SetScript("OnDragStop", function(f) f:StopMovingOrSizing() end)
+    frame:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
+    frame:Hide()
+
+    if UISpecialFrames then
+        local exists = false
+        for _, n in ipairs(UISpecialFrames) do
+            if n == "GuildManagerRolePromptFrame" then
+                exists = true
+                break
+            end
+        end
+        if not exists then
+            table.insert(UISpecialFrames, "GuildManagerRolePromptFrame")
+        end
+    end
+
+    frame:SetScript("OnHide", function()
+        if not self._rolePromptClosingBySelect and self._onRoleDismissedCallback then
+            self._onRoleDismissedCallback()
+        end
+        self._rolePromptClosingBySelect = false
+    end)
+
+    if frame.SetBackdrop then
+        frame:SetBackdrop(DIALOG_BACKDROP)
+        frame:SetBackdropColor(PALETTE.FRAME_BG[1], PALETTE.FRAME_BG[2], PALETTE.FRAME_BG[3], PALETTE.FRAME_BG[4])
+        frame:SetBackdropBorderColor(PALETTE.FRAME_BORDER[1], PALETTE.FRAME_BORDER[2], PALETTE.FRAME_BORDER[3], PALETTE.FRAME_BORDER[4])
+    end
+
+    -- Botão Fechar [X]
+    local closeBtn = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -4)
+    closeBtn:SetScript("OnClick", function()
+        frame:Hide()
+    end)
+
+    -- Ícone no cabeçalho
+    local icon = frame:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(38, 38)
+    icon:SetPoint("TOPLEFT", frame, "TOPLEFT", 20, -18)
+    icon:SetTexture("Interface\\Icons\\INV_Shield_06")
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    -- Título
+    local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 12, -1)
+    title:SetPoint("RIGHT", frame, "RIGHT", -36, 0)
+    title:SetJustifyH("LEFT")
+    self._rolePromptTitle = title
+
+    -- Subtítulo com nome do personagem
+    local sub = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
+    sub:SetPoint("RIGHT", frame, "RIGHT", -36, 0)
+    sub:SetJustifyH("LEFT")
+    self._rolePromptSub = sub
+
+    -- Divisória
+    local sep = frame:CreateTexture(nil, "ARTWORK")
+    sep:SetPoint("TOPLEFT", icon, "BOTTOMLEFT", 0, -10)
+    sep:SetPoint("RIGHT", frame, "RIGHT", -20, 0)
+    sep:SetHeight(1)
+    sep:SetColorTexture(PALETTE.SEPARATOR[1], PALETTE.SEPARATOR[2], PALETTE.SEPARATOR[3], PALETTE.SEPARATOR[4])
+
+    -- Texto explicativo
+    local desc = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    desc:SetPoint("TOPLEFT", sep, "BOTTOMLEFT", 0, -10)
+    desc:SetPoint("RIGHT", frame, "RIGHT", -20, 0)
+    desc:SetJustifyH("LEFT")
+    desc:SetSpacing(2)
+    self._rolePromptDesc = desc
+
+    -- Container dos 3 cartões de Role
+    local cardsArea = CreateFrame("Frame", nil, frame)
+    cardsArea:SetPoint("TOPLEFT", desc, "BOTTOMLEFT", 0, -14)
+    cardsArea:SetPoint("RIGHT", frame, "RIGHT", -20, 0)
+    cardsArea:SetHeight(118)
+
+    self._rolePromptCards = {}
+    local cardWidth = 152
+    local cardGap = 12
+
+    for i, rDef in ipairs(ROLE_PROMPT_DEFS) do
+        local card = CreateFrame("Button", nil, cardsArea, template)
+        card:SetSize(cardWidth, 114)
+        card:SetPoint("TOPLEFT", cardsArea, "TOPLEFT", (i - 1) * (cardWidth + cardGap), 0)
+
+        if card.SetBackdrop then
+            card:SetBackdrop(SUB_CONTAINER_BACKDROP)
+            card:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.92)
+            card:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.90)
+        end
+
+        local rIcon = card:CreateTexture(nil, "ARTWORK")
+        rIcon:SetSize(34, 34)
+        rIcon:SetPoint("TOP", card, "TOP", 0, -12)
+        rIcon:SetTexture(rDef.icon)
+        rIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+        local rTitle = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        rTitle:SetPoint("TOP", rIcon, "BOTTOM", 0, -6)
+        rTitle:SetPoint("LEFT", card, "LEFT", 6, 0)
+        rTitle:SetPoint("RIGHT", card, "RIGHT", -6, 0)
+        rTitle:SetJustifyH("CENTER")
+        card.titleText = rTitle
+
+        local rDesc = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        rDesc:SetPoint("TOP", rTitle, "BOTTOM", 0, -4)
+        rDesc:SetPoint("LEFT", card, "LEFT", 8, 0)
+        rDesc:SetPoint("RIGHT", card, "RIGHT", -8, 0)
+        rDesc:SetJustifyH("CENTER")
+        rDesc:SetTextColor(0.80, 0.80, 0.80)
+        card.descText = rDesc
+        card.roleDef = rDef
+
+        card:SetScript("OnEnter", function(btn)
+            if btn.SetBackdropBorderColor then
+                btn:SetBackdropBorderColor(rDef.color[1], rDef.color[2], rDef.color[3], 1.0)
+                btn:SetBackdropColor(rDef.color[1] * 0.18, rDef.color[2] * 0.18, rDef.color[3] * 0.18, 0.95)
+            end
+        end)
+        card:SetScript("OnLeave", function(btn)
+            if btn.SetBackdropBorderColor then
+                btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.90)
+                btn:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.92)
+            end
+        end)
+        card:SetScript("OnClick", function()
+            self._rolePromptClosingBySelect = true
+            frame:Hide()
+            if self._onRoleSelectedCallback then
+                self._onRoleSelectedCallback(rDef.id)
+            end
+        end)
+
+        table.insert(self._rolePromptCards, card)
+    end
+
+    -- Dica de rodapé
+    local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 20, 44)
+    hint:SetPoint("RIGHT", frame, "RIGHT", -20, 0)
+    hint:SetJustifyH("CENTER")
+    self._rolePromptHint = hint
+
+    -- Botão "Escolher Depois"
+    local laterBtn = CreateFrame("Button", "GM_RolePromptLaterBtn", frame, "UIPanelButtonTemplate")
+    laterBtn:SetSize(140, 24)
+    laterBtn:SetPoint("BOTTOM", frame, "BOTTOM", 0, 14)
+    laterBtn:SetScript("OnClick", function()
+        frame:Hide()
+    end)
+    self._rolePromptLaterBtn = laterBtn
+
+    self:updateRolePromptTexts()
+end
+
+function IntroView:updateRolePromptTexts()
+    if not self._rolePromptFrame then return end
+    local curL = (_G.GM and _G.GM.L) or _G.L or L
+
+    if self._rolePromptTitle then
+        self._rolePromptTitle:SetText(curL["ROLE_PROMPT_TITLE"] or "|cffffd200ESCOLHA SUA FUNÇÃO NA GUILDA|r")
+    end
+
+    if self._rolePromptSub then
+        local pName = self._rolePromptPlayerName or (UnitName and UnitName("player")) or ""
+        local cls = self._rolePromptClassToken
+        if (not cls or cls == "") and UnitClass then
+            local _, token = UnitClass("player")
+            cls = token
+        end
+        local coloredName = pName
+        if cls and RAID_CLASS_COLORS and RAID_CLASS_COLORS[cls] and pName ~= "" then
+            local c = RAID_CLASS_COLORS[cls]
+            coloredName = string.format("|cff%02x%02x%02x%s|r", math.floor((c.r or 1) * 255), math.floor((c.g or 1) * 255), math.floor((c.b or 1) * 255), pName)
+        end
+        local subFmt = curL["ROLE_PROMPT_SUBTITLE"] or "Personagem: %s"
+        self._rolePromptSub:SetText(string.format(subFmt, coloredName))
+    end
+
+    if self._rolePromptDesc then
+        self._rolePromptDesc:SetText(curL["ROLE_PROMPT_DESC"] or "Você ainda não definiu sua função principal na guilda. Escolha sua role abaixo para facilitar a organização de masmorras e raides:")
+    end
+
+    if self._rolePromptCards then
+        for _, card in ipairs(self._rolePromptCards) do
+            local rDef = card.roleDef
+            if rDef then
+                local label = (curL[rDef.labelKey] or rDef.defaultLabel):upper()
+                card.titleText:SetText(string.format("%s%s|r", rDef.hex, label))
+                card.descText:SetText(curL[rDef.descKey] or rDef.defaultDesc)
+            end
+        end
+    end
+
+    if self._rolePromptHint then
+        self._rolePromptHint:SetText(curL["ROLE_PROMPT_HINT"] or "|cff888888Você pode alterar sua função depois na ficha de membro, Auditoria ou com /gmrole.|r")
+    end
+
+    if self._rolePromptLaterBtn then
+        self._rolePromptLaterBtn:SetText(curL["ROLE_PROMPT_LATER"] or "Escolher Depois")
+    end
+end
+
+--- Exibe o popup de escolha de Role para o jogador local.
+---@param playerName string|nil
+---@param classToken string|nil
+function IntroView:showRolePrompt(playerName, classToken)
+    self._rolePromptPlayerName = playerName
+    self._rolePromptClassToken = classToken
+    self:createRolePromptUI()
+    self:updateRolePromptTexts()
+    if self._rolePromptFrame then
+        self._rolePromptClosingBySelect = false
+        self._rolePromptFrame:Show()
+    end
+end
+
+--- Oculta o popup de escolha de Role.
+function IntroView:hideRolePrompt()
+    if self._rolePromptFrame and self._rolePromptFrame:IsShown() then
+        self._rolePromptClosingBySelect = true
+        self._rolePromptFrame:Hide()
+    end
+end
+
+--- Retorna se o popup de escolha de Role está aberto.
+---@return boolean
+function IntroView:isRolePromptShown()
+    return self._rolePromptFrame and self._rolePromptFrame:IsShown() or false
 end
 
 -- =========================================================================
@@ -1297,6 +1592,7 @@ end
 --- Atualiza dinamicamente todos os textos da interface para o idioma ativo.
 function IntroView:updateLocale()
     self:updateNoGuildTexts()
+    self:updateRolePromptTexts()
 
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     if not self._introFrame then return end

@@ -1404,6 +1404,17 @@ Open your character skills (shortcut K) or trade window to register automaticall
     ["AGENDA_FILTER_DUNGEONS"] = "Dungeons",
     ["AGENDA_FILTER_PROMO"] = "Promo",
     ["AGENDA_FILTER_RAIDS"] = "Raids",
+    -- Role Prompt (Login)
+    ["ROLE_PROMPT_TITLE"] = "|cffffd200CHOOSE YOUR GUILD ROLE|r",
+    ["ROLE_PROMPT_SUBTITLE"] = "Character: %s",
+    ["ROLE_PROMPT_DESC"] = "You haven't set your main role in the guild yet. Select your role below so officers and guildmates can organize dungeons and raids more easily:",
+    ["ROLE_PROMPT_TANK_DESC"] = "Lead the group and absorb damage on the front line.",
+    ["ROLE_PROMPT_HEALER_DESC"] = "Keep allies alive with healing and support.",
+    ["ROLE_PROMPT_DPS_DESC"] = "Focus on dealing damage to defeat enemies quickly.",
+    ["ROLE_PROMPT_HINT"] = "|cff888888You can change your role anytime in your member profile, Audit, or with /gmrole.|r",
+    ["ROLE_PROMPT_LATER"] = "Choose Later",
+    ["ROLE_PROMPT_SAVED_MSG"] = "Your role has been set to %s and synced with the guild!",
+    ["ROLE_PROMPT_NO_GUILD"] = "You need to be in a guild to set your role.",
 }
 
 Locales.strings["ptBR"] = {
@@ -2722,5 +2733,16 @@ Abra as perícias do seu personagem (atalho K) ou a janela de profissão para re
     ["AGENDA_FILTER_DUNGEONS"] = "Masmorras",
     ["AGENDA_FILTER_PROMO"] = "Promo",
     ["AGENDA_FILTER_RAIDS"] = "Raides",
+    -- Popup de Escolha de Role (Login)
+    ["ROLE_PROMPT_TITLE"] = "|cffffd200ESCOLHA SUA FUNÇÃO NA GUILDA|r",
+    ["ROLE_PROMPT_SUBTITLE"] = "Personagem: %s",
+    ["ROLE_PROMPT_DESC"] = "Você ainda não definiu sua função principal na guilda. Escolha sua role abaixo para facilitar a organização de masmorras e raides:",
+    ["ROLE_PROMPT_TANK_DESC"] = "Lidera o grupo e segura o dano na linha de frente.",
+    ["ROLE_PROMPT_HEALER_DESC"] = "Mantém os aliados vivos com curas e suporte.",
+    ["ROLE_PROMPT_DPS_DESC"] = "Foco em causar dano para derrotar inimigos rapidamente.",
+    ["ROLE_PROMPT_HINT"] = "|cff888888Você pode alterar sua função depois na ficha de membro, Auditoria ou com /gmrole.|r",
+    ["ROLE_PROMPT_LATER"] = "Escolher Depois",
+    ["ROLE_PROMPT_SAVED_MSG"] = "Sua função foi definida como %s e sincronizada com a guilda!",
+    ["ROLE_PROMPT_NO_GUILD"] = "Você precisa estar em uma guilda para definir sua função.",
 }
 

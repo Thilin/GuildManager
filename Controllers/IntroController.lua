@@ -44,6 +44,10 @@ function IntroController:new(introView, memberService, guildRosterService, setti
     instance._settingsService = settingsService
     instance._syncService = syncService
     instance._hasCheckedOnLogin = false
+    instance._rolePromptHandledThisSession = false
+    instance._pendingRolePromptAfterTutorial = false
+    instance._pendingRolePromptAfterCombat = false
+    instance._waitingRosterForRolePrompt = false
 
     instance:setupCallbacks()
 
@@ -65,6 +69,17 @@ function IntroController:setupCallbacks()
 
     view:setOnBirthdaySubmittedCallback(function(bdayStr, isValid)
         self:onBirthdaySubmitted(bdayStr, isValid)
+    end)
+
+    view:setOnRoleSelectedCallback(function(role)
+        self:onRoleSelected(role)
+    end)
+
+    view:setOnRoleDismissedCallback(function()
+        self._rolePromptHandledThisSession = true
+        self._waitingRosterForRolePrompt = false
+        self._pendingRolePromptAfterCombat = false
+        self._pendingRolePromptAfterTutorial = false
     end)
 
     view:setOnOpenAuditCallback(function()
@@ -102,6 +117,156 @@ function IntroController:setupCallbacks()
             _G.GM.settingsController:show()
         end
     end)
+end
+
+--- Resolve a entidade Member do jogador local prioritariamente por GUID (evita colisão de homônimos).
+---@return Member|nil
+function IntroController:getLocalPlayerMember()
+    if not self._memberService then return nil end
+
+    local myGUID = UnitGUID and UnitGUID("player")
+    if myGUID and myGUID ~= "" and self._memberService.getMemberByGuid then
+        local byGuid = self._memberService:getMemberByGuid(myGUID)
+        if byGuid then
+            return byGuid
+        end
+    end
+
+    local resolvedName = nil
+    if self._memberService.resolvePlayerFullName then
+        resolvedName = self._memberService:resolvePlayerFullName()
+    end
+    if (not resolvedName or resolvedName == "") and UnitName then
+        resolvedName = UnitName("player")
+    end
+
+    if resolvedName and resolvedName ~= "" then
+        local byName = self._memberService:getMember(resolvedName)
+        if byName then
+            local mGuid = byName.getGuid and byName:getGuid()
+            if not myGUID or myGUID == "" or not mGuid or mGuid == "" or mGuid == myGUID then
+                return byName
+            end
+        end
+    end
+
+    return nil
+end
+
+--- Salva e sincroniza a Role escolhida pelo jogador no popup de login.
+---@param role string @"TANK", "HEALER" ou "DPS"
+function IntroController:onRoleSelected(role)
+    if type(role) ~= "string" then return end
+    local cleanRole = role:upper():match("^%s*(.-)%s*$") or ""
+    if cleanRole ~= "TANK" and cleanRole ~= "HEALER" and cleanRole ~= "DPS" then
+        return
+    end
+
+    self._rolePromptHandledThisSession = true
+    self._waitingRosterForRolePrompt = false
+    self._pendingRolePromptAfterCombat = false
+    self._pendingRolePromptAfterTutorial = false
+
+    local member = self:getLocalPlayerMember()
+    if not member and self._guildRosterService and self._guildRosterService.scanRoster then
+        self._guildRosterService:scanRoster(true)
+        member = self:getLocalPlayerMember()
+    end
+
+    if member and self._memberService then
+        member:setRole(cleanRole)
+        if member.setRolePendingLeaderConfirm then
+            local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
+            member:setRolePendingLeaderConfirm(not isLeader)
+        end
+        local nextTs = math.max(getCurrentTimestamp(), (member:getCustomDataTimestamp() or 0) + 1)
+        member:setCustomDataTimestamp(nextTs)
+        self._memberService:saveMember(member, true)
+
+        if _G.GM and _G.GM.auditController and _G.GM.auditView and _G.GM.auditView.isShown and _G.GM.auditView:isShown() then
+            _G.GM.auditController:refreshAudit(true)
+        end
+        if _G.GM and _G.GM.memberView and _G.GM.memberView.isShown and _G.GM.memberView:isShown()
+            and _G.GM.memberView._currentMember == member and _G.GM.memberView.updateRoleButtonVisual then
+            _G.GM.memberView:updateRoleButtonVisual(cleanRole)
+        end
+    end
+
+    local curL = (_G.GM and _G.GM.L) or _G.L or L
+    local roleDisplay = cleanRole
+    if cleanRole == "TANK" then
+        roleDisplay = "|cff4a90e2" .. (curL["ROLE_TANK"] or "Tank") .. "|r"
+    elseif cleanRole == "HEALER" then
+        roleDisplay = "|cff2ecc71" .. (curL["ROLE_HEALER"] or "Healer") .. "|r"
+    elseif cleanRole == "DPS" then
+        roleDisplay = "|cffe74c3c" .. (curL["ROLE_DPS"] or "DPS") .. "|r"
+    end
+    local fmt = curL["ROLE_PROMPT_SAVED_MSG"] or "Your role has been set to %s and synced with the guild!"
+    print("|cff00ff00[GuildManager]|r " .. string.format(fmt, roleDisplay))
+end
+
+--- Verifica se o jogador atual na guilda está sem Role definida e exibe o popup de escolha.
+---@param forceShow boolean|nil @Se verdadeiro (ex: /gmrole), abre mesmo que já tenha sido dispensado ou já tenha Role
+function IntroController:checkAndPromptPlayerRole(forceShow)
+    if not self._introView then return end
+
+    local inGuild = IsInGuild and (IsInGuild() == true) or false
+    if not inGuild then
+        self._introView:hideRolePrompt()
+        if forceShow then
+            local curL = (_G.GM and _G.GM.L) or _G.L or L
+            print("|cffff9900[GuildManager]|r " .. (curL["ROLE_PROMPT_NO_GUILD"] or "You need to be in a guild to set your role."))
+        end
+        return
+    end
+
+    if not forceShow and self._rolePromptHandledThisSession then
+        return
+    end
+
+    if InCombatLockdown and InCombatLockdown() then
+        self._pendingRolePromptAfterCombat = true
+        return
+    end
+
+    if not forceShow and self._introView:isShown() then
+        self._pendingRolePromptAfterTutorial = true
+        return
+    end
+
+    local member = self:getLocalPlayerMember()
+    if not member and self._guildRosterService and self._guildRosterService.scanRoster then
+        self._guildRosterService:scanRoster()
+        member = self:getLocalPlayerMember()
+    end
+
+    if not member then
+        if not forceShow then
+            -- Roster ainda não carregou do servidor; aguarda próximo GUILD_ROSTER_UPDATE
+            self._waitingRosterForRolePrompt = true
+            return
+        end
+    end
+
+    local currentRole = member and member.getRole and (member:getRole() or "") or ""
+    if not forceShow and currentRole ~= "" then
+        self._rolePromptHandledThisSession = true
+        self._waitingRosterForRolePrompt = false
+        self._introView:hideRolePrompt()
+        return
+    end
+
+    self._waitingRosterForRolePrompt = false
+    local displayName = (member and member:getName() and member:getName() ~= "") and member:getName()
+        or (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName())
+        or (UnitName and UnitName("player")) or ""
+    local classToken = (member and member.getClass and member:getClass()) or nil
+    if (not classToken or classToken == "") and UnitClass then
+        local _, token = UnitClass("player")
+        classToken = token
+    end
+
+    self._introView:showRolePrompt(displayName, classToken)
 end
 
 --- Disparado ao salvar ou submeter uma data de aniversário no tutorial.
@@ -144,6 +309,11 @@ function IntroController:onTutorialFinished()
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local msg = curL["INTRO_TUTORIAL_COMPLETED_MSG"] or "Tutorial completed successfully! Type /gm to begin."
     print("|cff00ff00[GuildManager]|r " .. msg)
+
+    if self._pendingRolePromptAfterTutorial then
+        self._pendingRolePromptAfterTutorial = false
+        self:checkAndPromptPlayerRole(false)
+    end
 end
 
 --- Disparado ao pular o tutorial.
@@ -156,6 +326,11 @@ function IntroController:onTutorialSkipped()
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local hint = curL["INTRO_REOPEN_HINT"] or "You can revisit this tutorial anytime by typing |cffffff00/gmtutorial|r or in Addon Settings."
     print("|cff00ff00[GuildManager]|r " .. hint)
+
+    if self._pendingRolePromptAfterTutorial then
+        self._pendingRolePromptAfterTutorial = false
+        self:checkAndPromptPlayerRole(false)
+    end
 end
 
 --- Verifica se o jogador está em guilda e se deve exibir a introdução ou o aviso de sem guilda.
@@ -166,9 +341,10 @@ function IntroController:checkGuildAndIntroStatus()
     end
 
     if not inGuild then
-        -- O jogador não está em guilda: fecha o tutorial e exibe a tela de aviso de sem guilda
+        -- O jogador não está em guilda: fecha o tutorial/role prompt e exibe a tela de aviso de sem guilda
         if self._introView then
             self._introView:hide()
+            self._introView:hideRolePrompt()
             self._introView:showNoGuildDialog()
         end
         return
@@ -202,7 +378,10 @@ function IntroController:checkGuildAndIntroStatus()
 
     -- Se nunca viu o tutorial, exibe a apresentação guiada!
     if not alreadySeen and self._introView then
+        self._pendingRolePromptAfterTutorial = true
         self._introView:show()
+    else
+        self:checkAndPromptPlayerRole(false)
     end
 end
 
@@ -238,11 +417,17 @@ function IntroController:initHooks()
         self:showTutorial(isReset)
     end
 
+    SLASH_GUILDMANAGER_ROLE1 = "/gmrole"
+    SlashCmdList["GUILDMANAGER_ROLE"] = function()
+        self:checkAndPromptPlayerRole(true)
+    end
+
     if not self._eventFrame then
         local eventFrame = CreateFrame("Frame")
         eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
         eventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
         eventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+        eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
         eventFrame:SetScript("OnEvent", function(_, event)
             if event == "PLAYER_ENTERING_WORLD" then
@@ -263,7 +448,16 @@ function IntroController:initHooks()
                 else
                     self:checkGuildAndIntroStatus()
                 end
+            elseif event == "PLAYER_REGEN_ENABLED" then
+                if self._pendingRolePromptAfterCombat then
+                    self._pendingRolePromptAfterCombat = false
+                    self:checkAndPromptPlayerRole(false)
+                end
             elseif event == "GUILD_ROSTER_UPDATE" then
+                -- Se estava aguardando o roster inicial carregar para verificar a Role do jogador
+                if self._waitingRosterForRolePrompt and not self._rolePromptHandledThisSession then
+                    self:checkAndPromptPlayerRole(false)
+                end
                 -- Sincroniza aniversário do jogador se foi persistido antes do primeiro scan do roster
                 if _G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "" then
                     local playerName = UnitName("player")
