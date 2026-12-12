@@ -218,7 +218,7 @@ function ProfessionService:getLocalPlayerMember()
         if not member:getName() or not member:getName():find("%s") or member:getName() ~= myFullName then
             member:setName(myFullName)
             if self._memberService then
-                self._memberService:saveMember(member, true)
+                self._memberService:saveMember(member, false)
             end
         end
     end
@@ -237,7 +237,7 @@ function ProfessionService:getLocalPlayerMember()
             isInGuild = true,
             isMain = true,
         })
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
 
     return member
@@ -293,7 +293,7 @@ function ProfessionService:scanFromProfessionsAPI(member)
         end
     end
     if count > 0 and self._memberService then
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
     return count
 end
@@ -347,7 +347,7 @@ function ProfessionService:scanFromSpellBook(member)
     end
 
     if count > 0 and self._memberService then
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
 
     return count
@@ -501,7 +501,7 @@ function ProfessionService:scanPlayerKnownRecipes(member)
     end
 
     if count > 0 and self._memberService then
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
     return count
 end
@@ -819,7 +819,7 @@ function ProfessionService:scanTradeSkillFrame(member)
     -- Atualiza e salva com todas as receitas conhecidas
     member:setProfession(profKey, currentLevel or existingProf.rank or 1, maxLevel or existingProf.maxRank or 150, knownRecipes)
     if self._memberService then
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
 
     self:notifyChanged()
@@ -929,7 +929,7 @@ function ProfessionService:scanCraftFrame(member)
 
     member:setProfession("ENCHANTING", tonumber(craftRank) or existingProf.rank or 1, tonumber(craftMaxRank) or existingProf.maxRank or 300, knownRecipes)
     if self._memberService then
-        self._memberService:saveMember(member, true)
+        self._memberService:saveMember(member, false)
     end
 
     self:notifyChanged()

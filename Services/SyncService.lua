@@ -245,7 +245,7 @@ function SyncService:onLeaderResolveConflict(conflict, action)
             member:setCustomDataTimestamp(nowTs)
         end
         if self._memberService then
-            self._memberService:saveMember(member, true)
+            self._memberService:saveMember(member, false)
         end
         self:broadcastMemberCustomData(member, true)
         self:refreshActiveViews(mName)
@@ -267,7 +267,7 @@ function SyncService:onLeaderResolveConflict(conflict, action)
             member:setCustomDataTimestamp(nowTs)
         end
         if self._memberService then
-            self._memberService:saveMember(member, true)
+            self._memberService:saveMember(member, false)
         end
         self:broadcastMemberCustomData(member, true)
         self:refreshActiveViews(mName)
@@ -280,7 +280,7 @@ function SyncService:onLeaderResolveConflict(conflict, action)
             member:setCustomDataTimestamp(nowTs)
         end
         if self._memberService then
-            self._memberService:saveMember(member, true)
+            self._memberService:saveMember(member, false)
         end
         self:broadcastMemberCustomData(member, true)
         self:refreshActiveViews(mName)
@@ -893,7 +893,7 @@ function SyncService:broadcastMemberCustomData(member, force, queuedOnly)
             member:setCustomDataTimestamp(memberTimestamp)
         end
         if self._memberService then
-            self._memberService:saveMember(member, true)
+            self._memberService:saveMember(member, false)
         end
     end
 
@@ -1349,7 +1349,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         if dataChanged then
             -- Persiste no banco de dados local com normalização e sem retransmissão circular
             if self._memberService then
-                self._memberService:saveMember(member, true)
+                self._memberService:saveMember(member, false)
 
                 -- Mantém a reciprocidade da família de alts se houver lista (skipSync = true evita flood)
                 if senderIsLeader and #altsList > 0 and self._memberService.syncAltFamily then
@@ -1518,7 +1518,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
         if self._memberService then
-            self._memberService:saveMember(member, true)
+            self._memberService:saveMember(member, false)
         end
         self:refreshActiveViews(mClean, false)
 
@@ -1573,7 +1573,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         -- Quando o último chunk chega (ou único), salva, atualiza views e envia ACK
         if chunkIdx >= totalChunks then
             if self._memberService then
-                self._memberService:saveMember(member, true)
+                self._memberService:saveMember(member, false)
             end
             self:refreshActiveViews(mClean, false)
             self:sendAckPacket(updateId, mClean)
@@ -2374,7 +2374,7 @@ function SyncService:broadcastMemberProfessions(member, specificProfKey, force, 
                 member:removeProfession(activePrimaries[i].key)
             end
             if self._memberService then
-                self._memberService:saveMember(member, true)
+                self._memberService:saveMember(member, false)
             end
         end
     end
@@ -2408,7 +2408,7 @@ function SyncService:broadcastMemberProfessions(member, specificProfKey, force, 
                         member:setProfessionsTimestamp(profTimestamp)
                     end
                     if self._memberService then
-                        self._memberService:saveMember(member, true)
+                        self._memberService:saveMember(member, false)
                     end
                 end
 
@@ -3600,11 +3600,11 @@ function SyncService:initHooks()
                 local ts = m:getCustomDataTimestamp()
                 if isLeader and rl ~= "" and m.isRolePendingLeaderConfirm and m:isRolePendingLeaderConfirm() then
                     m:setRolePendingLeaderConfirm(false)
-                    self._memberService:saveMember(m, true)
+                    self._memberService:saveMember(m, false)
                 end
                 if (d ~= "" or b ~= "" or r ~= "" or #a > 0 or rl ~= "") and (not ts or ts == 0) then
                     m:setCustomDataTimestamp(nowTs)
-                    self._memberService:saveMember(m, true)
+                    self._memberService:saveMember(m, false)
                 end
             end
         end

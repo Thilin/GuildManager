@@ -1197,14 +1197,16 @@ end
 
 --- Salva um membro diretamente através do repositório.
 --- Por padrão, salva apenas localmente sem transmitir pela rede (Zero Spam/Throttle no login e scans).
---- A transmissão via SyncService só ocorre se shouldSync for explicitamente true.
+--- ATENÇÃO: o 2º parâmetro é `shouldSync` (NÃO `skipSync`): passe `false` ou `nil` em recebimentos de sync,
+--- scans e persistências internas; a transmissão via SyncService só ocorre quando `shouldSync == true`.
 ---@param member Member
----@param shouldSync boolean|nil @Se verdadeiro, transmite alterações de dados customizados via SyncService
+---@param shouldSync boolean|nil @Se true, transmite alterações de dados customizados via SyncService
+---@param queuedOnly boolean|nil @Se true (com shouldSync == true), enfileira na fila compassada em vez de envio imediato
 ---@return boolean
-function MemberService:saveMember(member, shouldSync)
+function MemberService:saveMember(member, shouldSync, queuedOnly)
     local ok = self._repository:save(member)
     if ok and (shouldSync == true) and self._syncService and self._syncService.broadcastMemberCustomData then
-        self._syncService:broadcastMemberCustomData(member)
+        self._syncService:broadcastMemberCustomData(member, false, queuedOnly)
     end
     return ok
 end
