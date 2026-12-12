@@ -49,6 +49,84 @@ end
 
 --- Dados do Changelog por versão do addon (com suporte multilíngue ptBR e enUS).
 local CHANGELOG_DATA = {
+    ["1.3.0"] = {
+        ptBR = {
+            title = "Guild Manager Forever v1.3.0",
+            date = "11/12/2026",
+            dateFmt = "Data da atualização: %s",
+            sections = {
+                {
+                    category = "SISTEMA DE REWARDS (GANHOS & DESPESAS)",
+                    color = "|cffffd200",
+                    items = {
+                        "Nova janela de Rewards exclusiva para Líder e Oficiais, com cadastro de Ganhos e Despesas (Nome, Valor e Descrição) organizados em colunas lado a lado.",
+                        "Nova Dashboard de Rewards paginada (50 Mains por página), listando exclusivamente personagens principais com colunas resumidas de ganhos, legenda inferior e totalizadores automáticos — otimizada para abrir sem travamentos.",
+                        "Nova aba de Histórico de Alterações registrando quem alterou, qual membro teve o ponto modificado e o que foi alterado.",
+                        "Nova aba Recompensas no perfil do membro, compartilhada automaticamente entre Main e Alts vinculados: editável apenas por Líder e Oficiais e em modo somente leitura para os demais membros.",
+                        "Sincronização P2P de Rewards: catálogo, exclusões, pontos por membro e histórico são transmitidos automaticamente para toda a guilda.",
+                    }
+                },
+                {
+                    category = "FUNÇÃO (ROLE) & MINIMAPA",
+                    color = "|cff33ccff",
+                    items = {
+                        "Popup automático de Função (Tank, Healer ou DPS) ao logar para membros que ainda não definiram sua role (também acessível via /gmrole).",
+                        "Tooltip do botão do minimapa agora exibe a versão local do addon e a versão usada por cada membro conectado com cores indicativas (atualizada, mais nova ou desatualizada), com lista ordenada e sem duplicatas.",
+                    }
+                },
+                {
+                    category = "CORREÇÕES CRÍTICAS & SINCRONIZAÇÃO",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Corrigida tempestade de broadcast P2P (eco circular de pacotes DATA e envios imediatos no login e scans de profissões) causada por parâmetro invertido ao salvar membros.",
+                        "Corrigida a inicialização do roster por guilda: o primeiro scan em uma guilda nova (ou 2ª guilda) não cria mais logs JOINED falsos nem apaga notas públicas e de oficial.",
+                        "Corrigida corrupção de dados (aniversário, data de entrada, nota interna e função) ao alternar rapidamente entre membros no perfil.",
+                        "Corrigida colisão de primeiro nome ao abrir o perfil de colegas da guilda, impedindo que as profissões deles fossem sobrescritas pelas do jogador local.",
+                    }
+                }
+            },
+            disclaimerTitle = "AVISO",
+            disclaimer = "Obrigado por reportar bugs e ajudar a melhorar o Guild Manager Forever!\n\nQualquer bug report ou sugestão, você pode me encontrar no Discord: |cffffd200thillin_|r",
+        },
+        enUS = {
+            title = "Guild Manager Forever v1.3.0",
+            date = "12/11/2026",
+            dateFmt = "Update date: %s",
+            sections = {
+                {
+                    category = "REWARDS SYSTEM (GAINS & EXPENSES)",
+                    color = "|cffffd200",
+                    items = {
+                        "New Rewards window exclusive to the Guild Leader and Officers, allowing Gains and Expenses management (Name, Value, and Description) side by side.",
+                        "New paginated Rewards Dashboard (50 Mains per page) showing only main characters with summarized gain columns, bottom legend, and automatic totals — optimized to load smoothly without freezing.",
+                        "New Change History tab tracking who made the change, which member was updated, and what was modified.",
+                        "New Rewards tab on the Member Profile shared automatically across linked Main and Alts: editable only by the Guild Leader and Officers, and read-only for regular members.",
+                        "Full P2P Rewards sync: catalog items, deletions, member multipliers, and change history are broadcast across the guild.",
+                    }
+                },
+                {
+                    category = "ROLE PROMPT & MINIMAP",
+                    color = "|cff33ccff",
+                    items = {
+                        "Automatic Role selection popup (Tank, Healer, or DPS) on login for members who haven't set their role yet (also available via /gmrole).",
+                        "Minimap button tooltip now displays your local addon version and each online member's addon version with color indicators (up to date, newer, or outdated), sorted and deduplicated.",
+                    }
+                },
+                {
+                    category = "CRITICAL FIXES & SYNC",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Fixed a P2P broadcast storm (circular DATA echoes and synchronous bursts on login and profession scans) caused by an inverted boolean when saving members.",
+                        "Fixed per-guild roster initialization: the first scan of a new (or second) guild no longer creates false JOINED logs or wipes public and officer notes.",
+                        "Fixed member data corruption (birthday, join date, internal note, and role) when switching between members in the profile window.",
+                        "Fixed first-name collision when viewing guildmates' profiles, preventing their professions from being overwritten by the local player's skills.",
+                    }
+                }
+            },
+            disclaimerTitle = "NOTE",
+            disclaimer = "Thank you for reporting bugs and helping improve Guild Manager Forever!\n\nFor bug reports or suggestions, find me on Discord: |cffffd200thillin_|r",
+        }
+    },
     ["1.2.6"] = {
         ptBR = {
             title = "Guild Manager Forever v1.2.6",
@@ -385,9 +463,9 @@ local function getAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" or ver:find("@") then
-        ver = "1.2.6"
+        ver = "1.3.0"
     end
-    return ver:match("^%s*(.-)%s*$") or "1.2.6"
+    return ver:match("^%s*(.-)%s*$") or "1.3.0"
 end
 
 --- Construtor da View do Changelog.
@@ -582,9 +660,9 @@ end
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
-    local targetVersion = version or self._version or "1.2.6"
+    local targetVersion = version or self._version or "1.3.0"
     local locale = getCurrentLocale()
-    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
+    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
 
     -- Remove widgets antigos do scrollChild

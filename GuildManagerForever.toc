@@ -2,7 +2,7 @@
 ## Title: Guild Manager Forever
 ## Notes: Gerenciador de guilda com rastreamento avançado de membros, notas e histórico.
 ## Author: Thilin
-## Version: 1.2.6
+## Version: 1.3.0
 ## SavedVariables: GM_DB
 
 Libs/ChatThrottleLib/ChatThrottleLib.lua

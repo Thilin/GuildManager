@@ -39,7 +39,7 @@ function LocationService:getLocalAddonVersion()
     end
     local clean = sanitizeVersionString(ver)
     if clean == "" then
-        clean = "1.2.6"
+        clean = "1.3.0"
     end
     CACHED_ADDON_VERSION = clean
     return clean
