@@ -192,6 +192,7 @@ function MemberView:new()
 
     instance._frame = nil
     instance._isLocked = false
+    instance._isPopulating = false
     instance._currentMember = nil
     instance._onSaveCallback = nil
     instance._isMain = true
@@ -1651,6 +1652,9 @@ end
 
 --- Salva as alterações feitas nos campos customizados da View de forma automática.
 function MemberView:saveCurrentMember()
+    if self._isPopulating then
+        return
+    end
     local member = self._currentMember
     if not member or type(member) ~= "table" or type(member.getName) ~= "function" then
         return
@@ -1900,6 +1904,8 @@ function MemberView:showMember(member, isLocked)
         self:saveCurrentMember()
     end
 
+    -- Bloqueia qualquer saveCurrentMember() disparado por eventos/helpers durante a troca e população dos campos
+    self._isPopulating = true
     self._currentMember = member
     if isLocked ~= nil then
         self:setLocked(isLocked)
@@ -2115,6 +2121,7 @@ function MemberView:showMember(member, isLocked)
         self._rewardOffset = 0
         self:refreshRewardsTab()
     end
+    self._isPopulating = false
     self._frame:Show()
 end
 
@@ -2220,10 +2227,6 @@ function MemberView:formatColoredMemberName(name)
         local resolved = _G.GM.memberService:resolveFullName(clean)
         if resolved and resolved ~= "" and resolved:find("%s") then
             member = _G.GM.memberService:getMember(resolved)
-            if self._currentMember and self._currentMember:getRecruiter():lower() == clean:lower() and resolved ~= self._currentMember:getRecruiter() then
-                self._currentMember:setRecruiter(resolved)
-                self:saveCurrentMember()
-            end
         end
     end
 
@@ -2241,10 +2244,6 @@ function MemberView:formatColoredMemberName(name)
                 local gClean = gName:match("^[^-]+") or gName
                 gClean = gClean:match("^%s*(.-)%s*$") or gClean
                 if gClean:lower() == cleanLower then
-                    if self._currentMember and self._currentMember:getRecruiter():lower() == cleanLower and gClean ~= self._currentMember:getRecruiter() then
-                        self._currentMember:setRecruiter(gClean)
-                        self:saveCurrentMember()
-                    end
                     if gClass and RAID_CLASS_COLORS and RAID_CLASS_COLORS[gClass] then
                         local color = RAID_CLASS_COLORS[gClass]
                         local r = math.floor((color.r or 1) * 255)
