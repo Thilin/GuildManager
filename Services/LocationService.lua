@@ -1,3 +1,5 @@
+local addonName = ...
+
 ---@class LocationService
 --- ServiÃ§o de comunicaÃ§Ã£o peer-to-peer em tempo real para sincronizaÃ§Ã£o de
 --- coordenadas geogrÃ¡ficas, orientaÃ§Ã£o e zona entre membros da guilda com o GuildManager.
@@ -5,6 +7,43 @@
 --- Totalmente nativo, autÃ´nomo, seguro e compatÃ­vel com a arquitetura Zero Taint.
 LocationService = {}
 LocationService.__index = LocationService
+
+local CACHED_ADDON_VERSION = nil
+
+--- Sanitiza uma string de versão de addon recebida pela rede ou dos metadados do TOC.
+---@param rawVer any
+---@return string
+local function sanitizeVersionString(rawVer)
+    if type(rawVer) ~= "string" and type(rawVer) ~= "number" then
+        return ""
+    end
+    local s = tostring(rawVer):gsub("[:~%s]+", "")
+    s = s:gsub("^[vV]", "")
+    if #s > 16 then
+        s = s:sub(1, 16)
+    end
+    return s
+end
+
+--- Obtém a versão local do AddOn a partir dos metadados do TOC (com cache).
+---@return string
+function LocationService:getLocalAddonVersion()
+    if CACHED_ADDON_VERSION and CACHED_ADDON_VERSION ~= "" then
+        return CACHED_ADDON_VERSION
+    end
+    local ver = nil
+    if C_AddOns and C_AddOns.GetAddOnMetadata then
+        ver = C_AddOns.GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
+    elseif GetAddOnMetadata then
+        ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
+    end
+    local clean = sanitizeVersionString(ver)
+    if clean == "" then
+        clean = "1.2.6"
+    end
+    CACHED_ADDON_VERSION = clean
+    return clean
+end
 
 local function compareEmpty(v)
     return v == ""
@@ -196,6 +235,7 @@ function LocationService:touchPeer(peerName, extraData)
             level = (extraData and extraData.level) or 1,
             race = (extraData and extraData.race) or "Desconhecido",
             guild = (extraData and extraData.guild) or "",
+            addonVersion = (extraData and extraData.addonVersion) or nil,
             channel = "P2P",
             lastSeen = now,
             lastSeenClock = time and time() or 0,
@@ -266,6 +306,7 @@ function LocationService:getGuildAddonUsers()
         class = myClass or "WARRIOR",
         level = myLevel,
         zone = myZone,
+        addonVersion = self:getLocalAddonVersion(),
         isSelf = true,
         lastSeen = now,
     })
@@ -285,6 +326,7 @@ function LocationService:getGuildAddonUsers()
                 level = p.level or 1,
                 zone = p.zoneName or "Azeroth",
                 guild = p.guild or "",
+                addonVersion = p.addonVersion,
                 isSelf = false,
                 lastSeen = p.lastSeen or now,
                 facing = p.facing or 0,
@@ -499,7 +541,8 @@ function LocationService:requestPositions()
     self._lastReqTime = now
 
     local myName = self:getLocalPlayerFullName()
-    local payload = string.format("POS_REQ:%s", myName)
+    local myVersion = self:getLocalAddonVersion()
+    local payload = string.format("POS_REQ:%s:%s", myName, myVersion)
 
     if IsInGuild and IsInGuild() then
         safeSendAddonMessage(PRIMARY_PREFIX, payload, "GUILD", nil, "NORMAL")
@@ -582,10 +625,11 @@ function LocationService:sendPosition(force)
         end
     end
 
-    -- Payload oficial compacto: POS:mapID:x:y:facing:class:level:race:guild:fullName
+    -- Payload oficial compacto: POS:mapID:x:y:facing:class:level:race:guild:fullName:addonVersion
     local myFullName = self:getLocalPlayerFullName()
-    local payload = string.format("POS:%d:%.4f:%.4f:%.2f:%s:%d:%s:%s:%s",
-        mapID, x, y, facing, myClass, myLevel, myRace, myGuild, myFullName
+    local myVersion = self:getLocalAddonVersion()
+    local payload = string.format("POS:%d:%.4f:%.4f:%.2f:%s:%d:%s:%s:%s:%s",
+        mapID, x, y, facing, myClass, myLevel, myRace, myGuild, myFullName, myVersion
     )
 
     if IsInGuild and IsInGuild() then
@@ -678,17 +722,32 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
     -- Se for sinal vindo do GM_SYNC, registra a presenÃ§a deste usuÃ¡rio imediatamente
     if pUpper == SYNC_PREFIX then
         if not self:isSelf(sender, senderClean) then
-            self:touchPeer(senderClean)
+            local extra = nil
+            local syncTag, _, syncVer = strsplit("~", message)
+            if (syncTag == "LOGIN" or syncTag == "HELLO") and syncVer and not isSecretValue(syncVer) then
+                local cleanVer = sanitizeVersionString(syncVer)
+                if cleanVer ~= "" then
+                    extra = { addonVersion = cleanVer }
+                end
+            end
+            self:touchPeer(senderClean, extra)
         end
         return
     end
 
-    local tag, raw1, raw2, raw3, raw4, raw5, raw6, raw7, raw8, raw9 = strsplit(":", message)
+    local tag, raw1, raw2, raw3, raw4, raw5, raw6, raw7, raw8, raw9, raw10 = strsplit(":", message)
 
     -- RequisiÃ§Ã£o de posiÃ§Ãµes em tempo real
     if tag == "POS_REQ" then
         if not self:isSelf(sender, raw1) then
-            self:touchPeer(senderClean)
+            local extra = nil
+            if raw2 and not isSecretValue(raw2) then
+                local cleanVer = sanitizeVersionString(raw2)
+                if cleanVer ~= "" then
+                    extra = { addonVersion = cleanVer }
+                end
+            end
+            self:touchPeer(senderClean, extra)
             self:sendPosition(true)
         end
         return
@@ -696,7 +755,8 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
     -- Ignora rigorosamente o prÃ³prio jogador validando nome e sobrenome
     if tag == "POS" then
-        local rawMapID, rawX, rawY, rawFacing, classFile, rawLevel, race, guild, rawFullName = raw1, raw2, raw3, raw4, raw5, raw6, raw7, raw8, raw9
+        local rawMapID, rawX, rawY, rawFacing, classFile, rawLevel, race, guild, rawFullName, rawVersion = raw1, raw2, raw3, raw4, raw5, raw6, raw7, raw8, raw9, raw10
+        local cleanVersion = (rawVersion and not isSecretValue(rawVersion)) and sanitizeVersionString(rawVersion) or ""
 
         if self:isSelf(sender, rawFullName) then
             return
@@ -781,6 +841,9 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             peerData.level = level
             peerData.race = race
             peerData.guild = guild
+            if cleanVersion ~= "" then
+                peerData.addonVersion = cleanVersion
+            end
             peerData.channel = channel
             peerData.lastSeen = now
             peerData.lastSeenClock = clock
@@ -799,6 +862,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
                 level = level,
                 race = race,
                 guild = guild,
+                addonVersion = (cleanVersion ~= "" and cleanVersion) or nil,
                 channel = channel,
                 lastSeen = now,
                 lastSeenClock = clock,
@@ -814,7 +878,11 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
     -- Parsing do payload formato legado LOC:version:name:x:y:mapID:worldX:worldY:instanceID:class:level:zone
     elseif tag == "LOC" then
-        local _, _, _, rawX, rawY, rawMapID, _, _, _, classToken, rawLevel, rawZone = strsplit(":", message)
+        local _, rawLocVer, _, rawX, rawY, rawMapID, _, _, _, classToken, rawLevel, rawZone = strsplit(":", message)
+        local cleanLocVer = (rawLocVer and not isSecretValue(rawLocVer)) and sanitizeVersionString(rawLocVer) or ""
+        if cleanLocVer ~= "" and not cleanLocVer:find("%.") then
+            cleanLocVer = ""
+        end
         local mapID = tonumber(rawMapID) or 0
         local x = tonumber(rawX) or 0
         local y = tonumber(rawY) or 0
@@ -853,6 +921,9 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             peerData.level = tonumber(rawLevel) or 1
             peerData.race = "Desconhecido"
             peerData.guild = ""
+            if cleanLocVer ~= "" then
+                peerData.addonVersion = cleanLocVer
+            end
             peerData.channel = channel
             peerData.lastSeen = now
             peerData.lastSeenClock = time and time() or 0
@@ -871,6 +942,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
                 level = tonumber(rawLevel) or 1,
                 race = "Desconhecido",
                 guild = "",
+                addonVersion = (cleanLocVer ~= "" and cleanLocVer) or nil,
                 channel = channel,
                 lastSeen = now,
                 lastSeenClock = time and time() or 0,
@@ -938,6 +1010,7 @@ function LocationService:toggleTestPeer()
         level = 60,
         race = "Humano",
         guild = "GuildManager",
+        addonVersion = self:getLocalAddonVersion(),
         channel = "GMShare",
         lastSeen = GetTime and GetTime() or 0,
         lastSeenClock = time and time() or 0,

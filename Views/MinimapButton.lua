@@ -1,3 +1,5 @@
+local addonName = ...
+
 ---@class MinimapButton
 ---@field private _button table
 ---@field private _lastPeerCount number
@@ -8,6 +10,67 @@ MinimapButton = {}
 MinimapButton.__index = MinimapButton
 
 local DEFAULT_ANGLE = 215
+
+--- Obtém a versão local do AddOn (usa LocationService quando disponível ou lê do TOC).
+---@return string
+local function getLocalAddonVersion()
+    if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalAddonVersion then
+        local v = _G.GM.locationService:getLocalAddonVersion()
+        if v and v ~= "" then return v end
+    end
+    local ver = nil
+    if C_AddOns and C_AddOns.GetAddOnMetadata then
+        ver = C_AddOns.GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
+    elseif GetAddOnMetadata then
+        ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
+    end
+    if not ver or ver == "" then
+        return "1.2.6"
+    end
+    return tostring(ver):gsub("[:~%s]+", ""):gsub("^[vV]", "")
+end
+
+--- Compara duas versões semânticas (ex: "1.2.6" vs "1.2.10").
+--- Retorna 1 se a > b, -1 se a < b, 0 se iguais.
+---@param verA string
+---@param verB string
+---@return number
+local function compareVersions(verA, verB)
+    local aParts, bParts = {}, {}
+    for n in tostring(verA or ""):gmatch("(%d+)") do
+        aParts[#aParts + 1] = tonumber(n) or 0
+    end
+    for n in tostring(verB or ""):gmatch("(%d+)") do
+        bParts[#bParts + 1] = tonumber(n) or 0
+    end
+    local maxLen = math.max(#aParts, #bParts)
+    for i = 1, maxLen do
+        local a = aParts[i] or 0
+        local b = bParts[i] or 0
+        if a > b then return 1 end
+        if a < b then return -1 end
+    end
+    return 0
+end
+
+--- Formata a badge colorida da versão do addon do membro comparada com a versão local.
+---@param peerVer string|nil
+---@param localVer string
+---@return string
+local function formatPeerVersionBadge(peerVer, localVer)
+    local clean = (type(peerVer) == "string") and peerVer:gsub("[:~%s]+", ""):gsub("^[vV]", "") or ""
+    if clean == "" then
+        return "|cff888888[v?]|r"
+    end
+    local cmp = compareVersions(clean, localVer)
+    if cmp == 0 then
+        return "|cff55ff55[v" .. clean .. "]|r"
+    elseif cmp > 0 then
+        return "|cff00ccff[v" .. clean .. "]|r"
+    else
+        return "|cffff8800[v" .. clean .. "]|r"
+    end
+end
 
 --- Obtém a cor hexadecimal da classe
 ---@param classToken string|nil
@@ -263,7 +326,8 @@ function MinimapButton:createUI()
         GameTooltip:SetOwner(f, "ANCHOR_LEFT")
         GameTooltip:ClearLines()
         local title = (L and L["MINIMAP_TOOLTIP_TITLE"]) or "Guild Manager"
-        GameTooltip:AddLine("|cffffd200" .. title .. "|r")
+        local localVer = getLocalAddonVersion()
+        GameTooltip:AddLine(string.format("|cffffd200%s|r |cffaaaaaa(v%s)|r", title, localVer))
         GameTooltip:AddLine(L["MINIMAP_TOOLTIP_LCLICK"] or "|cffffff00Left-Click:|r Open Default Window")
         GameTooltip:AddLine(L["MINIMAP_TOOLTIP_RCLICK"] or "|cffffff00Right-Click:|r Settings & Options")
         GameTooltip:AddLine(L["MINIMAP_TOOLTIP_CMDS"] or "|cffaaaaaaCommands: /gm, /gmaudit, /gmlogs, /gmgrupos, /gmagenda|r")
@@ -295,22 +359,46 @@ function MinimapButton:createUI()
         local peers = locService and locService:getPeers() or {}
         local peerCount = locService and locService.getPeerCount and tonumber(locService:getPeerCount()) or 0
 
-        GameTooltip:AddLine(" ")
-        if peerCount > 0 then
-            GameTooltip:AddLine(string.format(L["MAP_BADGE_TOOLTIP_TITLE"] or "|TInterface\\Icons\\INV_Misc_GroupNeedMore:14:14:0:0|t |cff20ff20Members with GuildManager (%d)|r", peerCount), 1, 1, 1)
-            for name, p in pairs(peers) do
-                if not (locService and locService.isSelf and locService:isSelf(p.name)) then
-                    local cls = (p.classFile or p.class or "WARRIOR"):upper()
-                    local cHex = getClassColor(cls)
-                    local zoneStr = p.zoneName or "Azeroth"
-                    local coordsStr = (p.x and p.y and p.x > 0) and string.format(" (%.1f, %.1f)", p.x * 100, p.y * 100) or ""
-                    local lvlStr = string.format(L["LEVEL_ABBR_FMT"] or "(Lvl %d)", p.level or 1)
-                    GameTooltip:AddDoubleLine(
-                        string.format("  • %s%s|r %s", cHex, p.name or name, lvlStr),
-                        string.format("|cffffd200%s|r%s", zoneStr, coordsStr),
-                        1, 1, 1, 0.85, 0.85, 0.85
-                    )
+        -- Deduplica peers (LocationService indexa por senderClean e finalName) e ordena alfabeticamente
+        local uniquePeers = {}
+        local seenPeerRefs = {}
+        local seenPeerNames = {}
+        for name, p in pairs(peers) do
+            if type(p) == "table" and not seenPeerRefs[p] then
+                seenPeerRefs[p] = true
+                local dispName = p.fullName or p.name or name
+                local nameKey = (dispName or ""):lower()
+                if dispName and dispName ~= "" and not seenPeerNames[nameKey]
+                    and not (locService and locService.isSelf and locService:isSelf(p.senderUnit or dispName, dispName)) then
+                    seenPeerNames[nameKey] = true
+                    uniquePeers[#uniquePeers + 1] = {
+                        name = dispName,
+                        data = p,
+                    }
                 end
+            end
+        end
+        table.sort(uniquePeers, function(a, b)
+            return a.name:lower() < b.name:lower()
+        end)
+
+        GameTooltip:AddLine(" ")
+        if peerCount > 0 or #uniquePeers > 0 then
+            local displayCount = (peerCount > 0) and peerCount or #uniquePeers
+            GameTooltip:AddLine(string.format(L["MAP_BADGE_TOOLTIP_TITLE"] or "|TInterface\\Icons\\INV_Misc_GroupNeedMore:14:14:0:0|t |cff20ff20Members with GuildManager (%d)|r", displayCount), 1, 1, 1)
+            for _, entry in ipairs(uniquePeers) do
+                local p = entry.data
+                local cls = (p.classFile or p.class or "WARRIOR"):upper()
+                local cHex = getClassColor(cls)
+                local zoneStr = p.zoneName or "Azeroth"
+                local coordsStr = (p.x and p.y and p.x > 0) and string.format(" (%.1f, %.1f)", p.x * 100, p.y * 100) or ""
+                local lvlStr = string.format(L["LEVEL_ABBR_FMT"] or "(Lvl %d)", p.level or 1)
+                local verBadge = formatPeerVersionBadge(p.addonVersion, localVer)
+                GameTooltip:AddDoubleLine(
+                    string.format("  • %s%s|r %s %s", cHex, entry.name, lvlStr, verBadge),
+                    string.format("|cffffd200%s|r%s", zoneStr, coordsStr),
+                    1, 1, 1, 0.85, 0.85, 0.85
+                )
             end
         else
             GameTooltip:AddLine(string.format("|TInterface\\Icons\\INV_Misc_GroupNeedMore:14:14:0:0|t |cffaaaaaa" .. (L["MAP_BADGE_NO_MEMBERS"] or "No other member online right now.") .. "|r"), 0.7, 0.7, 0.7)

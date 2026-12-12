@@ -3625,8 +3625,16 @@ function SyncService:initHooks()
                 if not IsInGuild or not IsInGuild() then return end
                 local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
 
-                -- 1. Anuncia aos outros membros que este jogador com o Addon conectou
-                self:enqueuePacket(string.format("LOGIN~%s", myName), "GUILD")
+                -- 1. Anuncia aos outros membros que este jogador com o Addon conectou (inclui versão local)
+                local localVer = ""
+                if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalAddonVersion then
+                    localVer = _G.GM.locationService:getLocalAddonVersion() or ""
+                end
+                if localVer ~= "" then
+                    self:enqueuePacket(string.format("LOGIN~%s~%s", myName, localVer), "GUILD")
+                else
+                    self:enqueuePacket(string.format("LOGIN~%s", myName), "GUILD")
+                end
 
                 -- 2. Solicita os dados mais recentes aos outros membros
                 self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
