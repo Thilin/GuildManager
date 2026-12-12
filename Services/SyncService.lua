@@ -696,6 +696,14 @@ function SyncService:processBulkSyncStep()
                         end
                     end
                 end
+                -- 3. Rewards (Ganhos e Despesas) do membro (enfileirados via _sendQueue)
+                if m.getRewards and m.getRewardsTimestamp then
+                    local rTs = m:getRewardsTimestamp() or 0
+                    local rMap = m:getRewards()
+                    if rTs > 0 or (type(rMap) == "table" and next(rMap) ~= nil) then
+                        self:broadcastMemberRewards(m, false)
+                    end
+                end
             end
         end
 
@@ -714,6 +722,11 @@ function SyncService:processBulkSyncStep()
                 end
             end)
         end
+
+        -- Retransmissão P2P de Catálogo de Rewards (Ganhos e Despesas + tombstones)
+        pcall(function()
+            self:broadcastKnownRewardsP2P(true, 45)
+        end)
 
         -- Retransmissão P2P de Grupos e LFG: qualquer membro online compartilha grupos/cards ativos e tombstones (com supressão de duplicatas)
         pcall(function()
@@ -1723,6 +1736,159 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
     -- =========================================================================
+    -- SOLICITAÇÃO E SINCRONIZAÇÃO P2P DE REWARDS (REW_REQ / REW_ITEM / REW_DEL / REW_MEM)
+    -- =========================================================================
+    elseif tag == "REW_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        if not self._rewardP2PResponseScheduled then
+            self._rewardP2PResponseScheduled = true
+            local jitter = 0.5 + (math.random(0, 30) / 10.0)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._rewardP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    pcall(function() self:broadcastKnownRewardsP2P(true, 45) end)
+                end)
+            else
+                self._rewardP2PResponseScheduled = false
+                pcall(function() self:broadcastKnownRewardsP2P(true, 45) end)
+            end
+        end
+
+    elseif tag == "REW_ITEM" then
+        local rId = arg1
+        local rType = arg2
+        local rVal = tonumber(arg3) or 0
+        local rUpdatedAt = tonumber(arg4) or getCurrentTimestamp()
+        local rName = arg5 or ""
+        local rDesc = arg6 or ""
+        if not rId or rId == "" or rName == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentRewardSeen = self._recentRewardSeen or {}
+        self._recentRewardSeen[rId] = nowMono
+
+        if _G.GM and _G.GM.rewardService and _G.GM.rewardService.applySyncedItem then
+            _G.GM.rewardService:applySyncedItem({
+                id = rId,
+                type = rType,
+                value = rVal,
+                updatedAt = rUpdatedAt,
+                name = rName,
+                description = rDesc,
+            })
+        end
+
+    elseif tag == "REW_DEL" then
+        local rId = arg1
+        local delTs = tonumber(arg2) or getCurrentTimestamp()
+        if not rId or rId == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentRewardSeen = self._recentRewardSeen or {}
+        self._recentRewardSeen["DEL:" .. rId] = nowMono
+
+        if _G.GM and _G.GM.rewardService and _G.GM.rewardService.applySyncedDelete then
+            _G.GM.rewardService:applySyncedDelete(rId, delTs)
+        end
+
+    elseif tag == "REW_MEM" then
+        local updateId = arg1
+        local memberName = arg2
+        local rTs = tonumber(arg3) or 0
+        local chunkIdx = tonumber(arg4) or 1
+        local totalChunks = tonumber(arg5) or 1
+        local pairsCsv = arg6 or ""
+        if not updateId or updateId == "" or not memberName or memberName == "" then return end
+
+        local function parsePairsInto(targetMap, csv)
+            if type(csv) ~= "string" or csv == "" then return end
+            for entry in csv:gmatch("[^,]+") do
+                local k, v = entry:match("^([^=]+)=(.+)$")
+                if k and v then
+                    local num = tonumber(v)
+                    if num and num > 0 then
+                        targetMap[k] = num
+                    end
+                end
+            end
+        end
+
+        if totalChunks <= 1 then
+            local rewardsMap = {}
+            parsePairsInto(rewardsMap, pairsCsv)
+            if _G.GM and _G.GM.rewardService and _G.GM.rewardService.applySyncedMemberRewards then
+                _G.GM.rewardService:applySyncedMemberRewards(memberName, rewardsMap, rTs)
+            end
+        else
+            self._incomingRewardChunks = self._incomingRewardChunks or {}
+            local buf = self._incomingRewardChunks[updateId]
+            if not buf then
+                buf = {
+                    memberName = memberName,
+                    timestamp = rTs,
+                    total = totalChunks,
+                    received = {},
+                    receivedCount = 0,
+                    rewardsMap = {},
+                    createdAt = (GetTime and GetTime()) or 0,
+                }
+                self._incomingRewardChunks[updateId] = buf
+            end
+            if not buf.received[chunkIdx] then
+                buf.received[chunkIdx] = true
+                buf.receivedCount = buf.receivedCount + 1
+                parsePairsInto(buf.rewardsMap, pairsCsv)
+            end
+            if buf.receivedCount >= buf.total then
+                self._incomingRewardChunks[updateId] = nil
+                if _G.GM and _G.GM.rewardService and _G.GM.rewardService.applySyncedMemberRewards then
+                    _G.GM.rewardService:applySyncedMemberRewards(buf.memberName, buf.rewardsMap, buf.timestamp)
+                end
+            end
+        end
+
+    elseif tag == "REW_HIST" then
+        local hId = arg1
+        local hTs = tonumber(arg2) or getCurrentTimestamp()
+        local hActor = arg3 or ""
+        local hActorCls = arg4 or ""
+        local hTarget = arg5 or ""
+        local hTargetCls = arg6 or ""
+        local hType = arg7 or "GAIN"
+        local hUnit = tonumber(arg8) or 0
+        local hOldM = tonumber(arg9) or 0
+        local hNewM = tonumber(arg10) or 0
+        local hRewardName = arg11 or ""
+        if not hId or hId == "" or hTarget == "" or hRewardName == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentRewardSeen = self._recentRewardSeen or {}
+        self._recentRewardSeen["HIST:" .. hId] = nowMono
+
+        if _G.GM and _G.GM.rewardService and _G.GM.rewardService.applySyncedHistoryEntry then
+            _G.GM.rewardService:applySyncedHistoryEntry({
+                id = hId,
+                timestamp = hTs,
+                actor = hActor,
+                actorClass = hActorCls,
+                target = hTarget,
+                targetClass = hTargetCls,
+                rewardType = hType,
+                unitValue = hUnit,
+                oldMult = hOldM,
+                newMult = hNewM,
+                oldTotal = math.floor(((hUnit * hOldM) * 100) + 0.5) / 100,
+                newTotal = math.floor(((hUnit * hNewM) * 100) + 0.5) / 100,
+                rewardName = hRewardName,
+            })
+        end
+
+    -- =========================================================================
     -- SOLICITAÇÃO LEVE DE GRUPOS (GRP_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
     elseif tag == "GRP_REQ" then
@@ -2425,6 +2591,204 @@ local function truncateUtf8Bytes(str, maxBytes)
     return str:sub(1, cut)
 end
 
+--- Solicita à guilda o catálogo de Rewards (Ganhos/Despesas e exclusões).
+---@param queued boolean|nil
+function SyncService:requestRewardsSync(queued)
+    if not (IsInGuild and IsInGuild()) then return end
+    local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
+    local payload = string.format("REW_REQ~%s", myName)
+    if queued then
+        self:enqueuePacket(payload, "GUILD")
+    else
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    end
+end
+
+--- Transmite um item de Reward (Ganho ou Despesa) respeitando o limite de 255 bytes.
+---@param item RewardItem
+---@param immediate boolean|nil
+function SyncService:broadcastRewardItem(item, immediate)
+    if not item or not (IsInGuild and IsInGuild()) then return end
+    local id = truncateUtf8Bytes(sanitizeAddonText(item:getId() or ""), 32)
+    if id == "" then return end
+    local rType = item:isExpense() and "EXPENSE" or "GAIN"
+    local valStr = tostring(item:getValue() or 0)
+    local ts = tonumber(item:getUpdatedAt()) or getCurrentTimestamp()
+    local name = truncateUtf8Bytes(sanitizeAddonText(item:getName() or ""), 48)
+    local prefixStr = string.format("REW_ITEM~%s~%s~%s~%d~%s~", id, rType, valStr, ts, name)
+    local maxDescBytes = math.max(0, 248 - #prefixStr)
+    local desc = truncateUtf8Bytes(sanitizeAddonText(item:getDescription() or ""), maxDescBytes)
+    local payload = prefixStr .. desc
+
+    if immediate then
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    else
+        self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Transmite uma exclusão (tombstone) de item de Reward.
+---@param id string
+---@param deletedAt number|nil
+---@param immediate boolean|nil
+function SyncService:broadcastRewardDelete(id, deletedAt, immediate)
+    if not id or id == "" or not (IsInGuild and IsInGuild()) then return end
+    local cleanId = truncateUtf8Bytes(sanitizeAddonText(id), 32)
+    local ts = tonumber(deletedAt) or getCurrentTimestamp()
+    local payload = string.format("REW_DEL~%s~%d", cleanId, ts)
+    if immediate then
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    else
+        self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Transmite uma entrada do histórico de alterações de pontos de Rewards (<= 250 bytes).
+---@param entry table
+---@param immediate boolean|nil
+function SyncService:broadcastRewardHistoryEntry(entry, immediate)
+    if type(entry) ~= "table" or not (IsInGuild and IsInGuild()) then return end
+    local id = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.id or "")), 24)
+    if id == "" then return end
+    local ts = tonumber(entry.timestamp) or getCurrentTimestamp()
+    local actor = truncateUtf8Bytes(sanitizeAddonText(entry.actor or ""), 36)
+    local actorCls = truncateUtf8Bytes(sanitizeAddonText(entry.actorClass or ""), 14)
+    local target = truncateUtf8Bytes(sanitizeAddonText(entry.target or ""), 36)
+    local targetCls = truncateUtf8Bytes(sanitizeAddonText(entry.targetClass or ""), 14)
+    local rType = (tostring(entry.rewardType or ""):upper() == "EXPENSE") and "EXPENSE" or "GAIN"
+    local unitVal = tostring(tonumber(entry.unitValue) or 0)
+    local oldM = tostring(tonumber(entry.oldMult) or 0)
+    local newM = tostring(tonumber(entry.newMult) or 0)
+
+    local prefixStr = string.format("REW_HIST~%s~%d~%s~%s~%s~%s~%s~%s~%s~%s~",
+        id, ts, actor, actorCls, target, targetCls, rType, unitVal, oldM, newM)
+    local maxNameBytes = math.max(12, 248 - #prefixStr)
+    local rewardName = truncateUtf8Bytes(sanitizeAddonText(entry.rewardName or ""), maxNameBytes)
+    local payload = prefixStr .. rewardName
+
+    if immediate then
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    else
+        self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Transmite o catálogo conhecido de Rewards (itens ativos, tombstones e histórico recente) com supressão anti-duplicata.
+---@param queued boolean|nil
+---@param suppressWindow number|nil
+function SyncService:broadcastKnownRewardsP2P(queued, suppressWindow)
+    if not (IsInGuild and IsInGuild()) then return end
+    if not (_G.GM and _G.GM.rewardRepository) then return end
+
+    local nowMono = (GetTime and GetTime()) or 0
+    local window = suppressWindow or 0
+    self._recentRewardSeen = self._recentRewardSeen or {}
+
+    local items = _G.GM.rewardRepository:findAll()
+    for _, item in ipairs(items) do
+        local id = item:getId()
+        local lastSeen = self._recentRewardSeen[id] or 0
+        if window <= 0 or (nowMono - lastSeen) >= window then
+            self:broadcastRewardItem(item, not queued)
+            self._recentRewardSeen[id] = nowMono
+        end
+    end
+
+    local delMap = _G.GM.rewardRepository:getDeletedMap()
+    for id, delTs in pairs(delMap) do
+        local lastSeen = self._recentRewardSeen["DEL:" .. id] or 0
+        if window <= 0 or (nowMono - lastSeen) >= window then
+            self:broadcastRewardDelete(id, delTs, not queued)
+            self._recentRewardSeen["DEL:" .. id] = nowMono
+        end
+    end
+
+    if _G.GM.rewardRepository.getHistory then
+        local hist = _G.GM.rewardRepository:getHistory()
+        local maxShare = math.min(#hist, 40)
+        for i = 1, maxShare do
+            local entry = hist[i]
+            if entry and entry.id then
+                local hKey = "HIST:" .. entry.id
+                local lastSeen = self._recentRewardSeen[hKey] or 0
+                if window <= 0 or (nowMono - lastSeen) >= window then
+                    self:broadcastRewardHistoryEntry(entry, not queued)
+                    self._recentRewardSeen[hKey] = nowMono
+                end
+            end
+        end
+    end
+end
+
+--- Transmite os multiplicadores de Rewards de um membro em chunks seguros (<= 245 bytes cada).
+---@param member Member
+---@param immediate boolean|nil
+---@return boolean
+function SyncService:broadcastMemberRewards(member, immediate)
+    if not member or not (IsInGuild and IsInGuild()) then return false end
+    local mName = cleanName(member:getName())
+    if mName == "" then return false end
+
+    local rewardsMap = (member.getRewards and member:getRewards()) or {}
+    local ts = (member.getRewardsTimestamp and member:getRewardsTimestamp()) or 0
+    if ts == 0 then
+        ts = getCurrentTimestamp()
+        if member.setRewardsTimestamp then
+            member:setRewardsTimestamp(ts)
+        end
+    end
+
+    local safeMember = truncateUtf8Bytes(sanitizeAddonText(mName), 40)
+    local updateId = string.format("RM%d%d", ts % 100000, math.random(100, 999))
+
+    local entries = {}
+    for rId, mult in pairs(rewardsMap) do
+        local n = tonumber(mult)
+        if rId and n and n > 0 then
+            local cleanId = sanitizeAddonText(tostring(rId)):gsub("[,=]", "")
+            if cleanId ~= "" then
+                table.insert(entries, cleanId .. "=" .. tostring(n))
+            end
+        end
+    end
+    table.sort(entries)
+
+    -- Fatiamento por tamanho real em bytes garantindo limite de 255 bytes do WoW
+    local headerReserve = #string.format("REW_MEM~%s~%s~%d~99~99~", updateId, safeMember, ts)
+    local maxBodyBytes = math.max(60, 245 - headerReserve)
+    local chunks = {}
+
+    if #entries == 0 then
+        table.insert(chunks, "")
+    else
+        local current = ""
+        for _, entry in ipairs(entries) do
+            if current == "" then
+                current = entry
+            elseif (#current + 1 + #entry) <= maxBodyBytes then
+                current = current .. "," .. entry
+            else
+                table.insert(chunks, current)
+                current = entry
+            end
+        end
+        if current ~= "" then
+            table.insert(chunks, current)
+        end
+    end
+
+    local totalChunks = #chunks
+    for idx, body in ipairs(chunks) do
+        local payload = string.format("REW_MEM~%s~%s~%d~%d~%d~%s", updateId, safeMember, ts, idx, totalChunks, body)
+        if immediate and totalChunks == 1 then
+            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+        else
+            self:enqueuePacket(payload, "GUILD")
+        end
+    end
+    return true
+end
+
 --- Fragmenta a lista de membros de um grupo em chunks seguros (<= maxChunkBytes cada) para suportar até 40 membros.
 ---@param members table[]
 ---@param maxChunkBytes number|nil
@@ -3106,7 +3470,21 @@ function SyncService:forceSyncAll()
         end)
     end
 
-    -- 4. Sincroniza grupos e cards de Procurando Grupo (P2P por qualquer membro, sem supressão)
+    -- 4. Sincroniza catálogo e multiplicadores de Rewards (Ganhos/Despesas)
+    pcall(function()
+        self:broadcastKnownRewardsP2P(true, 0)
+        for _, m in ipairs(members) do
+            if m.getRewards and m.getRewardsTimestamp then
+                local rTs = m:getRewardsTimestamp() or 0
+                local rMap = m:getRewards()
+                if rTs > 0 or (type(rMap) == "table" and next(rMap) ~= nil) then
+                    self:broadcastMemberRewards(m, false)
+                end
+            end
+        end
+    end)
+
+    -- 5. Sincroniza grupos e cards de Procurando Grupo (P2P por qualquer membro, sem supressão)
     pcall(function()
         self:broadcastKnownGroupsP2P(true, 0)
         self:broadcastAllLFGCards()
@@ -3253,10 +3631,11 @@ function SyncService:initHooks()
                 -- 2. Solicita os dados mais recentes aos outros membros
                 self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
 
-                -- 3. Solicita pedidos de fabricação ativos, grupos e cards de LFG da guilda
+                -- 3. Solicita pedidos de fabricação ativos, grupos, cards de LFG e catálogo de Rewards da guilda
                 pcall(function() self:requestOrdersSync() end)
                 pcall(function() self:requestGroupsSync(true) end)
                 pcall(function() self:requestLFGSync(true) end)
+                pcall(function() self:requestRewardsSync(true) end)
 
                 -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
                 C_Timer.After(4.0, function()

@@ -73,6 +73,18 @@ function Database:init()
         _G.GM_DB.professions = {}
     end
 
+    if type(_G.GM_DB.rewards) ~= "table" then
+        _G.GM_DB.rewards = {}
+    end
+
+    if type(_G.GM_DB.rewardsDeleted) ~= "table" then
+        _G.GM_DB.rewardsDeleted = {}
+    end
+
+    if type(_G.GM_DB.rewardsHistory) ~= "table" then
+        _G.GM_DB.rewardsHistory = {}
+    end
+
     _G.GM_DB.version = self._version
 
     -- Tenta inicializar com a guilda atual do jogador se já estiver disponível
@@ -93,6 +105,9 @@ function Database:init()
         events = {},
         craftOrders = {},
         professions = {},
+        rewards = {},
+        rewardsDeleted = {},
+        rewardsHistory = {},
         rosterInitialized = false,
     }
     return self._activeDb
@@ -684,6 +699,9 @@ function Database:getGuildData(guildKey)
             events = {},
             craftOrders = {},
             professions = {},
+            rewards = {},
+            rewardsDeleted = {},
+            rewardsHistory = {},
             rosterInitialized = false,
         }
     else
@@ -697,6 +715,9 @@ function Database:getGuildData(guildKey)
         if type(g.events) ~= "table" then g.events = {} end
         if type(g.craftOrders) ~= "table" then g.craftOrders = {} end
         if type(g.professions) ~= "table" then g.professions = {} end
+        if type(g.rewards) ~= "table" then g.rewards = {} end
+        if type(g.rewardsDeleted) ~= "table" then g.rewardsDeleted = {} end
+        if type(g.rewardsHistory) ~= "table" then g.rewardsHistory = {} end
     end
 
     return _G.GM_DB.guilds[guildKey]
@@ -756,6 +777,9 @@ function Database:getActiveDatabase()
         events = {},
         craftOrders = {},
         professions = {},
+        rewards = {},
+        rewardsDeleted = {},
+        rewardsHistory = {},
         rosterInitialized = false,
     }
 end

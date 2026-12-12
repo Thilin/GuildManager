@@ -1,0 +1,714 @@
+---@class RewardService
+---@field private _repository RewardRepository
+---@field private _memberService MemberService|nil
+---@field private _guildRosterService GuildRosterService|nil
+---@field private _syncService SyncService|nil
+---@field private _listeners function[]
+RewardService = {}
+RewardService.__index = RewardService
+
+local function getCurrentTimestamp()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
+local function L(key, fallback)
+    if _G.GM and _G.GM.L and _G.GM.L[key] then
+        return _G.GM.L[key]
+    end
+    if _G.L and _G.L[key] then
+        return _G.L[key]
+    end
+    return fallback or key
+end
+
+local function parseNumber(raw)
+    if type(raw) == "number" then
+        return raw
+    end
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local clean = raw:match("^%s*(.-)%s*$") or ""
+    if clean == "" then return nil end
+    clean = clean:gsub(",", ".")
+    return tonumber(clean)
+end
+
+local function roundValue(n)
+    return math.floor((n * 100) + 0.5) / 100
+end
+
+--- Formata um número para exibição limpa (inteiro sem casas decimais, decimal com até 2 casas).
+---@param n number
+---@return string
+function RewardService.formatNumber(n)
+    local val = tonumber(n) or 0
+    local rounded = roundValue(val)
+    if math.abs(rounded - math.floor(rounded)) < 0.001 then
+        return tostring(math.floor(rounded))
+    end
+    local s = string.format("%.2f", rounded)
+    s = s:gsub("0+$", ""):gsub("%.$", "")
+    return s
+end
+
+--- Construtor do RewardService.
+---@param repository RewardRepository
+---@param memberService MemberService|nil
+---@param guildRosterService GuildRosterService|nil
+---@param syncService SyncService|nil
+---@return RewardService
+function RewardService:new(repository, memberService, guildRosterService, syncService)
+    local instance = setmetatable({}, self)
+    instance._repository = repository
+    instance._memberService = memberService
+    instance._guildRosterService = guildRosterService
+    instance._syncService = syncService
+    instance._listeners = {}
+    return instance
+end
+
+function RewardService:setSyncService(syncService)
+    self._syncService = syncService
+end
+
+function RewardService:addListener(cb)
+    if type(cb) ~= "function" then return end
+    for _, existing in ipairs(self._listeners) do
+        if existing == cb then return end
+    end
+    table.insert(self._listeners, cb)
+end
+
+function RewardService:notifyListeners(event, payload)
+    for _, cb in ipairs(self._listeners) do
+        pcall(cb, event, payload)
+    end
+end
+
+--- Verifica se o jogador local é Líder da Guilda ou Oficial (únicos autorizados a criar/editar/excluir Rewards).
+---@return boolean
+function RewardService:canManageRewards()
+    if IsInGuild and not IsInGuild() then
+        return false
+    end
+    if self._guildRosterService and self._guildRosterService.isPlayerOfficerOrLeader then
+        return self._guildRosterService:isPlayerOfficerOrLeader() == true
+    end
+    if IsGuildLeader and IsGuildLeader() then
+        return true
+    end
+    if CanEditOfficerNote and CanEditOfficerNote() then
+        return true
+    end
+    if C_GuildInfo and C_GuildInfo.CanEditOfficerNote and C_GuildInfo.CanEditOfficerNote() then
+        return true
+    end
+    return false
+end
+
+--- Retorna todos os Ganhos e Despesas cadastrados.
+---@return RewardItem[]
+function RewardService:getAllItems()
+    if not self._repository then return {} end
+    return self._repository:findAll()
+end
+
+--- Retorna um item específico por ID.
+---@param id string
+---@return RewardItem|nil
+function RewardService:getItemById(id)
+    if not self._repository then return nil end
+    return self._repository:findById(id)
+end
+
+--- Cria um novo Ganho ou Despesa (apenas Líder e Oficiais).
+---@param name string
+---@param itemType string @"GAIN"|"EXPENSE"
+---@param value number|string
+---@param description string|nil
+---@return RewardItem|nil, string|nil
+function RewardService:createItem(name, itemType, value, description)
+    if not self:canManageRewards() then
+        return nil, L("REWARDS_ERR_OFFICER_ONLY", "Apenas o Líder da Guilda e Oficiais podem gerenciar Rewards.")
+    end
+
+    local cleanName = type(name) == "string" and (name:match("^%s*(.-)%s*$") or "") or ""
+    if cleanName == "" then
+        return nil, L("REWARDS_ERR_NAME_REQ", "Informe o nome do item.")
+    end
+
+    local numVal = parseNumber(value)
+    if not numVal or numVal <= 0 then
+        return nil, L("REWARDS_ERR_VALUE_REQ", "Informe um valor numérico maior que zero.")
+    end
+    numVal = roundValue(numVal)
+
+    local cleanDesc = type(description) == "string" and (description:match("^%s*(.-)%s*$") or "") or ""
+    local nowTs = getCurrentTimestamp()
+    local id = string.format("RW_%d_%d", nowTs, math.random(1000, 9999))
+
+    local item = RewardItem:new({
+        id = id,
+        name = cleanName,
+        type = RewardItem.normalizeType(itemType),
+        value = numVal,
+        description = cleanDesc,
+        createdAt = nowTs,
+        updatedAt = nowTs,
+    })
+
+    if not self._repository or not self._repository:save(item) then
+        return nil, L("REWARDS_ERR_SAVE", "Não foi possível salvar o item.")
+    end
+
+    if self._syncService and self._syncService.broadcastRewardItem then
+        self._syncService:broadcastRewardItem(item, true)
+    end
+
+    self:notifyListeners("CATALOG_CHANGED", item)
+    return item, nil
+end
+
+--- Atualiza um Ganho ou Despesa existente (apenas Líder e Oficiais).
+---@param id string
+---@param name string
+---@param itemType string
+---@param value number|string
+---@param description string|nil
+---@return RewardItem|nil, string|nil
+function RewardService:updateItem(id, name, itemType, value, description)
+    if not self:canManageRewards() then
+        return nil, L("REWARDS_ERR_OFFICER_ONLY", "Apenas o Líder da Guilda e Oficiais podem gerenciar Rewards.")
+    end
+    if not id or id == "" then
+        return nil, L("REWARDS_ERR_NOT_FOUND", "Item não encontrado.")
+    end
+
+    local existing = self._repository and self._repository:findById(id)
+    if not existing then
+        return nil, L("REWARDS_ERR_NOT_FOUND", "Item não encontrado.")
+    end
+
+    local cleanName = type(name) == "string" and (name:match("^%s*(.-)%s*$") or "") or ""
+    if cleanName == "" then
+        return nil, L("REWARDS_ERR_NAME_REQ", "Informe o nome do item.")
+    end
+
+    local numVal = parseNumber(value)
+    if not numVal or numVal <= 0 then
+        return nil, L("REWARDS_ERR_VALUE_REQ", "Informe um valor numérico maior que zero.")
+    end
+    numVal = roundValue(numVal)
+
+    local cleanDesc = type(description) == "string" and (description:match("^%s*(.-)%s*$") or "") or ""
+    local nextTs = math.max(getCurrentTimestamp(), (existing:getUpdatedAt() or 0) + 1)
+
+    existing:setName(cleanName)
+    existing:setType(itemType)
+    existing:setValue(numVal)
+    existing:setDescription(cleanDesc)
+    existing:setUpdatedAt(nextTs)
+
+    if not self._repository:save(existing) then
+        return nil, L("REWARDS_ERR_SAVE", "Não foi possível salvar o item.")
+    end
+
+    if self._syncService and self._syncService.broadcastRewardItem then
+        self._syncService:broadcastRewardItem(existing, true)
+    end
+
+    self:notifyListeners("CATALOG_CHANGED", existing)
+    return existing, nil
+end
+
+--- Exclui um Ganho ou Despesa (apenas Líder e Oficiais).
+---@param id string
+---@return boolean, string|nil
+function RewardService:deleteItem(id)
+    if not self:canManageRewards() then
+        return false, L("REWARDS_ERR_OFFICER_ONLY", "Apenas o Líder da Guilda e Oficiais podem gerenciar Rewards.")
+    end
+    if not id or id == "" then
+        return false, L("REWARDS_ERR_NOT_FOUND", "Item não encontrado.")
+    end
+
+    local existing = self._repository and self._repository:findById(id)
+    local prevTs = existing and existing:getUpdatedAt() or 0
+    local deletedAt = math.max(getCurrentTimestamp(), prevTs + 1)
+
+    self._repository:delete(id, deletedAt)
+
+    if self._syncService and self._syncService.broadcastRewardDelete then
+        self._syncService:broadcastRewardDelete(id, deletedAt, true)
+    end
+
+    self:notifyListeners("CATALOG_CHANGED", { deletedId = id })
+    return true, nil
+end
+
+--- Retorna todos os membros da família de alts (Main + Alts) e o membro principal (Main).
+---@param member Member|nil
+---@return Member[] family, Member|nil primaryMember
+function RewardService:getFamilyMembers(member)
+    if not member then return {}, nil end
+
+    -- Fast-path O(1): se é Main e não possui alts vinculados, evita construir o grafo completo da guilda
+    local alts = member.getAlts and member:getAlts()
+    local isMain = (not member.isMain) or (member:isMain() ~= false)
+    if isMain and (type(alts) ~= "table" or #alts == 0) then
+        return { member }, member
+    end
+
+    local family = nil
+    if self._memberService and self._memberService.getAltFamily then
+        family = self._memberService:getAltFamily(member)
+    end
+    if type(family) ~= "table" or #family == 0 then
+        family = { member }
+    end
+
+    local primary = nil
+    for _, m in ipairs(family) do
+        if m and m.isMain and m:isMain() then
+            primary = m
+            break
+        end
+    end
+    if not primary then
+        primary = family[1] or member
+    end
+
+    return family, primary
+end
+
+--- Obtém o mapa efetivo de multiplicadores compartilhado pela família (Main + Alts).
+---@param member Member|nil
+---@return table<string, number> rewardsMap, number timestamp, Member|nil primaryMember, Member[] family
+function RewardService:getEffectiveRewards(member)
+    local family, primary = self:getFamilyMembers(member)
+    if #family == 0 then
+        return {}, 0, nil, {}
+    end
+
+    -- Escolhe a fonte mais atualizada dentro da família (maior rewardsTimestamp; em empate prefere o Main)
+    local bestMember = primary or member
+    local bestTs = (bestMember and bestMember.getRewardsTimestamp and bestMember:getRewardsTimestamp()) or 0
+    local bestHasEntries = (bestMember and bestMember.getRewards and next(bestMember:getRewards()) ~= nil) or false
+
+    for _, m in ipairs(family) do
+        if m and m ~= bestMember then
+            local mTs = (m.getRewardsTimestamp and m:getRewardsTimestamp()) or 0
+            local mHas = (m.getRewards and next(m:getRewards()) ~= nil) or false
+            if mTs > bestTs or (mTs == bestTs and not bestHasEntries and mHas) then
+                bestMember = m
+                bestTs = mTs
+                bestHasEntries = mHas
+            end
+        end
+    end
+
+    local rawMap = (bestMember and bestMember.getRewards and bestMember:getRewards()) or {}
+    local copy = {}
+    for k, v in pairs(rawMap) do
+        local n = tonumber(v)
+        if n and n > 0 then
+            copy[tostring(k)] = n
+        end
+    end
+
+    return copy, bestTs, primary, family
+end
+
+--- Calcula o resumo completo de Ganhos, Despesas, Multiplicadores e Totais para um membro (compartilhado com Main/Alts).
+---@param member Member|nil
+---@return table
+function RewardService:calculateMemberSummary(member)
+    local items = self:getAllItems()
+    local rewardsMap, ts, primary, family = self:getEffectiveRewards(member)
+
+    local gains = {}
+    local expenses = {}
+    local gainsTotal = 0
+    local expensesTotal = 0
+
+    for _, item in ipairs(items) do
+        local id = item:getId()
+        local mult = tonumber(rewardsMap[id]) or 0
+        if mult < 0 then mult = 0 end
+        local val = item:getValue() or 0
+        local rowTotal = roundValue(val * mult)
+
+        local entry = {
+            item = item,
+            id = id,
+            name = item:getName(),
+            description = item:getDescription(),
+            type = item:getType(),
+            value = val,
+            multiplier = mult,
+            total = rowTotal,
+        }
+
+        if item:isExpense() then
+            table.insert(expenses, entry)
+            expensesTotal = roundValue(expensesTotal + rowTotal)
+        else
+            table.insert(gains, entry)
+            gainsTotal = roundValue(gainsTotal + rowTotal)
+        end
+    end
+
+    return {
+        gains = gains,
+        expenses = expenses,
+        gainsTotal = gainsTotal,
+        expensesTotal = expensesTotal,
+        balance = roundValue(gainsTotal - expensesTotal),
+        timestamp = ts,
+        primaryMember = primary,
+        familyCount = #family,
+        family = family,
+    }
+end
+
+--- Atualiza o multiplicador de um Reward para o membro e compartilha automaticamente com o Main e todos os Alts vinculados.
+---@param member Member
+---@param rewardId string
+---@param multiplier number|string
+---@return boolean, string|nil
+function RewardService:setMemberRewardMultiplier(member, rewardId, multiplier)
+    if not self:canManageRewards() then
+        return false, L("REWARDS_ERR_OFFICER_ONLY", "Apenas o Líder da Guilda e Oficiais podem editar Recompensas.")
+    end
+    if not member or not rewardId or rewardId == "" then
+        return false, L("REWARDS_ERR_NOT_FOUND", "Membro ou item inválido.")
+    end
+
+    local numMult = parseNumber(multiplier)
+    if numMult == nil or numMult < 0 then
+        numMult = 0
+    end
+    numMult = roundValue(numMult)
+
+    local rewardsMap, bestTs, primary, family = self:getEffectiveRewards(member)
+    local key = tostring(rewardId)
+    local prevMult = tonumber(rewardsMap[key]) or 0
+    if math.abs(prevMult - numMult) < 0.0001 then
+        return true, nil
+    end
+
+    if numMult > 0 then
+        rewardsMap[key] = numMult
+    else
+        rewardsMap[key] = nil
+    end
+
+    local maxTs = bestTs or 0
+    for _, m in ipairs(family) do
+        local mTs = (m.getRewardsTimestamp and m:getRewardsTimestamp()) or 0
+        if mTs > maxTs then maxTs = mTs end
+    end
+    local nextTs = math.max(getCurrentTimestamp(), maxTs + 1)
+
+    for _, m in ipairs(family) do
+        if m and m.setRewards then
+            m:setRewards(rewardsMap)
+            m:setRewardsTimestamp(nextTs)
+            if self._memberService and self._memberService.saveMember then
+                self._memberService:saveMember(m, false)
+            end
+        end
+    end
+
+    -- Registra no histórico de alterações de pontos (quem alterou, o que alterou e quem teve o ponto alterado)
+    local syncTarget = primary or member
+    local rewardItem = self:getItemById(key)
+    local unitVal = (rewardItem and rewardItem:getValue()) or 0
+    local rewardName = (rewardItem and rewardItem:getName()) or key
+    local rewardType = (rewardItem and rewardItem:getType()) or RewardItem.TYPE_GAIN
+
+    local actorName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName())
+        or (UnitName and UnitName("player")) or "Unknown"
+    local actorClass = ""
+    if UnitClass then
+        local _, clsToken = UnitClass("player")
+        actorClass = clsToken or ""
+    end
+
+    local targetName = (syncTarget and syncTarget.getName and syncTarget:getName()) or ""
+    local targetClass = (syncTarget and syncTarget.getClass and syncTarget:getClass()) or ""
+    local dateStr = (date and date("%Y-%m-%d %H:%M:%S")) or (os and os.date and os.date("%Y-%m-%d %H:%M:%S")) or ""
+    local histEntry = {
+        id = string.format("RH_%d_%d", nextTs, math.random(1000, 9999)),
+        timestamp = nextTs,
+        date = dateStr,
+        actor = actorName,
+        actorClass = actorClass,
+        target = targetName,
+        targetClass = targetClass,
+        rewardId = key,
+        rewardName = rewardName,
+        rewardType = rewardType,
+        unitValue = unitVal,
+        oldMult = prevMult,
+        newMult = numMult,
+        oldTotal = roundValue(unitVal * prevMult),
+        newTotal = roundValue(unitVal * numMult),
+    }
+    if self._repository and self._repository.addHistoryEntry then
+        self._repository:addHistoryEntry(histEntry)
+    end
+
+    -- Compartilha via P2P (transmite a partir do Main/primário; receptores também propagam para toda a família)
+    if self._syncService and self._syncService.broadcastMemberRewards then
+        self._syncService:broadcastMemberRewards(syncTarget, true)
+    end
+    if self._syncService and self._syncService.broadcastRewardHistoryEntry then
+        self._syncService:broadcastRewardHistoryEntry(histEntry, true)
+    end
+
+    self:notifyListeners("MEMBER_REWARDS_CHANGED", syncTarget)
+    return true, nil
+end
+
+--- Retorna todas as entradas do histórico de alterações de pontos (mais recentes primeiro).
+---@return table[]
+function RewardService:getHistory()
+    if not self._repository or not self._repository.getHistory then
+        return {}
+    end
+    return self._repository:getHistory()
+end
+
+--- Aplica uma entrada de histórico de pontos recebida via SyncService (deduplicada por ID).
+---@param entry table
+---@return boolean
+function RewardService:applySyncedHistoryEntry(entry)
+    if not self._repository or not self._repository.addHistoryEntry or type(entry) ~= "table" then
+        return false
+    end
+    local ts = tonumber(entry.timestamp) or getCurrentTimestamp()
+    local dateStr = entry.date
+    if not dateStr or dateStr == "" then
+        if date then
+            dateStr = date("%Y-%m-%d %H:%M:%S", ts)
+        elseif os and os.date then
+            dateStr = os.date("%Y-%m-%d %H:%M:%S", ts)
+        else
+            dateStr = ""
+        end
+    end
+    entry.timestamp = ts
+    entry.date = dateStr
+
+    local added = self._repository:addHistoryEntry(entry)
+    if added then
+        self:notifyListeners("HISTORY_CHANGED", entry)
+    end
+    return added
+end
+
+--- Aplica um RewardItem recebido via SyncService respeitando LWW e tombstones.
+---@param itemData table
+---@return boolean @true se houve alteração local
+function RewardService:applySyncedItem(itemData)
+    if not self._repository or type(itemData) ~= "table" then return false end
+    local id = tostring(itemData.id or "")
+    if id == "" then return false end
+
+    local incomingTs = tonumber(itemData.updatedAt) or 0
+    local deletedAt = self._repository:getDeletedAt(id)
+    if deletedAt > 0 and deletedAt >= incomingTs then
+        return false
+    end
+
+    local existing = self._repository:findById(id)
+    if existing and (existing:getUpdatedAt() or 0) >= incomingTs then
+        return false
+    end
+
+    local item = RewardItem:new({
+        id = id,
+        name = itemData.name or "",
+        type = RewardItem.normalizeType(itemData.type),
+        value = tonumber(itemData.value) or 0,
+        description = itemData.description or "",
+        createdAt = existing and existing:getCreatedAt() or incomingTs,
+        updatedAt = incomingTs,
+    })
+
+    self._repository:save(item)
+    self:notifyListeners("CATALOG_CHANGED", item)
+    return true
+end
+
+--- Aplica uma exclusão (tombstone) de RewardItem recebida via SyncService respeitando LWW.
+---@param id string
+---@param deletedAt number
+---@return boolean
+function RewardService:applySyncedDelete(id, deletedAt)
+    if not self._repository or not id or id == "" then return false end
+    local delTs = tonumber(deletedAt) or 0
+
+    local existing = self._repository:findById(id)
+    if existing and (existing:getUpdatedAt() or 0) > delTs then
+        return false
+    end
+
+    local prevDel = self._repository:getDeletedAt(id)
+    if prevDel >= delTs and not existing then
+        return false
+    end
+
+    self._repository:delete(id, delTs)
+    self:notifyListeners("CATALOG_CHANGED", { deletedId = id })
+    return true
+end
+
+--- Aplica multiplicadores de Rewards de um membro recebidos via SyncService (propagando para toda a família Main/Alts).
+---@param memberName string
+---@param rewardsMap table<string, number>
+---@param timestamp number
+---@return boolean
+function RewardService:applySyncedMemberRewards(memberName, rewardsMap, timestamp)
+    if not self._memberService or not memberName or memberName == "" then return false end
+    local member = self._memberService:getMember(memberName)
+    if not member then return false end
+
+    local incomingTs = tonumber(timestamp) or 0
+    local _, bestTs, primary, family = self:getEffectiveRewards(member)
+    if bestTs >= incomingTs and incomingTs > 0 then
+        return false
+    end
+
+    local appliedTs = (incomingTs > 0) and incomingTs or getCurrentTimestamp()
+    for _, m in ipairs(family) do
+        if m and m.setRewards then
+            m:setRewards(rewardsMap)
+            m:setRewardsTimestamp(appliedTs)
+            self._memberService:saveMember(m, false)
+        end
+    end
+
+    self:notifyListeners("MEMBER_REWARDS_CHANGED", primary or member)
+    return true
+end
+
+--- Constrói os dados consolidados da Dashboard de Rewards em O(N) puro.
+--- Carrega APENAS os personagens principais (Mains) ativos da guilda, sem carregar alts nem executar BFS de grafo.
+---@return table
+function RewardService:getDashboardData()
+    local allItems = self:getAllItems()
+    local gainItems = {}
+    local expenseItems = {}
+
+    for _, item in ipairs(allItems) do
+        if item:isExpense() then
+            table.insert(expenseItems, item)
+        else
+            local idx = #gainItems + 1
+            table.insert(gainItems, {
+                item = item,
+                id = item:getId(),
+                code = "G" .. idx,
+                name = item:getName(),
+                value = item:getValue() or 0,
+                description = item:getDescription() or "",
+            })
+        end
+    end
+
+    local rows = {}
+    local columnTotalsById = {}
+    for _, g in ipairs(gainItems) do
+        columnTotalsById[g.id] = 0
+    end
+    local grandGainsTotal = 0
+    local grandExpensesTotal = 0
+
+    local rawMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    local numGains = #gainItems
+    local numExpenses = #expenseItems
+
+    for i = 1, #rawMembers do
+        local m = rawMembers[i]
+        -- Carrega exclusivamente personagens ativos na guilda e que sejam principais (Main)
+        if m and (not m.isInGuild or m:isInGuild()) and (not m.isMain or m:isMain() ~= false) then
+            local mName = m:getName() or ""
+            local rewardsMap = (m.getRewards and m:getRewards()) or nil
+            local hasRewards = (type(rewardsMap) == "table" and next(rewardsMap) ~= nil)
+
+            local gainTotalsById = nil
+            local gainMultsById = nil
+            local gainsTotal = 0
+            local expensesTotal = 0
+
+            if hasRewards then
+                if numGains > 0 then
+                    gainTotalsById = {}
+                    gainMultsById = {}
+                    for gi = 1, numGains do
+                        local g = gainItems[gi]
+                        local mult = tonumber(rewardsMap[g.id]) or 0
+                        if mult > 0 then
+                            local total = roundValue(g.value * mult)
+                            gainTotalsById[g.id] = total
+                            gainMultsById[g.id] = mult
+                            gainsTotal = roundValue(gainsTotal + total)
+                            columnTotalsById[g.id] = roundValue(columnTotalsById[g.id] + total)
+                        end
+                    end
+                end
+
+                if numExpenses > 0 then
+                    for ei = 1, numExpenses do
+                        local expItem = expenseItems[ei]
+                        local mult = tonumber(rewardsMap[expItem:getId()]) or 0
+                        if mult > 0 then
+                            expensesTotal = roundValue(expensesTotal + roundValue((expItem:getValue() or 0) * mult))
+                        end
+                    end
+                end
+
+                grandGainsTotal = roundValue(grandGainsTotal + gainsTotal)
+                grandExpensesTotal = roundValue(grandExpensesTotal + expensesTotal)
+            end
+
+            rows[#rows + 1] = {
+                member = m,
+                name = mName,
+                nameLower = mName:lower(),
+                class = (m.getClass and m:getClass()) or "",
+                gainTotalsById = gainTotalsById,
+                gainMultsById = gainMultsById,
+                gainsTotal = gainsTotal,
+                expensesTotal = expensesTotal,
+                balance = roundValue(gainsTotal - expensesTotal),
+            }
+        end
+    end
+
+    return {
+        gainItems = gainItems,
+        expenseItems = expenseItems,
+        rows = rows,
+        columnTotalsById = columnTotalsById,
+        grandGainsTotal = grandGainsTotal,
+        grandExpensesTotal = grandExpensesTotal,
+        grandBalance = roundValue(grandGainsTotal - grandExpensesTotal),
+    }
+end
+
+_G.RewardService = RewardService

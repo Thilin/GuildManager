@@ -1531,6 +1531,35 @@ function MemberService:syncAltFamily(memberNames, mainName, skipSync)
         mainLower = members[1]:getName():lower()
     end
 
+    -- Encontra os dados de Rewards mais recentes da família (priorizando o Main) para compartilhar com todos os alts
+    local sharedRewards = nil
+    local sharedRewardsTs = 0
+    local mainMemberObj = nil
+    for _, m in ipairs(members) do
+        if m:getName():lower() == mainLower then
+            mainMemberObj = m
+            break
+        end
+    end
+    if mainMemberObj and mainMemberObj.getRewards then
+        local rMap = mainMemberObj:getRewards()
+        local rTs = (mainMemberObj.getRewardsTimestamp and mainMemberObj:getRewardsTimestamp()) or 0
+        if rTs > 0 or next(rMap) ~= nil then
+            sharedRewards = rMap
+            sharedRewardsTs = rTs
+        end
+    end
+    for _, m in ipairs(members) do
+        if m ~= mainMemberObj and m.getRewards then
+            local mTs = (m.getRewardsTimestamp and m:getRewardsTimestamp()) or 0
+            local mMap = m:getRewards()
+            if mTs > sharedRewardsTs or (not sharedRewards and next(mMap) ~= nil) then
+                sharedRewards = mMap
+                sharedRewardsTs = mTs
+            end
+        end
+    end
+
     local nowTs = getCurrentTimestamp()
     for _, m in ipairs(members) do
         local isThisMain = (m:getName():lower() == mainLower)
@@ -1544,6 +1573,10 @@ function MemberService:syncAltFamily(memberNames, mainName, skipSync)
             end
         end
         m:setAlts(altList)
+        if sharedRewards and m.setRewards then
+            m:setRewards(sharedRewards)
+            m:setRewardsTimestamp(sharedRewardsTs > 0 and sharedRewardsTs or nowTs)
+        end
         if not skipSync then
             m:setCustomDataTimestamp(nowTs)
         end

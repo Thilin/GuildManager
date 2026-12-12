@@ -105,6 +105,8 @@ local function serializeIntoTable(target, member)
     target.customDataTimestamp = member._customDataTimestamp or 0
     target.professions = member._professions or {}
     target.professionsTimestamp = member._professionsTimestamp or 0
+    target.rewards = member._rewards or {}
+    target.rewardsTimestamp = member._rewardsTimestamp or 0
 end
 
 --- Atualiza a referência de banco de dados do repositório (ex: na troca de guilda ou personagem).

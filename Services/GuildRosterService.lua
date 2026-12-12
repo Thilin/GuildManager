@@ -448,15 +448,27 @@ function GuildRosterService:isPlayerOfficerOrLeader()
         return true
     end
 
-    -- 3. Verificação no banco de membros / roster local pelo nome do jogador
+    -- 3. Verificação no banco de membros / roster local prioritariamente por GUID (evita homônimos)
+    local myGUID = UnitGUID and UnitGUID("player")
     local myName = UnitName and UnitName("player")
-    if myName and myName ~= "" then
-        local myClean = myName:match("^[^-]+") or myName
-        myClean = myClean:match("^%s*(.-)%s*$") or myClean
+    if (myGUID and myGUID ~= "") or (myName and myName ~= "") then
+        local myClean = myName and ((myName:match("^[^-]+") or myName):match("^%s*(.-)%s*$") or myName) or ""
         local myLower = myClean:lower()
 
-        if self._memberService and self._memberService.getMember then
-            local me = self._memberService:getMember(myClean)
+        if self._memberService then
+            local me = nil
+            if myGUID and myGUID ~= "" and self._memberService.getMemberByGuid then
+                me = self._memberService:getMemberByGuid(myGUID)
+            end
+            if not me and myClean ~= "" and self._memberService.getMember then
+                local candidate = self._memberService:getMember(myClean)
+                if candidate then
+                    local cGuid = candidate.getGuid and candidate:getGuid()
+                    if not myGUID or myGUID == "" or not cGuid or cGuid == "" or cGuid == myGUID then
+                        me = candidate
+                    end
+                end
+            end
             if me then
                 local rIdx = me:getRankIndex()
                 if rIdx and rIdx <= 1 then
@@ -481,24 +493,27 @@ function GuildRosterService:isPlayerOfficerOrLeader()
 
         local numMembers = GetNumGuildMembers and GetNumGuildMembers() or 0
         for i = 1, numMembers do
-            local name, rankName, rankIndex = GetGuildRosterInfo(i)
-            if name then
-                local cName = name:match("^[^-]+") or name
-                cName = cName:match("^%s*(.-)%s*$") or cName
-                if cName:lower() == myLower then
-                    if rankIndex and rankIndex <= 1 then
-                        self._officerCacheValue = true
-                        self._officerCacheTime = now
-                        return true
-                    end
-                    local rLower = (rankName or ""):lower()
-                    if rLower:find("oficial") or rLower:find("officer") or rLower:find("lider") or rLower:find("líder") or rLower:find("mestre") then
-                        self._officerCacheValue = true
-                        self._officerCacheTime = now
-                        return true
-                    end
-                    break
+            local name, rankName, rankIndex, _, _, _, _, _, _, _, _, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
+            local matched = false
+            if myGUID and myGUID ~= "" and gGuid and gGuid ~= "" then
+                matched = (gGuid == myGUID)
+            elseif name and myLower ~= "" then
+                local cName = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
+                matched = (cName:lower() == myLower)
+            end
+            if matched then
+                if rankIndex and rankIndex <= 1 then
+                    self._officerCacheValue = true
+                    self._officerCacheTime = now
+                    return true
                 end
+                local rLower = (rankName or ""):lower()
+                if rLower:find("oficial") or rLower:find("officer") or rLower:find("lider") or rLower:find("líder") or rLower:find("mestre") then
+                    self._officerCacheValue = true
+                    self._officerCacheTime = now
+                    return true
+                end
+                break
             end
         end
     end

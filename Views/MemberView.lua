@@ -223,6 +223,15 @@ function MemberView:new()
     instance._availableAltsFilteredList = {}
     instance._availableAltsOffset = 0
 
+    instance._activeTab = "PROFILE"
+    instance._inset1 = nil
+    instance._inset2 = nil
+    instance._rewardsTabContainer = nil
+    instance._rewardRows = {}
+    instance._rewardFlatList = {}
+    instance._rewardOffset = 0
+    instance._rewardScrollBar = nil
+
     instance:createUI()
 
     return instance
@@ -297,7 +306,7 @@ function MemberView:createUI()
     local frame = CreateFrame("Frame", "GuildManagerMemberFrame", UIParent, template)
     self._frame = frame
 
-    frame:SetSize(425, 574)
+    frame:SetSize(425, 604)
     frame:SetFrameStrata("DIALOG")
     frame:SetToplevel(true)
     frame:SetClampedToScreen(true)
@@ -509,10 +518,41 @@ function MemberView:createUI()
     end
 
     -- =========================================================================
+    -- BARRA DE ABAS DO PERFIL: PERFIL | RECOMPENSAS (REWARDS)
+    -- =========================================================================
+    local tabBar = CreateFrame("Frame", nil, frame)
+    tabBar:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -60)
+    tabBar:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -60)
+    tabBar:SetHeight(26)
+
+    local tabProfileBtn = CreateFrame("Button", nil, tabBar, template)
+    tabProfileBtn:SetSize(196, 24)
+    tabProfileBtn:SetPoint("LEFT", tabBar, "LEFT", 0, 0)
+    if tabProfileBtn.SetBackdrop then tabProfileBtn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+    tabProfileBtn.text = tabProfileBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    tabProfileBtn.text:SetPoint("CENTER", tabProfileBtn, "CENTER", 0, 0)
+    tabProfileBtn:SetScript("OnClick", function()
+        self:switchTab("PROFILE")
+    end)
+    self._tabProfileBtn = tabProfileBtn
+
+    local tabRewardsBtn = CreateFrame("Button", nil, tabBar, template)
+    tabRewardsBtn:SetSize(196, 24)
+    tabRewardsBtn:SetPoint("RIGHT", tabBar, "RIGHT", 0, 0)
+    if tabRewardsBtn.SetBackdrop then tabRewardsBtn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+    tabRewardsBtn.text = tabRewardsBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    tabRewardsBtn.text:SetPoint("CENTER", tabRewardsBtn, "CENTER", 0, 0)
+    tabRewardsBtn:SetScript("OnClick", function()
+        self:switchTab("REWARDS")
+    end)
+    self._tabRewardsBtn = tabRewardsBtn
+
+    -- =========================================================================
     -- PAINEL INSET 1: DETALHES DO PERSONAGEM (Nativas Blizzard)
     -- =========================================================================
     local inset1 = CreateFrame("Frame", nil, frame, template)
-    inset1:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -64)
+    self._inset1 = inset1
+    inset1:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -90)
     inset1:SetPoint("RIGHT", frame, "RIGHT", -12, 0)
     inset1:SetHeight(244)
     if inset1.SetBackdrop then
@@ -746,6 +786,7 @@ function MemberView:createUI()
     -- PAINEL INSET 2: INFORMAÇÕES ADICIONAIS
     -- =========================================================================
     local inset2 = CreateFrame("Frame", nil, frame, template)
+    self._inset2 = inset2
     inset2:SetPoint("TOPLEFT", inset1, "BOTTOMLEFT", 0, -8)
     inset2:SetPoint("RIGHT", frame, "RIGHT", -12, 0)
     inset2:SetHeight(236)
@@ -1067,6 +1108,545 @@ function MemberView:createUI()
     roleBtn:SetScript("OnClick", function()
         self:toggleRoleDropdown()
     end)
+
+    -- Cria o painel da aba de Recompensas (Rewards) e aplica estado inicial das abas
+    self:createRewardsTabUI()
+    self:switchTab("PROFILE")
+end
+
+-- =========================================================================
+-- ABA DE RECOMPENSAS (REWARDS) NO PERFIL DO MEMBRO
+-- =========================================================================
+
+local REWARD_VISIBLE_ROWS = 11
+local REWARD_ROW_HEIGHT = 28
+
+local function formatRewardNum(n)
+    if RewardService and RewardService.formatNumber then
+        return RewardService.formatNumber(n)
+    end
+    local val = tonumber(n) or 0
+    if math.abs(val - math.floor(val)) < 0.001 then
+        return tostring(math.floor(val))
+    end
+    return string.format("%.2f", val)
+end
+
+--- Cria a interface da aba "Recompensas" separada da aba "Perfil".
+function MemberView:createRewardsTabUI()
+    if self._rewardsTabContainer or not self._frame then return end
+
+    local frame = self._frame
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+
+    local container = CreateFrame("Frame", nil, frame, template)
+    container:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -90)
+    container:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -12, 14)
+    if container.SetBackdrop then
+        container:SetBackdrop(CONTAINER_BACKDROP)
+        container:SetBackdropColor(PALETTE.INSET_BG[1], PALETTE.INSET_BG[2], PALETTE.INSET_BG[3], PALETTE.INSET_BG[4])
+        container:SetBackdropBorderColor(PALETTE.INSET_BORDER[1], PALETTE.INSET_BORDER[2], PALETTE.INSET_BORDER[3], PALETTE.INSET_BORDER[4])
+    end
+    container:Hide()
+    self._rewardsTabContainer = container
+
+    -- Aviso de compartilhamento (Main/Alts) e permissão
+    local infoBar = container:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    infoBar:SetPoint("TOPLEFT", container, "TOPLEFT", 10, -8)
+    infoBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", -10, -8)
+    infoBar:SetJustifyH("LEFT")
+    self._rewardsInfoBar = infoBar
+
+    -- Cartão Resumo com 3 Totalizadores: Somatório de Ganhos, Somatório de Despesas, Saldo
+    local summaryBar = CreateFrame("Frame", nil, container)
+    summaryBar:SetPoint("TOPLEFT", container, "TOPLEFT", 8, -26)
+    summaryBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", -8, -26)
+    summaryBar:SetHeight(48)
+
+    local function createSummaryBox(xOffset, width, borderR, borderG, borderB)
+        local box = CreateFrame("Frame", nil, summaryBar, template)
+        box:SetSize(width, 46)
+        box:SetPoint("TOPLEFT", summaryBar, "TOPLEFT", xOffset, 0)
+        if box.SetBackdrop then
+            box:SetBackdrop(SUB_CONTAINER_BACKDROP)
+            box:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.90)
+            box:SetBackdropBorderColor(borderR, borderG, borderB, 0.85)
+        end
+        local lbl = box:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        lbl:SetPoint("TOP", box, "TOP", 0, -6)
+        lbl:SetJustifyH("CENTER")
+        local val = box:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        val:SetPoint("BOTTOM", box, "BOTTOM", 0, 7)
+        val:SetJustifyH("CENTER")
+        box.label = lbl
+        box.value = val
+        return box
+    end
+
+    -- Largura útil de summaryBar = 401 - 16 = 385 => 3 caixas de 124 + 2 espaços de 6 = 384
+    self._rewGainSumBox = createSummaryBox(0, 124, 0.18, 0.80, 0.44)
+    self._rewExpSumBox = createSummaryBox(130, 124, 0.91, 0.30, 0.24)
+    self._rewBalSumBox = createSummaryBox(260, 125, 0.95, 0.72, 0.22)
+
+    -- Cabeçalho das colunas da tabela de Rewards do membro
+    local listHeader = CreateFrame("Frame", nil, container)
+    listHeader:SetPoint("TOPLEFT", summaryBar, "BOTTOMLEFT", 0, -8)
+    listHeader:SetPoint("TOPRIGHT", summaryBar, "BOTTOMRIGHT", -22, -8)
+    listHeader:SetHeight(20)
+
+    local hdrBg = listHeader:CreateTexture(nil, "BACKGROUND")
+    hdrBg:SetAllPoints(listHeader)
+    hdrBg:SetColorTexture(0.14, 0.09, 0.03, 0.90)
+
+    local hName = listHeader:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hName:SetPoint("LEFT", listHeader, "LEFT", 6, 0)
+    hName:SetWidth(182)
+    hName:SetJustifyH("LEFT")
+    self._rewColName = hName
+
+    local hMult = listHeader:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hMult:SetPoint("LEFT", hName, "RIGHT", 4, 0)
+    hMult:SetWidth(90)
+    hMult:SetJustifyH("CENTER")
+    self._rewColMult = hMult
+
+    local hTotal = listHeader:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hTotal:SetPoint("RIGHT", listHeader, "RIGHT", -6, 0)
+    hTotal:SetWidth(68)
+    hTotal:SetJustifyH("RIGHT")
+    self._rewColTotal = hTotal
+
+    -- ScrollBar da lista de Rewards do membro
+    local scrollBar = CreateFrame("Slider", "GM_MemberRewardsScrollBar", container, "UIPanelScrollBarTemplate")
+    scrollBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", -6, -120)
+    scrollBar:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -6, 48)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
+    scrollBar:SetScript("OnValueChanged", function(_, val)
+        local nextOff = math.floor(val + 0.5)
+        if nextOff ~= self._rewardOffset then
+            self._rewardOffset = nextOff
+            self:renderRewardRows()
+        end
+    end)
+
+    local upBtn = _G["GM_MemberRewardsScrollBarScrollUpButton"]
+    if upBtn then
+        upBtn:SetScript("OnClick", function()
+            scrollBar:SetValue(math.max(0, (self._rewardOffset or 0) - 1))
+        end)
+    end
+    local downBtn = _G["GM_MemberRewardsScrollBarScrollDownButton"]
+    if downBtn then
+        downBtn:SetScript("OnClick", function()
+            local _, maxVal = scrollBar:GetMinMaxValues()
+            scrollBar:SetValue(math.min(maxVal or 0, (self._rewardOffset or 0) + 1))
+        end)
+    end
+    self._rewardScrollBar = scrollBar
+
+    container:EnableMouseWheel(true)
+    container:SetScript("OnMouseWheel", function(_, delta)
+        local _, maxVal = scrollBar:GetMinMaxValues()
+        local target = math.max(0, math.min(maxVal or 0, (self._rewardOffset or 0) - delta))
+        scrollBar:SetValue(target)
+    end)
+
+    -- Pool fixo de linhas da lista de Rewards (zero frame leak)
+    self._rewardRows = {}
+    for i = 1, REWARD_VISIBLE_ROWS do
+        local row = CreateFrame("Frame", nil, container)
+        row:SetHeight(REWARD_ROW_HEIGHT - 2)
+        row:SetPoint("TOPLEFT", listHeader, "BOTTOMLEFT", 0, -4 - ((i - 1) * REWARD_ROW_HEIGHT))
+        row:SetPoint("TOPRIGHT", listHeader, "BOTTOMRIGHT", 0, -4 - ((i - 1) * REWARD_ROW_HEIGHT))
+        row:EnableMouse(true)
+
+        local bg = row:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints(row)
+        local baseColor = (i % 2 == 0) and { 0.075, 0.050, 0.022, 0.55 } or { 0.045, 0.030, 0.014, 0.45 }
+        bg:SetColorTexture(baseColor[1], baseColor[2], baseColor[3], baseColor[4])
+        row.bg = bg
+        row.baseColor = baseColor
+
+        -- Texto de cabeçalho de seção (usado em linhas do tipo SECTION)
+        local sectionTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        sectionTxt:SetPoint("LEFT", row, "LEFT", 6, 0)
+        sectionTxt:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+        sectionTxt:SetJustifyH("LEFT")
+        sectionTxt:Hide()
+        row.sectionTxt = sectionTxt
+
+        -- Nome do item
+        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        nameTxt:SetPoint("LEFT", row, "LEFT", 6, 0)
+        nameTxt:SetWidth(182)
+        nameTxt:SetJustifyH("LEFT")
+        if nameTxt.SetWordWrap then nameTxt:SetWordWrap(false) end
+        row.nameTxt = nameTxt
+
+        -- Controles editáveis de multiplicador (Líder / Oficiais): [-] [EditBox] [+]
+        local minusBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        minusBtn:SetSize(20, 20)
+        minusBtn:SetPoint("LEFT", nameTxt, "RIGHT", 6, 0)
+        minusBtn:SetText("-")
+        row.minusBtn = minusBtn
+
+        local multEB = CreateFrame("EditBox", nil, row, template)
+        multEB:SetSize(38, 20)
+        multEB:SetPoint("LEFT", minusBtn, "RIGHT", 3, 0)
+        multEB:SetFontObject("GameFontHighlightSmall")
+        multEB:SetAutoFocus(false)
+        multEB:SetJustifyH("CENTER")
+        multEB:SetMaxLetters(6)
+        if multEB.SetBackdrop then
+            multEB:SetBackdrop(SUB_CONTAINER_BACKDROP)
+            multEB:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.90)
+            multEB:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.85)
+        end
+        row.multEB = multEB
+
+        local plusBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        plusBtn:SetSize(20, 20)
+        plusBtn:SetPoint("LEFT", multEB, "RIGHT", 3, 0)
+        plusBtn:SetText("+")
+        row.plusBtn = plusBtn
+
+        -- Texto somente leitura do multiplicador (para membros comuns)
+        local multReadOnly = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        multReadOnly:SetPoint("LEFT", nameTxt, "RIGHT", 4, 0)
+        multReadOnly:SetWidth(90)
+        multReadOnly:SetJustifyH("CENTER")
+        multReadOnly:Hide()
+        row.multReadOnly = multReadOnly
+
+        -- Total da linha (valor * multiplicador)
+        local totalTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        totalTxt:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+        totalTxt:SetWidth(68)
+        totalTxt:SetJustifyH("RIGHT")
+        row.totalTxt = totalTxt
+
+        local function commitMultiplier(newMult)
+            if not self._rewardsCanEdit or not row.entry or not self._currentMember then return end
+            if _G.GM and _G.GM.rewardService and _G.GM.rewardService.setMemberRewardMultiplier then
+                _G.GM.rewardService:setMemberRewardMultiplier(self._currentMember, row.entry.id, newMult)
+                self:refreshRewardsTab()
+            end
+        end
+
+        minusBtn:SetScript("OnClick", function()
+            if not row.entry then return end
+            local cur = tonumber(row.entry.multiplier) or 0
+            commitMultiplier(math.max(0, cur - 1))
+        end)
+
+        plusBtn:SetScript("OnClick", function()
+            if not row.entry then return end
+            local cur = tonumber(row.entry.multiplier) or 0
+            commitMultiplier(cur + 1)
+        end)
+
+        multEB:SetScript("OnEnterPressed", function(eb)
+            eb:ClearFocus()
+        end)
+        multEB:SetScript("OnEscapePressed", function(eb)
+            if row.entry then
+                eb:SetText(formatRewardNum(row.entry.multiplier))
+            end
+            eb:ClearFocus()
+        end)
+        multEB:SetScript("OnEditFocusLost", function(eb)
+            if row.entry and not row._populating then
+                commitMultiplier(eb:GetText() or "0")
+            end
+        end)
+
+        row:SetScript("OnEnter", function(r)
+            if not r.entry then return end
+            r.bg:SetColorTexture(0.18, 0.12, 0.04, 0.78)
+            if GameTooltip then
+                local curL = (_G.GM and _G.GM.L) or _G.L or L
+                local isExp = (r.entry.type == RewardItem.TYPE_EXPENSE)
+                local hex = isExp and "|cffe74c3c" or "|cff2ecc71"
+                local sign = isExp and "-" or "+"
+                GameTooltip:SetOwner(r, "ANCHOR_TOP")
+                GameTooltip:AddLine(string.format("%s%s|r", hex, r.entry.name or ""))
+                GameTooltip:AddLine(string.format("%s %s%s%s|r   |   %s |cffffffffx%s|r",
+                    curL["REWARDS_UNIT_VALUE"] or "Valor unitário:",
+                    hex, sign, formatRewardNum(r.entry.value),
+                    curL["REWARDS_COL_MULT"] or "Mult.:",
+                    formatRewardNum(r.entry.multiplier)
+                ), 0.9, 0.9, 0.9)
+                if r.entry.description and r.entry.description ~= "" then
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine(r.entry.description, 0.9, 0.9, 0.9, true)
+                end
+                GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function(r)
+            if r.entry then
+                r.bg:SetColorTexture(r.baseColor[1], r.baseColor[2], r.baseColor[3], r.baseColor[4])
+            end
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+
+        row:Hide()
+        table.insert(self._rewardRows, row)
+    end
+
+    -- Texto de lista vazia
+    local emptyTxt = container:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    emptyTxt:SetPoint("CENTER", container, "CENTER", 0, -24)
+    emptyTxt:SetWidth(330)
+    emptyTxt:SetJustifyH("CENTER")
+    emptyTxt:Hide()
+    self._rewardsEmptyTxt = emptyTxt
+
+    -- Rodapé de permissão / atalho para configuração
+    local footerHint = container:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    footerHint:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", 10, 10)
+    footerHint:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -10, 10)
+    footerHint:SetJustifyH("CENTER")
+    self._rewardsFooterHint = footerHint
+end
+
+--- Alterna entre a aba de Perfil ("PROFILE") e a aba de Recompensas ("REWARDS").
+---@param tabId string @"PROFILE"|"REWARDS"
+function MemberView:switchTab(tabId)
+    local target = (tabId == "REWARDS") and "REWARDS" or "PROFILE"
+    self._activeTab = target
+
+    if target == "REWARDS" then
+        if self._inset1 then self._inset1:Hide() end
+        if self._inset2 then self._inset2:Hide() end
+        if self._recruiterPickerFrame then self._recruiterPickerFrame:Hide() end
+        if self._altManagerFrame then self._altManagerFrame:Hide() end
+        if self._roleDropdownFrame then self._roleDropdownFrame:Hide() end
+        if self._rewardsTabContainer then self._rewardsTabContainer:Show() end
+        self:refreshRewardsTab()
+    else
+        if self._rewardsTabContainer then self._rewardsTabContainer:Hide() end
+        if self._inset1 then self._inset1:Show() end
+        if self._inset2 then self._inset2:Show() end
+    end
+
+    self:updateTabButtonsVisual()
+end
+
+function MemberView:updateTabButtonsVisual()
+    local curL = (_G.GM and _G.GM.L) or _G.L or L
+    local isProfile = (self._activeTab ~= "REWARDS")
+
+    if self._tabProfileBtn then
+        local lbl = curL["MEMBER_TAB_PROFILE"] or "Perfil"
+        self._tabProfileBtn.text:SetText((isProfile and "|cffffd200" or "|cffaaaaaa") .. lbl .. "|r")
+        if self._tabProfileBtn.SetBackdropBorderColor then
+            if isProfile then
+                self._tabProfileBtn:SetBackdropBorderColor(PALETTE.FOCUS_BORDER[1], PALETTE.FOCUS_BORDER[2], PALETTE.FOCUS_BORDER[3], 1.0)
+                self._tabProfileBtn:SetBackdropColor(0.16, 0.11, 0.04, 0.95)
+            else
+                self._tabProfileBtn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
+                self._tabProfileBtn:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.75)
+            end
+        end
+    end
+
+    if self._tabRewardsBtn then
+        local lbl = curL["MEMBER_TAB_REWARDS"] or "Recompensas"
+        self._tabRewardsBtn.text:SetText(((not isProfile) and "|cffffd200" or "|cffaaaaaa") .. lbl .. "|r")
+        if self._tabRewardsBtn.SetBackdropBorderColor then
+            if not isProfile then
+                self._tabRewardsBtn:SetBackdropBorderColor(PALETTE.FOCUS_BORDER[1], PALETTE.FOCUS_BORDER[2], PALETTE.FOCUS_BORDER[3], 1.0)
+                self._tabRewardsBtn:SetBackdropColor(0.16, 0.11, 0.04, 0.95)
+            else
+                self._tabRewardsBtn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
+                self._tabRewardsBtn:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.75)
+            end
+        end
+    end
+end
+
+--- Recalcula e re-renderiza todos os Ganhos, Despesas, Multiplicadores e Somatórios do membro atual.
+function MemberView:refreshRewardsTab()
+    if not self._rewardsTabContainer then return end
+    local curL = (_G.GM and _G.GM.L) or _G.L or L
+    local rewardService = _G.GM and _G.GM.rewardService
+    local member = self._currentMember
+
+    local canEdit = (rewardService and rewardService.canManageRewards and rewardService:canManageRewards()) or false
+    self._rewardsCanEdit = canEdit
+
+    if self._rewColName then self._rewColName:SetText(curL["REWARDS_COL_NAME"] or "NOME") end
+    if self._rewColMult then self._rewColMult:SetText(curL["REWARDS_COL_MULT"] or "MULT.") end
+    if self._rewColTotal then self._rewColTotal:SetText(curL["REWARDS_COL_TOTAL"] or "TOTAL") end
+    if self._rewGainSumBox then self._rewGainSumBox.label:SetText(curL["REWARDS_SUM_GAINS"] or "Total Ganhos") end
+    if self._rewExpSumBox then self._rewExpSumBox.label:SetText(curL["REWARDS_SUM_EXPENSES"] or "Total Despesas") end
+    if self._rewBalSumBox then self._rewBalSumBox.label:SetText(curL["REWARDS_SUM_BALANCE"] or "Saldo") end
+
+    local summary = (rewardService and member) and rewardService:calculateMemberSummary(member) or {
+        gains = {},
+        expenses = {},
+        gainsTotal = 0,
+        expensesTotal = 0,
+        balance = 0,
+        familyCount = 1,
+        primaryMember = member,
+    }
+
+    if self._rewardsInfoBar then
+        if (summary.familyCount or 1) > 1 and summary.primaryMember then
+            local fmt = curL["REWARDS_SHARED_FAMILY_FMT"] or "|cff4aa0e0Compartilhado com Main: |cffffffff%s|r (%d personagens)|r"
+            self._rewardsInfoBar:SetText(string.format(fmt, summary.primaryMember:getName() or "", summary.familyCount))
+        elseif canEdit then
+            self._rewardsInfoBar:SetText("|cff2ecc71" .. (curL["REWARDS_PERM_MANAGE"] or "Líder / Oficial (Edição liberada)") .. "|r")
+        else
+            self._rewardsInfoBar:SetText("|cffff9900" .. (curL["REWARDS_PERM_READONLY"] or "Somente Leitura (Líder/Oficiais editam)") .. "|r")
+        end
+    end
+
+    if self._rewardsFooterHint then
+        if canEdit then
+            self._rewardsFooterHint:SetText(curL["REWARDS_MEMBER_FOOTER_EDIT"] or "Edite os multiplicadores acima. Alterações sincronizam com toda a guilda.")
+        else
+            self._rewardsFooterHint:SetText("|cffff9900" .. (curL["REWARDS_MEMBER_FOOTER_VIEW"] or "Apenas o Líder da Guilda e Oficiais podem alterar os multiplicadores.") .. "|r")
+        end
+    end
+
+    if self._rewGainSumBox then
+        local gt = summary.gainsTotal or 0
+        self._rewGainSumBox.value:SetText(gt > 0 and ("|cff2ecc71+" .. formatRewardNum(gt) .. "|r") or "|cff8888880|r")
+    end
+    if self._rewExpSumBox then
+        local et = summary.expensesTotal or 0
+        self._rewExpSumBox.value:SetText(et > 0 and ("|cffe74c3c-" .. formatRewardNum(et) .. "|r") or "|cff8888880|r")
+    end
+    if self._rewBalSumBox then
+        local bal = summary.balance or 0
+        local balColor = (bal > 0) and "|cff2ecc71+" or ((bal < 0) and "|cffe74c3c" or "|cffffd200")
+        self._rewBalSumBox.value:SetText(balColor .. formatRewardNum(bal) .. "|r")
+    end
+
+    -- Monta lista plana: seção Ganhos + itens de Ganho + seção Despesas + itens de Despesa
+    local flat = {}
+    if #summary.gains > 0 then
+        table.insert(flat, {
+            isSection = true,
+            isExpense = false,
+            title = string.format("|cff2ecc71%s (%d)|r", (curL["REWARDS_SECTION_GAINS"] or "GANHOS"):upper(), #summary.gains),
+        })
+        for _, entry in ipairs(summary.gains) do
+            table.insert(flat, { isSection = false, entry = entry })
+        end
+    end
+    if #summary.expenses > 0 then
+        table.insert(flat, {
+            isSection = true,
+            isExpense = true,
+            title = string.format("|cffe74c3c%s (%d)|r", (curL["REWARDS_SECTION_EXPENSES"] or "DESPESAS"):upper(), #summary.expenses),
+        })
+        for _, entry in ipairs(summary.expenses) do
+            table.insert(flat, { isSection = false, entry = entry })
+        end
+    end
+
+    self._rewardFlatList = flat
+    local maxOffset = math.max(0, #flat - REWARD_VISIBLE_ROWS)
+    if (self._rewardOffset or 0) > maxOffset then
+        self._rewardOffset = maxOffset
+    end
+    if self._rewardScrollBar then
+        self._rewardScrollBar:SetMinMaxValues(0, maxOffset)
+        self._rewardScrollBar:SetValue(self._rewardOffset or 0)
+    end
+
+    self:renderRewardRows()
+end
+
+--- Renderiza as linhas visíveis da aba de Recompensas do membro.
+function MemberView:renderRewardRows()
+    local curL = (_G.GM and _G.GM.L) or _G.L or L
+    local flat = self._rewardFlatList or {}
+    local canEdit = (self._rewardsCanEdit == true)
+
+    if #flat == 0 then
+        if self._rewardsEmptyTxt then
+            self._rewardsEmptyTxt:SetText(curL["REWARDS_MEMBER_EMPTY"] or "Nenhum Ganho ou Despesa configurado ainda. Cadastre itens na aba de Configuração de Rewards.")
+            self._rewardsEmptyTxt:Show()
+        end
+    else
+        if self._rewardsEmptyTxt then self._rewardsEmptyTxt:Hide() end
+    end
+
+    for i = 1, REWARD_VISIBLE_ROWS do
+        local row = self._rewardRows[i]
+        local item = flat[(self._rewardOffset or 0) + i]
+        if item then
+            if item.isSection then
+                row.entry = nil
+                if item.isExpense then
+                    row.bg:SetColorTexture(0.20, 0.05, 0.05, 0.65)
+                else
+                    row.bg:SetColorTexture(0.05, 0.16, 0.08, 0.65)
+                end
+                row.sectionTxt:SetText(item.title)
+                row.sectionTxt:Show()
+                row.nameTxt:Hide()
+                row.minusBtn:Hide()
+                row.multEB:Hide()
+                row.plusBtn:Hide()
+                row.multReadOnly:Hide()
+                row.totalTxt:Hide()
+            else
+                local entry = item.entry
+                row.entry = entry
+                row.bg:SetColorTexture(row.baseColor[1], row.baseColor[2], row.baseColor[3], row.baseColor[4])
+                row.sectionTxt:Hide()
+
+                local isExp = (entry.type == RewardItem.TYPE_EXPENSE)
+                local colorHex = isExp and "|cffe74c3c" or "|cff2ecc71"
+                local sign = isExp and "-" or "+"
+                row.nameTxt:SetText(string.format("%s |cff888888(%s%s)|r", entry.name or "", sign, formatRewardNum(entry.value)))
+                row.nameTxt:Show()
+
+                if canEdit then
+                    row._populating = true
+                    row.multEB:SetText(formatRewardNum(entry.multiplier))
+                    row._populating = false
+                    row.minusBtn:Enable()
+                    row.plusBtn:Enable()
+                    row.multEB:EnableMouse(true)
+                    row.minusBtn:Show()
+                    row.multEB:Show()
+                    row.plusBtn:Show()
+                    row.multReadOnly:Hide()
+                else
+                    row.multEB:ClearFocus()
+                    row.multEB:EnableMouse(false)
+                    row.minusBtn:Disable()
+                    row.plusBtn:Disable()
+                    row.minusBtn:Hide()
+                    row.multEB:Hide()
+                    row.plusBtn:Hide()
+                    row.multReadOnly:SetText("|cffffffffx" .. formatRewardNum(entry.multiplier) .. "|r")
+                    row.multReadOnly:Show()
+                end
+
+                if (entry.total or 0) > 0 then
+                    row.totalTxt:SetText(string.format("%s%s%s|r", colorHex, sign, formatRewardNum(entry.total)))
+                else
+                    row.totalTxt:SetText("|cff6666660|r")
+                end
+                row.totalTxt:Show()
+            end
+            row:Show()
+        else
+            row.entry = nil
+            row:Hide()
+        end
+    end
 end
 
 --- Salva as alterações feitas nos campos customizados da View de forma automática.
@@ -1265,6 +1845,10 @@ function MemberView:updateLocale()
     if self._recruiterLabel then self._recruiterLabel:SetText("|cffffd200" .. L["MEMBER_RECRUITER"] .. "|r") end
     if self._roleLabel then self._roleLabel:SetText("|cffffd200" .. getRoleLabel() .. "|r") end
     self:updateRoleButtonVisual(self._selectedRole)
+    self:updateTabButtonsVisual()
+    if self._activeTab == "REWARDS" then
+        self:refreshRewardsTab()
+    end
 
     if self._pickerTitle then self._pickerTitle:SetText(L["MEMBER_PICKER_TITLE"]) end
     if self._pickerSearchEB and self._pickerSearchEB.hint then
@@ -1527,6 +2111,10 @@ function MemberView:showMember(member, isLocked)
     end
 
     self:anchorToGuildFrame()
+    if self._activeTab == "REWARDS" then
+        self._rewardOffset = 0
+        self:refreshRewardsTab()
+    end
     self._frame:Show()
 end
 

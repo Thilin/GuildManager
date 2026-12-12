@@ -83,6 +83,16 @@ function Member:new(data)
     instance._customDataTimestamp = tonumber(data.customDataTimestamp) or 0
     instance._professions = data.professions or {}
     instance._professionsTimestamp = tonumber(data.professionsTimestamp) or 0
+    instance._rewards = {}
+    if type(data.rewards) == "table" then
+        for rId, mult in pairs(data.rewards) do
+            local n = tonumber(mult)
+            if rId ~= nil and n and n > 0 then
+                instance._rewards[tostring(rId)] = n
+            end
+        end
+    end
+    instance._rewardsTimestamp = tonumber(data.rewardsTimestamp) or 0
 
     return instance
 end
@@ -415,6 +425,8 @@ function Member:serialize()
         customDataTimestamp = self._customDataTimestamp or 0,
         professions = self._professions or {},
         professionsTimestamp = self._professionsTimestamp or 0,
+        rewards = self._rewards or {},
+        rewardsTimestamp = self._rewardsTimestamp or 0,
     }
 end
 
@@ -925,5 +937,68 @@ function Member:getCanonicalRecipeIds(profKey)
 
     table.sort(result)
     return result
+end
+
+--- Retorna o mapa de multiplicadores de Rewards deste membro (rewardId -> multiplicador).
+---@return table<string, number>
+function Member:getRewards()
+    if type(self._rewards) ~= "table" then
+        self._rewards = {}
+    end
+    return self._rewards
+end
+
+--- Define o mapa completo de multiplicadores de Rewards (clona e sanitiza valores > 0).
+---@param rewardsMap table<string, number>|nil
+function Member:setRewards(rewardsMap)
+    local clean = {}
+    if type(rewardsMap) == "table" then
+        for rId, mult in pairs(rewardsMap) do
+            local n = tonumber(mult)
+            if rId ~= nil and n and n > 0 then
+                clean[tostring(rId)] = n
+            end
+        end
+    end
+    self._rewards = clean
+end
+
+--- Retorna o multiplicador de um item de Reward específico (padrão 0).
+---@param rewardId string
+---@return number
+function Member:getRewardMultiplier(rewardId)
+    if not rewardId or rewardId == "" or type(self._rewards) ~= "table" then
+        return 0
+    end
+    return tonumber(self._rewards[tostring(rewardId)]) or 0
+end
+
+--- Define o multiplicador de um item de Reward específico (remove a chave se <= 0).
+---@param rewardId string
+---@param mult number
+function Member:setRewardMultiplier(rewardId, mult)
+    if not rewardId or rewardId == "" then return end
+    if type(self._rewards) ~= "table" then
+        self._rewards = {}
+    end
+    local n = tonumber(mult) or 0
+    local key = tostring(rewardId)
+    if n > 0 then
+        self._rewards[key] = n
+    else
+        self._rewards[key] = nil
+    end
+end
+
+--- Retorna o timestamp da última atualização de Rewards deste membro.
+---@return number
+function Member:getRewardsTimestamp()
+    return self._rewardsTimestamp or 0
+end
+
+--- Define o timestamp da última atualização de Rewards deste membro.
+---@param ts number
+function Member:setRewardsTimestamp(ts)
+    self._rewardsTimestamp = tonumber(ts) or 0
 end
 

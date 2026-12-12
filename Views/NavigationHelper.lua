@@ -144,6 +144,21 @@ local NAV_TABS = {
         end,
     },
     {
+        id = "rewards",
+        name = "Rewards",
+        icon = "Interface\\Icons\\INV_Misc_Coin_02",
+        texCoord = { 0.08, 0.92, 0.08, 0.92 },
+        tooltipKey = "TAB_REWARDS_TOOLTIP",
+        tooltipDescKey = "TAB_REWARDS_TOOLTIP_DESC",
+        fallbackTitle = "Configuração de Rewards",
+        fallbackDesc = "Cadastre Ganhos e Despesas compartilhados com os membros da guilda.",
+        getController = function() return (_G.GM and _G.GM.rewardController) or _G.rewardController end,
+        getViewFrame = function()
+            local v = (_G.GM and _G.GM.rewardView) or _G.rewardView
+            return (v and v.getFrame and v:getFrame()) or (v and v._frame)
+        end,
+    },
+    {
         id = "settings",
         name = "Settings",
         icon = "Interface\\Icons\\Trade_Engineering",
@@ -189,17 +204,21 @@ end
 ---@return table @Lista de botões criados
 function _G.GM.createNavigationSideTabs(parentFrame, activeTabId, viewInstance)
     if not parentFrame then return {} end
+    if parentFrame._gmSideTabs then
+        if parentFrame._gmSideTabs.refresh then
+            parentFrame._gmSideTabs.refresh()
+        end
+        return parentFrame._gmSideTabs
+    end
     local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local createdTabs = {}
-
-    local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
 
     for i, tabDef in ipairs(NAV_TABS) do
         local isActive = (tabDef.id == activeTabId)
         local btn = CreateFrame("Button", nil, parentFrame, template)
         btn:SetSize(36, 36)
         btn.tabId = tabDef.id
-        btn.requiresOfficer = (tabDef.id == "logs")
+        btn.requiresOfficer = (tabDef.id == "logs" or tabDef.id == "rewards")
 
         if btn.SetBackdrop then
             btn:SetBackdrop(SIDE_TAB_BACKDROP)
@@ -251,12 +270,13 @@ function _G.GM.createNavigationSideTabs(parentFrame, activeTabId, viewInstance)
                 b:SetBackdropColor(0.08, 0.05, 0.02, 0.95)
                 icon:SetVertexColor(1.0, 1.0, 1.0)
             end
-            local title = curL[tabDef.tooltipKey] or tabDef.fallbackTitle
-            local desc = curL[tabDef.tooltipDescKey] or tabDef.fallbackDesc
+            local liveL = (_G.GM and _G.GM.L) or _G.L or {}
+            local title = liveL[tabDef.tooltipKey] or tabDef.fallbackTitle
+            local desc = liveL[tabDef.tooltipDescKey] or tabDef.fallbackDesc
             GameTooltip:SetOwner(b, "ANCHOR_RIGHT")
             GameTooltip:AddLine("|cffffd200" .. title .. "|r")
             if isActive then
-                GameTooltip:AddLine("|cff888888" .. (curL["TAB_CURRENT"] or "Aba atual") .. "|r", 0.7, 0.7, 0.7)
+                GameTooltip:AddLine("|cff888888" .. (liveL["TAB_CURRENT"] or "Aba atual") .. "|r", 0.7, 0.7, 0.7)
             end
             GameTooltip:AddLine(desc, 1, 1, 1, true)
             GameTooltip:Show()
@@ -322,5 +342,6 @@ function _G.GM.createNavigationSideTabs(parentFrame, activeTabId, viewInstance)
         parentFrame:HookScript("OnShow", refreshSideTabsLayout)
     end
 
+    parentFrame._gmSideTabs = createdTabs
     return createdTabs
 end

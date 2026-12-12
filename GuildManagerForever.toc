@@ -18,6 +18,7 @@ Models/LFGCard.lua
 Models/Event.lua
 Models/Settings.lua
 Models/CraftOrder.lua
+Models/RewardItem.lua
 
 Repositories/MemberRepository.lua
 Repositories/LogRepository.lua
@@ -26,6 +27,7 @@ Repositories/LFGRepository.lua
 Repositories/EventRepository.lua
 Repositories/ProfessionRepository.lua
 Repositories/CraftOrderRepository.lua
+Repositories/RewardRepository.lua
 
 Services/LogService.lua
 Services/MemberService.lua
@@ -36,6 +38,7 @@ Services/SettingsService.lua
 Services/LocationService.lua
 Services/SyncService.lua
 Services/ProfessionService.lua
+Services/RewardService.lua
 
 Views/NavigationHelper.lua
 Views/MemberView.lua
@@ -51,6 +54,7 @@ Views/ChatMentionView.lua
 Views/IntroView.lua
 Views/SyncConflictView.lua
 Views/ChangelogView.lua
+Views/RewardView.lua
 
 Controllers/MemberController.lua
 Controllers/LogController.lua
@@ -62,5 +66,6 @@ Controllers/WorldMapController.lua
 Controllers/ChatMentionController.lua
 Controllers/ProfessionController.lua
 Controllers/IntroController.lua
+Controllers/RewardController.lua
 
 Core.lua
