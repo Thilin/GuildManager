@@ -1914,22 +1914,18 @@ function MemberView:showMember(member, isLocked)
     -- Se o membro exibido for o jogador local, garante scan imediato das perícias (coleta e fabricação)
     local isLocalPlayer = false
     local myGUID = UnitGUID and UnitGUID("player")
-    if myGUID and member and member.getGuid and member:getGuid() == myGUID then
-        isLocalPlayer = true
+    local memberGUID = member and member.getGuid and member:getGuid()
+    if myGUID and myGUID ~= "" and memberGUID and memberGUID ~= "" then
+        isLocalPlayer = (memberGUID == myGUID)
     else
-        local pName = UnitName and UnitName("player")
-        if pName and member and member.getName then
+        local pName = (_G.GM and _G.GM.memberService and _G.GM.memberService.resolvePlayerFullName and _G.GM.memberService:resolvePlayerFullName())
+            or (UnitName and UnitName("player"))
+        if pName and pName ~= "" and member and member.getName then
             local mName = member:getName() or ""
             local cleanM = (mName:match("^[^-]+") or mName):lower():gsub("%s+", "")
             local cleanP = (pName:match("^[^-]+") or pName):lower():gsub("%s+", "")
-            if cleanM == cleanP then
+            if cleanM ~= "" and cleanM == cleanP then
                 isLocalPlayer = true
-            else
-                local firstM = (mName:match("^(%S+)") or mName):lower()
-                local firstP = (pName:match("^(%S+)") or pName):lower()
-                if firstM == firstP then
-                    isLocalPlayer = true
-                end
             end
         end
     end
