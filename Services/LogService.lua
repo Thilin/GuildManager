@@ -1069,7 +1069,7 @@ function LogService:cleanInvalidInviteJoinedLogs(memberService)
         return 0
     end
 
-    local isRosterInit = (_G.GM_DB and _G.GM_DB.rosterInitialized)
+    local isRosterInit = (mService._repository and mService._repository._db and mService._repository._db.rosterInitialized == true) or false
     if not isRosterInit and mService._repository and mService._repository:count() == 0 then
         return 0
     end

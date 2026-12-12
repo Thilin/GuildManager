@@ -146,8 +146,8 @@ function GuildRosterService:scanRoster(force)
             self._guildLeaderCacheTime = now
         end
         self._memberService:reconcileGuildMembers(activeRosterNames, activeRosterGuids)
-        if _G.GM_DB then
-            _G.GM_DB.rosterInitialized = true
+        if self._memberService and self._memberService._repository and self._memberService._repository._db then
+            self._memberService._repository._db.rosterInitialized = true
         end
         if _G.GM and _G.GM.database and _G.GM.database.migrateLegacyCustomData and self._memberService and self._memberService._repository then
             local db = self._memberService._repository._db

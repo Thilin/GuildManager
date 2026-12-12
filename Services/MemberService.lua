@@ -640,7 +640,7 @@ function MemberService:processRosterMember(rosterData)
         end
 
         -- Detecta alterações na Nota Pública e Nota de Oficial (Blizzard)
-        local isRosterInit = (_G.GM_DB and _G.GM_DB.rosterInitialized) or (self._repository and self._repository._db and self._repository._db.rosterInitialized)
+        local isRosterInit = (self._repository and self._repository._db and self._repository._db.rosterInitialized == true) or false
         if isRosterInit and self._logService then
             local oldPublicNote = member:getPublicNote() or ""
             local newPublicNote = rosterData.publicNote or ""
@@ -743,8 +743,8 @@ function MemberService:processRosterMember(rosterData)
         rosterData.isInGuild = true
         self:recordRecentJoin(rosterData.name)
 
-        local isExistingDb = (_G.GM_DB and _G.GM_DB.rosterInitialized) or (self._repository and self._repository._db and self._repository._db.rosterInitialized)
-        local isRecruit = (isExistingDb or self._repository:count() > 0)
+        local isExistingDb = (self._repository and self._repository._db and self._repository._db.rosterInitialized == true) or false
+        local isRecruit = isExistingDb
         if isRecruit then
             -- Quando um membro é recrutado, os dados de nota de oficial e pública já começam com o valor vazio!
             rosterData.publicNote = ""
