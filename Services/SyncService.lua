@@ -168,6 +168,7 @@ function SyncService:new(memberService, locationService, settingsService, guildR
 
     -- Registro de conflitos de Role já decididos pelo Líder para evitar reabrir pacotes em trânsito: [key] = timestamp
     instance._resolvedLeaderRoleConflicts = {}
+    instance._deferredLeaderConflicts = {}
 
     instance._myPlayerName = nil
     instance._myFullName = nil
@@ -204,6 +205,50 @@ function SyncService:setSyncConflictView(view)
         view:setOnActionCallback(function(conflict, action)
             self:onLeaderResolveConflict(conflict, action)
         end)
+    end
+    self:flushDeferredLeaderConflicts()
+end
+
+--- Enfileira um conflito para decisão do Líder: exibe imediatamente fora de combate ou
+--- guarda em memória para exibição após PLAYER_REGEN_ENABLED (nunca concatena campos em combate).
+---@param conflict table
+function SyncService:enqueueLeaderConflict(conflict)
+    if type(conflict) ~= "table" then return end
+    local inCombat = (InCombatLockdown and InCombatLockdown()) or false
+    if not inCombat and self._syncConflictView and self._syncConflictView.enqueueConflict then
+        self._syncConflictView:enqueueConflict(conflict)
+        return
+    end
+
+    self._deferredLeaderConflicts = self._deferredLeaderConflicts or {}
+    local mLower = tostring(conflict.memberName or ""):lower()
+    local fKey = tostring(conflict.fieldKey or "")
+    for _, queued in ipairs(self._deferredLeaderConflicts) do
+        if tostring(queued.memberName or ""):lower() == mLower and tostring(queued.fieldKey or "") == fKey then
+            queued.oldValue = conflict.oldValue
+            queued.newValue = conflict.newValue
+            queued.rawNewValue = conflict.rawNewValue
+            queued.sender = conflict.sender
+            queued.timestamp = conflict.timestamp
+            queued.member = conflict.member
+            return
+        end
+    end
+    if #self._deferredLeaderConflicts < 50 then
+        table.insert(self._deferredLeaderConflicts, conflict)
+    end
+end
+
+--- Entrega ao SyncConflictView quaisquer conflitos acumulados enquanto o Líder estava em combate.
+function SyncService:flushDeferredLeaderConflicts()
+    if InCombatLockdown and InCombatLockdown() then return end
+    if not self._syncConflictView or not self._syncConflictView.enqueueConflict then return end
+    if not self._deferredLeaderConflicts or #self._deferredLeaderConflicts == 0 then return end
+
+    local pending = self._deferredLeaderConflicts
+    self._deferredLeaderConflicts = {}
+    for _, conflict in ipairs(pending) do
+        self._syncConflictView:enqueueConflict(conflict)
     end
 end
 
@@ -1176,11 +1221,13 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         local isLocalLeader = (IsGuildLeader and IsGuildLeader() == true) or false
         local senderIsLeader = self:isSenderGuildLeader(senderClean)
 
-        -- Verifica se o pacote traz uma atualização de Role para o Líder da Guilda confirmar
+        -- Verifica se o pacote traz um conflito de Role contra um valor já definido no banco do Líder
         local currentLocalRole = (member and member.getRole and member:getRole()) or ""
+        local roleUpper = tostring(role or ""):upper()
+        local currentLocalRoleUpper = tostring(currentLocalRole or ""):upper()
         local hasIncomingRoleChangeForLeader = false
-        if isLocalLeader and role ~= "" and role ~= currentLocalRole then
-            local conflictKey = mClean:lower() .. "~" .. role:upper()
+        if isLocalLeader and roleUpper ~= "" and currentLocalRoleUpper ~= "" and roleUpper ~= currentLocalRoleUpper then
+            local conflictKey = mClean:lower() .. "~" .. roleUpper
             local lastResolvedTs = self._resolvedLeaderRoleConflicts and self._resolvedLeaderRoleConflicts[conflictKey]
             if not lastResolvedTs or timestamp > lastResolvedTs then
                 hasIncomingRoleChangeForLeader = true
@@ -1228,56 +1275,74 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         local appliedTimestamp = (timestamp > 0) and timestamp or getCurrentTimestamp()
 
         -- Regra 4: Proteção do Banco de Dados do Líder da Guilda
-        -- Em nenhuma hipótese as informações Syncada devem substituir diretamente as informações
-        -- registradas no banco de dados do líder da guilda. Se conflitarem, exibe diálogo para decisão.
-        -- No caso de Role/Função: toda vez que for atualizada e tiver alguma alteração, o Guild Líder precisa confirmar!
+        -- Em nenhuma hipótese as informações sincronizadas devem substituir diretamente as informações
+        -- registradas no banco de dados do líder da guilda. Se conflitarem, exibe diálogo para decisão
+        -- (ou enfileira em memória para exibição após PLAYER_REGEN_ENABLED caso esteja em combate).
         if isLocalLeader and member then
-            -- Verificação de Conflito em Aniversário
-            local currentBday = member:getBirthday() or ""
-            if currentBday ~= "" and birthday ~= "" and birthday ~= currentBday then
-                local inCombat = (InCombatLockdown and InCombatLockdown()) or false
-                if not inCombat and self._syncConflictView then
-                    local curL = (_G.GM and _G.GM.L) or _G.L or L
-                    self._syncConflictView:enqueueConflict({
+            local curL = (_G.GM and _G.GM.L) or _G.L or L
+
+            -- Verificação de Conflito em Função (Role)
+            local currentRole = (member.getRole and member:getRole()) or ""
+            local curRoleUpper = tostring(currentRole):upper()
+            local incRoleUpper = tostring(role or ""):upper()
+            if curRoleUpper ~= "" and incRoleUpper ~= "" and incRoleUpper ~= curRoleUpper then
+                local conflictKey = mClean:lower() .. "~" .. incRoleUpper
+                local lastResolvedTs = self._resolvedLeaderRoleConflicts and self._resolvedLeaderRoleConflicts[conflictKey]
+                if not lastResolvedTs or appliedTimestamp > lastResolvedTs then
+                    local function formatRoleDisp(rTok)
+                        if rTok == "TANK" then return curL["ROLE_TANK"] or "Tank" end
+                        if rTok == "HEALER" then return curL["ROLE_HEALER"] or "Healer" end
+                        if rTok == "DPS" then return curL["ROLE_DPS"] or "DPS" end
+                        return rTok
+                    end
+                    self:enqueueLeaderConflict({
                         memberName = mClean,
                         sender = senderClean,
-                        fieldKey = "birthday",
-                        fieldName = curL["SYNC_CONFLICT_FIELD_BDAY"] or "Data de Aniversário",
-                        oldValue = currentBday,
-                        newValue = birthday,
+                        fieldKey = "role",
+                        fieldName = curL["SYNC_CONFLICT_FIELD_ROLE"] or "Função (Role)",
+                        oldValue = formatRoleDisp(curRoleUpper),
+                        newValue = formatRoleDisp(incRoleUpper),
+                        rawNewValue = incRoleUpper,
                         timestamp = appliedTimestamp,
                         member = member,
                     })
-                    -- Mantém o valor atual inalterado até a decisão do Líder
-                    birthday = currentBday
-                else
-                    -- Não foi possível perguntar: apenas concatena a informação
-                    birthday = currentBday .. " | " .. birthday
                 end
+                -- Mantém o valor local do Líder inalterado até decisão (e protege contra reenvios antigos)
+                role = currentRole
+            end
+
+            -- Verificação de Conflito em Aniversário
+            local currentBday = member:getBirthday() or ""
+            if currentBday ~= "" and birthday ~= "" and birthday ~= currentBday then
+                self:enqueueLeaderConflict({
+                    memberName = mClean,
+                    sender = senderClean,
+                    fieldKey = "birthday",
+                    fieldName = curL["SYNC_CONFLICT_FIELD_BDAY"] or "Data de Aniversário",
+                    oldValue = currentBday,
+                    newValue = birthday,
+                    timestamp = appliedTimestamp,
+                    member = member,
+                })
+                -- Mantém o valor atual inalterado até a decisão do Líder (nunca concatena em combate)
+                birthday = currentBday
             end
 
             -- Verificação de Conflito em Recrutador
             local currentRec = member:getRecruiter() or ""
             if currentRec ~= "" and recruiter ~= "" and recruiter ~= currentRec then
-                local inCombat = (InCombatLockdown and InCombatLockdown()) or false
-                if not inCombat and self._syncConflictView then
-                    local curL = (_G.GM and _G.GM.L) or _G.L or L
-                    self._syncConflictView:enqueueConflict({
-                        memberName = mClean,
-                        sender = senderClean,
-                        fieldKey = "recruiter",
-                        fieldName = curL["SYNC_CONFLICT_FIELD_REC"] or "Recrutador",
-                        oldValue = currentRec,
-                        newValue = recruiter,
-                        timestamp = appliedTimestamp,
-                        member = member,
-                    })
-                    -- Mantém o valor atual inalterado até a decisão do Líder
-                    recruiter = currentRec
-                else
-                    -- Não foi possível perguntar: apenas concatena a informação
-                    recruiter = currentRec .. " | " .. recruiter
-                end
+                self:enqueueLeaderConflict({
+                    memberName = mClean,
+                    sender = senderClean,
+                    fieldKey = "recruiter",
+                    fieldName = curL["SYNC_CONFLICT_FIELD_REC"] or "Recrutador",
+                    oldValue = currentRec,
+                    newValue = recruiter,
+                    timestamp = appliedTimestamp,
+                    member = member,
+                })
+                -- Mantém o valor atual inalterado até a decisão do Líder (nunca concatena em combate)
+                recruiter = currentRec
             end
         end
 
@@ -3619,6 +3684,7 @@ function SyncService:initHooks()
     frame:RegisterEvent("CHAT_MSG_ADDON")
     frame:RegisterEvent("PLAYER_GUILD_UPDATE")
     frame:RegisterEvent("GROUP_ROSTER_UPDATE")
+    frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
     local function setupSession()
         if self._sessionInitialized then return end
@@ -3720,6 +3786,8 @@ function SyncService:initHooks()
             self:onAddonMessage(prefix, msg, ch, sender)
         elseif event == "GROUP_ROSTER_UPDATE" then
             self:onGroupRosterUpdate()
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            self:flushDeferredLeaderConflicts()
         end
     end)
 
