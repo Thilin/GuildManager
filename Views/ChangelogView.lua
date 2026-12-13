@@ -49,6 +49,72 @@ end
 
 --- Dados do Changelog por versão do addon (com suporte multilíngue ptBR e enUS).
 local CHANGELOG_DATA = {
+    ["1.3.2"] = {
+        ptBR = {
+            title = "Guild Manager Forever v1.3.2",
+            date = "12/12/2026",
+            dateFmt = "Data da atualização: %s",
+            sections = {
+                {
+                    category = "NOTIFICAÇÕES DE GRUPOS & LFG",
+                    color = "|cffff9900",
+                    items = {
+                        "Agora todos os membros online com o addon recebem notificação completa sempre que um novo Grupo ou Card de LFG é criado: banner clicável na tela, aviso destacado no chat, som suave e badge pulsante no minimapa.",
+                    }
+                },
+                {
+                    category = "REWARDS & ESTABILIDADE DE INTERFACE",
+                    color = "|cffffd200",
+                    items = {
+                        "Corrigido erro crítico de inicialização em SecureScrollTemplates.lua (SetVerticalScroll) nos scrollbars de Rewards no perfil do membro e na janela de Rewards.",
+                        "Corrigidos memory leaks nos caches de sincronização de Rewards, perda de Rewards ao consolidar chaves de guilda, duplo refresh em edições e proteção de foco nos EditBoxes de multiplicador.",
+                        "Otimizados cache em memória do catálogo de Rewards, envio de pontos apenas por Main no bulk sync e coalescing de atualizações na Dashboard.",
+                    }
+                },
+                {
+                    category = "CORREÇÕES CRÍTICAS DE SINCRONIZAÇÃO & LOGS",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Alguns bugs de sincronização e logs corrigidos.",
+                    }
+                }
+            },
+            disclaimerTitle = "AVISO",
+            disclaimer = "Obrigado por reportar bugs e ajudar a melhorar o Guild Manager Forever!\n\nQualquer bug report ou sugestão, você pode me encontrar no Discord: |cffffd200thillin_|r",
+        },
+        enUS = {
+            title = "Guild Manager Forever v1.3.2",
+            date = "12/12/2026",
+            dateFmt = "Update date: %s",
+            sections = {
+                {
+                    category = "GROUPS & LFG NOTIFICATIONS",
+                    color = "|cffff9900",
+                    items = {
+                        "All online guild members using the addon now receive full notifications whenever a new Group or LFG Card is created: clickable on-screen toast banner, chat alert, soft sound cue, and pulsing minimap badge.",
+                    }
+                },
+                {
+                    category = "REWARDS & UI STABILITY",
+                    color = "|cffffd200",
+                    items = {
+                        "Fixed critical startup Lua error in SecureScrollTemplates.lua (SetVerticalScroll) on Rewards scrollbars in MemberView and RewardView.",
+                        "Fixed memory leaks in Rewards sync caches, preserved Rewards during guild key consolidation, eliminated double refreshes, and guarded multiplier EditBox focus when scrolling.",
+                        "Added in-memory caching for the Rewards catalog, Mains-only bulk sync for member rewards, and coalesced Dashboard refreshes during P2P sync bursts.",
+                    }
+                },
+                {
+                    category = "CRITICAL SYNC & LOG FIXES",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Some Sync and log bugs fixed",
+                    }
+                }
+            },
+            disclaimerTitle = "NOTE",
+            disclaimer = "Thank you for reporting bugs and helping improve Guild Manager Forever!\n\nFor bug reports or suggestions, find me on Discord: |cffffd200thillin_|r",
+        }
+    },
     ["1.3.0"] = {
         ptBR = {
             title = "Guild Manager Forever v1.3.0",
@@ -463,9 +529,9 @@ local function getAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" or ver:find("@") then
-        ver = "1.3.0"
+        ver = "1.3.2"
     end
-    return ver:match("^%s*(.-)%s*$") or "1.3.0"
+    return ver:match("^%s*(.-)%s*$") or "1.3.2"
 end
 
 --- Construtor da View do Changelog.
@@ -660,9 +726,9 @@ end
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
-    local targetVersion = version or self._version or "1.3.0"
+    local targetVersion = version or self._version or "1.3.2"
     local locale = getCurrentLocale()
-    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
+    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
 
     -- Remove widgets antigos do scrollChild

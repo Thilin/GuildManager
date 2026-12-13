@@ -339,7 +339,7 @@ function SettingsService:getGuildStats()
         totalMembers = totalMembers,
         totalGroups = totalGroups,
         totalLogs = totalLogs,
-        version = (self._db and self._db.version) or "1.3.0",
+        version = (self._db and self._db.version) or "1.3.2",
     }
 end
 
