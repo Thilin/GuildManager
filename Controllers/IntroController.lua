@@ -48,6 +48,7 @@ function IntroController:new(introView, memberService, guildRosterService, setti
     instance._pendingRolePromptAfterTutorial = false
     instance._pendingRolePromptAfterCombat = false
     instance._waitingRosterForRolePrompt = false
+    instance._birthdayAppliedThisSession = false
 
     instance:setupCallbacks()
 
@@ -80,6 +81,7 @@ function IntroController:setupCallbacks()
         self._waitingRosterForRolePrompt = false
         self._pendingRolePromptAfterCombat = false
         self._pendingRolePromptAfterTutorial = false
+        self:maybeUnregisterRosterEvent()
     end)
 
     view:setOnOpenAuditCallback(function()
@@ -153,6 +155,50 @@ function IntroController:getLocalPlayerMember()
     return nil
 end
 
+--- Verifica se ainda é necessário manter GUILD_ROSTER_UPDATE registrado e desregistra assim que concluído.
+function IntroController:maybeUnregisterRosterEvent()
+    if not self._eventFrame then return end
+    local needsRole = (self._waitingRosterForRolePrompt == true) and (not self._rolePromptHandledThisSession)
+    local hasPersistedBday = (_G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "") and true or false
+    local needsBday = hasPersistedBday and (not self._birthdayAppliedThisSession)
+
+    if needsRole or needsBday then
+        self._eventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+    else
+        self._eventFrame:UnregisterEvent("GUILD_ROSTER_UPDATE")
+    end
+end
+
+--- Aplica o aniversário do jogador local usando resolução prioritária por GUID, timestamp monotônico (+1) e shouldSync = true.
+---@param bdayStr string
+---@param forceOverwrite boolean|nil
+---@return boolean @true se o membro local foi encontrado e o aniversário já está aplicado
+function IntroController:applyPlayerBirthday(bdayStr, forceOverwrite)
+    if not bdayStr or bdayStr == "" or not self._memberService then
+        self._birthdayAppliedThisSession = true
+        return true
+    end
+
+    local member = self:getLocalPlayerMember()
+    if not member then
+        self._birthdayAppliedThisSession = false
+        return false
+    end
+
+    local currentBday = member:getBirthday() or ""
+    if forceOverwrite or currentBday == "" then
+        if currentBday ~= bdayStr then
+            member:setBirthday(bdayStr)
+            local nextTs = math.max(getCurrentTimestamp(), (member:getCustomDataTimestamp() or 0) + 1)
+            member:setCustomDataTimestamp(nextTs)
+            self._memberService:saveMember(member, true)
+        end
+    end
+
+    self._birthdayAppliedThisSession = true
+    return true
+end
+
 --- Salva e sincroniza a Role escolhida pelo jogador no popup de login.
 ---@param role string @"TANK", "HEALER" ou "DPS"
 function IntroController:onRoleSelected(role)
@@ -203,6 +249,7 @@ function IntroController:onRoleSelected(role)
     end
     local fmt = curL["ROLE_PROMPT_SAVED_MSG"] or "Your role has been set to %s and synced with the guild!"
     print("|cff00ff00[GuildManager]|r " .. string.format(fmt, roleDisplay))
+    self:maybeUnregisterRosterEvent()
 end
 
 --- Verifica se o jogador atual na guilda está sem Role definida e exibe o popup de escolha.
@@ -244,6 +291,7 @@ function IntroController:checkAndPromptPlayerRole(forceShow)
         if not forceShow then
             -- Roster ainda não carregou do servidor; aguarda próximo GUILD_ROSTER_UPDATE
             self._waitingRosterForRolePrompt = true
+            self:maybeUnregisterRosterEvent()
             return
         end
     end
@@ -253,10 +301,12 @@ function IntroController:checkAndPromptPlayerRole(forceShow)
         self._rolePromptHandledThisSession = true
         self._waitingRosterForRolePrompt = false
         self._introView:hideRolePrompt()
+        self:maybeUnregisterRosterEvent()
         return
     end
 
     self._waitingRosterForRolePrompt = false
+    self:maybeUnregisterRosterEvent()
     local displayName = (member and member:getName() and member:getName() ~= "") and member:getName()
         or (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName())
         or (UnitName and UnitName("player")) or ""
@@ -283,16 +333,9 @@ function IntroController:onBirthdaySubmitted(bdayStr, isValid)
         end
     end
 
-    -- 2. Salva na entidade Member do jogador
-    local playerName = UnitName("player")
-    if playerName and self._memberService then
-        local member = self._memberService:getMember(playerName)
-        if member then
-            member:setBirthday(bdayStr)
-            member:setCustomDataTimestamp(getCurrentTimestamp())
-            self._memberService:saveMember(member)
-        end
-    end
+    -- 2. Salva na entidade Member do jogador local (por GUID, timestamp monotônico e shouldSync = true)
+    self:applyPlayerBirthday(bdayStr, true)
+    self:maybeUnregisterRosterEvent()
 
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local msg = string.format(curL["INTRO_STEP8_BDAY_SAVED"] or curL["INTRO_STEP5_BDAY_SAVED"] or "Birthday saved: %s", bdayStr)
@@ -355,17 +398,11 @@ function IntroController:checkGuildAndIntroStatus()
         self._introView:hideNoGuildDialog()
     end
 
-    -- Aplica aniversário persistido ao Member caso ainda não tenha sido gravado nele
+    -- Aplica aniversário persistido ao Member local (por GUID, timestamp monotônico e shouldSync = true)
     if _G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "" then
-        local playerName = UnitName("player")
-        if playerName and self._memberService then
-            local member = self._memberService:getMember(playerName)
-            if member and (member:getBirthday() or "") == "" then
-                member:setBirthday(_G.GM_DB.playerBirthday)
-                member:setCustomDataTimestamp(getCurrentTimestamp())
-                self._memberService:saveMember(member)
-            end
-        end
+        self:applyPlayerBirthday(_G.GM_DB.playerBirthday, false)
+    else
+        self._birthdayAppliedThisSession = true
     end
 
     -- Verifica se o jogador já viu/completou o tutorial alguma vez
@@ -383,6 +420,7 @@ function IntroController:checkGuildAndIntroStatus()
     else
         self:checkAndPromptPlayerRole(false)
     end
+    self:maybeUnregisterRosterEvent()
 end
 
 --- Exibe a apresentação/tutorial guiado a qualquer momento, mesmo que já concluído.
@@ -441,6 +479,7 @@ function IntroController:initHooks()
                 end
             elseif event == "PLAYER_GUILD_UPDATE" then
                 -- Disparado quando o jogador entra ou sai de uma guilda
+                self._birthdayAppliedThisSession = false
                 if C_Timer and C_Timer.After then
                     C_Timer.After(1.0, function()
                         self:checkGuildAndIntroStatus()
@@ -453,23 +492,23 @@ function IntroController:initHooks()
                     self._pendingRolePromptAfterCombat = false
                     self:checkAndPromptPlayerRole(false)
                 end
+                if not self._birthdayAppliedThisSession and _G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "" then
+                    self:applyPlayerBirthday(_G.GM_DB.playerBirthday, false)
+                    self:maybeUnregisterRosterEvent()
+                end
             elseif event == "GUILD_ROSTER_UPDATE" then
+                if InCombatLockdown and InCombatLockdown() then
+                    return
+                end
                 -- Se estava aguardando o roster inicial carregar para verificar a Role do jogador
                 if self._waitingRosterForRolePrompt and not self._rolePromptHandledThisSession then
                     self:checkAndPromptPlayerRole(false)
                 end
-                -- Sincroniza aniversário do jogador se foi persistido antes do primeiro scan do roster
-                if _G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "" then
-                    local playerName = UnitName("player")
-                    if playerName and self._memberService then
-                        local member = self._memberService:getMember(playerName)
-                        if member and (member:getBirthday() or "") == "" then
-                            member:setBirthday(_G.GM_DB.playerBirthday)
-                            member:setCustomDataTimestamp(getCurrentTimestamp())
-                            self._memberService:saveMember(member)
-                        end
-                    end
+                -- Sincroniza aniversário do jogador local (por GUID) se persistido antes do primeiro scan do roster
+                if not self._birthdayAppliedThisSession and _G.GM_DB and _G.GM_DB.playerBirthday and _G.GM_DB.playerBirthday ~= "" then
+                    self:applyPlayerBirthday(_G.GM_DB.playerBirthday, false)
                 end
+                self:maybeUnregisterRosterEvent()
             end
         end)
 

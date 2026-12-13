@@ -98,7 +98,7 @@ function AuditController:initHooks()
                 member:setCustomDataTimestamp(nextTs)
             end
 
-            self._memberService:saveMember(member)
+            self._memberService:saveMember(member, hasChanged)
             self:refreshAudit(true)
         end)
     end
