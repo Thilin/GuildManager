@@ -1360,20 +1360,32 @@ function MemberController:matchGuildKick(message)
             if targetPos and kickerPos then
                 if targetPos < kickerPos then
                     s = s:gsub("___GM_TARGET___", "(.-)"):gsub("___GM_KICKER___", "(.+)")
-                    local kicked, kicker = clean:match("^" .. s .. "$") or clean:match(s)
+                    local kicked, kicker = clean:match("^" .. s .. "$")
+                    if not kicked then
+                        kicked, kicker = clean:match(s)
+                    end
                     if not kicked then
                         local sNoDot = s:gsub("%%%.$", "")
-                        kicked, kicker = clean:match("^" .. sNoDot .. "$") or clean:match(sNoDot)
+                        kicked, kicker = clean:match("^" .. sNoDot .. "$")
+                        if not kicked then
+                            kicked, kicker = clean:match(sNoDot)
+                        end
                     end
                     if kicked and kicker and kicked ~= "" and kicker ~= "" then
                         return self:sanitizeCharacterName(kicked), self:sanitizeCharacterName(kicker)
                     end
                 else
                     s = s:gsub("___GM_KICKER___", "(.-)"):gsub("___GM_TARGET___", "(.+)")
-                    local kicker, kicked = clean:match("^" .. s .. "$") or clean:match(s)
+                    local kicker, kicked = clean:match("^" .. s .. "$")
+                    if not kicker then
+                        kicker, kicked = clean:match(s)
+                    end
                     if not kicker then
                         local sNoDot = s:gsub("%%%.$", "")
-                        kicker, kicked = clean:match("^" .. sNoDot .. "$") or clean:match(sNoDot)
+                        kicker, kicked = clean:match("^" .. sNoDot .. "$")
+                        if not kicker then
+                            kicker, kicked = clean:match(sNoDot)
+                        end
                     end
                     if kicked and kicker and kicked ~= "" and kicker ~= "" then
                         return self:sanitizeCharacterName(kicked), self:sanitizeCharacterName(kicker)
@@ -1506,23 +1518,33 @@ function MemberController:matchGuildPromote(message)
         local pRank = s:find("___GM_RANK___")
 
         if pPromoter and pPromoted and pRank then
-            s = s:gsub("___GM_PROMOTER___", "(.-)"):gsub("___GM_PROMOTED___", "(.-)"):gsub("___GM_RANK___", "(.+)")
+            local order = {
+                { pos = pPromoter, token = "___GM_PROMOTER___", key = "promoter" },
+                { pos = pPromoted, token = "___GM_PROMOTED___", key = "promoted" },
+                { pos = pRank,     token = "___GM_RANK___",     key = "rank" },
+            }
+            table.sort(order, function(a, b) return a.pos < b.pos end)
+            s = s:gsub(order[1].token, "(.-)"):gsub(order[2].token, "(.-)"):gsub(order[3].token, "(.+)")
             local v1, v2, v3 = clean:match("^" .. s .. "$")
-            if not v1 then v1, v2, v3 = clean:match(s) end
+            if not v1 then
+                v1, v2, v3 = clean:match(s)
+            end
             if not v1 then
                 local sNoDot = s:gsub("%%%.$", "")
-                v1, v2, v3 = clean:match("^" .. sNoDot .. "$") or clean:match(sNoDot)
+                v1, v2, v3 = clean:match("^" .. sNoDot .. "$")
+                if not v1 then
+                    v1, v2, v3 = clean:match(sNoDot)
+                end
             end
             if v1 and v2 and v3 and v1 ~= "" and v2 ~= "" and v3 ~= "" then
-                local promoter, promoted, rank
-                if pPromoter < pPromoted and pPromoted < pRank then
-                    promoter, promoted, rank = v1, v2, v3
-                elseif pPromoted < pPromoter and pPromoter < pRank then
-                    promoted, promoter, rank = v1, v2, v3
-                else
-                    promoter, promoted, rank = v1, v2, v3
-                end
-                rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+                local captured = {
+                    [order[1].key] = v1,
+                    [order[2].key] = v2,
+                    [order[3].key] = v3,
+                }
+                local promoter = captured.promoter
+                local promoted = captured.promoted
+                local rank = captured.rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
                 return self:sanitizeCharacterName(promoted), self:sanitizeCharacterName(promoter), rank
             end
         end
@@ -1606,23 +1628,33 @@ function MemberController:matchGuildDemote(message)
         local pRank = s:find("___GM_RANK___")
 
         if pDemoter and pDemoted and pRank then
-            s = s:gsub("___GM_DEMOTER___", "(.-)"):gsub("___GM_DEMOTED___", "(.-)"):gsub("___GM_RANK___", "(.+)")
+            local order = {
+                { pos = pDemoter, token = "___GM_DEMOTER___", key = "demoter" },
+                { pos = pDemoted, token = "___GM_DEMOTED___", key = "demoted" },
+                { pos = pRank,    token = "___GM_RANK___",    key = "rank" },
+            }
+            table.sort(order, function(a, b) return a.pos < b.pos end)
+            s = s:gsub(order[1].token, "(.-)"):gsub(order[2].token, "(.-)"):gsub(order[3].token, "(.+)")
             local v1, v2, v3 = clean:match("^" .. s .. "$")
-            if not v1 then v1, v2, v3 = clean:match(s) end
+            if not v1 then
+                v1, v2, v3 = clean:match(s)
+            end
             if not v1 then
                 local sNoDot = s:gsub("%%%.$", "")
-                v1, v2, v3 = clean:match("^" .. sNoDot .. "$") or clean:match(sNoDot)
+                v1, v2, v3 = clean:match("^" .. sNoDot .. "$")
+                if not v1 then
+                    v1, v2, v3 = clean:match(sNoDot)
+                end
             end
             if v1 and v2 and v3 and v1 ~= "" and v2 ~= "" and v3 ~= "" then
-                local demoter, demoted, rank
-                if pDemoter < pDemoted and pDemoted < pRank then
-                    demoter, demoted, rank = v1, v2, v3
-                elseif pDemoted < pDemoter and pDemoter < pRank then
-                    demoted, demoter, rank = v1, v2, v3
-                else
-                    demoter, demoted, rank = v1, v2, v3
-                end
-                rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+                local captured = {
+                    [order[1].key] = v1,
+                    [order[2].key] = v2,
+                    [order[3].key] = v3,
+                }
+                local demoter = captured.demoter
+                local demoted = captured.demoted
+                local rank = captured.rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
                 return self:sanitizeCharacterName(demoted), self:sanitizeCharacterName(demoter), rank
             end
         end
