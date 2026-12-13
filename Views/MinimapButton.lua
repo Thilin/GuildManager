@@ -544,19 +544,265 @@ function MinimapButton:pulseBubble(mode)
     self:pulseButton(mode)
 end
 
---- Notifica no botão do minimapa que um grupo ou card de LFG foi criado na guilda.
+local GROUP_TYPE_VISUALS = {
+    DUNGEON = { key = "GROUP_TYPE_DUNGEONS", pt = "Masmorras", en = "Dungeons", color = "|cff4a90e2", icon = "Interface\\Icons\\INV_Shield_04" },
+    RAID    = { key = "GROUP_TYPE_RAIDS",    pt = "Raides",    en = "Raids",    color = "|cffff8000", icon = "Interface\\Icons\\INV_Helmet_06" },
+    MISC    = { key = "GROUP_TYPE_MISC",     pt = "Diversos",  en = "Misc",     color = "|cff00ff88", icon = "Interface\\Icons\\INV_Misc_GroupLooking" },
+    FARM    = { key = "GROUP_TYPE_FARM",     pt = "Farm",      en = "Farm",     color = "|cffffff55", icon = "Interface\\Icons\\INV_Misc_Bag_08" },
+    QUESTS  = { key = "GROUP_TYPE_QUESTS",   pt = "Missões",   en = "Quests",   color = "|cff33ccff", icon = "Interface\\Icons\\INV_Misc_Book_07" },
+    PVP     = { key = "GROUP_TYPE_PVP",      pt = "PvP",       en = "PvP",      color = "|cffff4444", icon = "Interface\\Icons\\INV_BannerPVP_02" },
+}
+
+local function getGroupTypeVisual(rawType)
+    local curL = (_G.GM and _G.GM.L) or _G.L or {}
+    local isEn = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale() == "enUS")
+    local key = type(rawType) == "string" and rawType:upper() or "MISC"
+    local def = GROUP_TYPE_VISUALS[key] or GROUP_TYPE_VISUALS.MISC
+    local label = curL[def.key] or (isEn and def.en or def.pt)
+    return def.color .. label .. "|r", def.icon
+end
+
+local function truncateToastText(str, maxLen)
+    if type(str) ~= "string" then return "" end
+    local clean = str:gsub("[\r\n]+", " "):match("^%s*(.-)%s*$") or ""
+    if #clean <= maxLen then return clean end
+    local cut = maxLen
+    while cut > 0 do
+        local b = string.byte(clean, cut + 1)
+        if not b or b < 128 or b >= 192 then break end
+        cut = cut - 1
+    end
+    return clean:sub(1, cut) .. "..."
+end
+
+--- Cria (uma única vez) o banner flutuante reutilizável de notificação de Novo Grupo / LFG.
+function MinimapButton:ensureGroupToastFrame()
+    if self._groupToast then
+        return self._groupToast
+    end
+
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local toast = CreateFrame("Button", "GM_GroupLFGToastFrame", UIParent, template)
+    toast:SetSize(420, 76)
+    toast:SetPoint("TOP", UIParent, "TOP", 0, -105)
+    toast:SetFrameStrata("DIALOG")
+    toast:SetFrameLevel(180)
+    toast:SetClampedToScreen(true)
+    toast:EnableMouse(true)
+    toast:RegisterForClicks("LeftButtonUp")
+    toast:Hide()
+
+    if toast.SetBackdrop then
+        toast:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true,
+            tileSize = 32,
+            edgeSize = 16,
+            insets = { left = 4, right = 4, top = 4, bottom = 4 },
+        })
+        toast:SetBackdropColor(0.05, 0.035, 0.018, 0.96)
+        toast:SetBackdropBorderColor(0.20, 0.85, 0.42, 1.0)
+    end
+
+    local iconBorder = CreateFrame("Frame", nil, toast, template)
+    iconBorder:SetSize(44, 44)
+    iconBorder:SetPoint("LEFT", toast, "LEFT", 14, 0)
+    if iconBorder.SetBackdrop then
+        iconBorder:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            edgeSize = 10,
+            insets = { left = 2, right = 2, top = 2, bottom = 2 },
+        })
+        iconBorder:SetBackdropColor(0.02, 0.02, 0.02, 0.9)
+        iconBorder:SetBackdropBorderColor(0.85, 0.65, 0.22, 1.0)
+    end
+    local iconTex = iconBorder:CreateTexture(nil, "ARTWORK")
+    iconTex:SetPoint("TOPLEFT", iconBorder, "TOPLEFT", 3, -3)
+    iconTex:SetPoint("BOTTOMRIGHT", iconBorder, "BOTTOMRIGHT", -3, 3)
+    iconTex:SetTexture("Interface\\Icons\\INV_Misc_GroupNeedMore")
+    iconTex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    toast.iconTex = iconTex
+
+    local closeBtn = CreateFrame("Button", nil, toast, "UIPanelCloseButton")
+    closeBtn:SetSize(22, 22)
+    closeBtn:SetPoint("TOPRIGHT", toast, "TOPRIGHT", -3, -3)
+    closeBtn:SetScript("OnClick", function()
+        self:dismissCurrentToast()
+    end)
+
+    local headerText = toast:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    headerText:SetPoint("TOPLEFT", iconBorder, "TOPRIGHT", 10, 2)
+    headerText:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
+    headerText:SetJustifyH("LEFT")
+    if headerText.SetWordWrap then headerText:SetWordWrap(false) end
+    toast.headerText = headerText
+
+    local bodyText = toast:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    bodyText:SetPoint("TOPLEFT", headerText, "BOTTOMLEFT", 0, -4)
+    bodyText:SetPoint("RIGHT", toast, "RIGHT", -16, 0)
+    bodyText:SetJustifyH("LEFT")
+    if bodyText.SetWordWrap then bodyText:SetWordWrap(false) end
+    toast.bodyText = bodyText
+
+    local subText = toast:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    subText:SetPoint("TOPLEFT", bodyText, "BOTTOMLEFT", 0, -4)
+    subText:SetPoint("RIGHT", toast, "RIGHT", -16, 0)
+    subText:SetJustifyH("LEFT")
+    if subText.SetWordWrap then subText:SetWordWrap(false) end
+    toast.subText = subText
+
+    toast:SetScript("OnEnter", function(f)
+        f._hoverPaused = true
+        f:SetAlpha(1.0)
+    end)
+    toast:SetScript("OnLeave", function(f)
+        f._hoverPaused = false
+    end)
+    toast:SetScript("OnClick", function()
+        self._toastQueue = {}
+        self:dismissCurrentToast()
+        self:clearGroupNotifications()
+        if _G.GM and _G.GM.groupController and _G.GM.groupController.show then
+            _G.GM.groupController:show()
+        end
+    end)
+
+    self._groupToast = toast
+    self._toastQueue = self._toastQueue or {}
+    return toast
+end
+
+--- Fecha o banner atual e exibe o próximo da fila (se houver).
+function MinimapButton:dismissCurrentToast()
+    local toast = self._groupToast
+    if not toast then return end
+    toast:SetScript("OnUpdate", nil)
+    toast:Hide()
+    toast._active = false
+    if self._toastQueue and #self._toastQueue > 0 then
+        local nextItem = table.remove(self._toastQueue, 1)
+        self:displayGroupOrLFGToast(nextItem)
+    end
+end
+
+--- Renderiza e anima um banner flutuante clicável de Novo Grupo / LFG.
+---@param item table
+function MinimapButton:displayGroupOrLFGToast(item)
+    if type(item) ~= "table" then return end
+    local toast = self:ensureGroupToastFrame()
+    if toast._active then
+        self._toastQueue = self._toastQueue or {}
+        if #self._toastQueue < 10 then
+            table.insert(self._toastQueue, item)
+        end
+        return
+    end
+
+    local curL = (_G.GM and _G.GM.L) or _G.L or {}
+    local isLFG = (item.kind == "LFG")
+    local typeColored, typeIcon = getGroupTypeVisual(item.groupType)
+    local authorColored = getClassColor(item.creatorClass) .. (item.creator or "?") .. "|r"
+    if isLFG and tonumber(item.creatorLevel) and tonumber(item.creatorLevel) > 0 then
+        local lvlFmt = curL["LEVEL_ABBR_FMT"] or "(Lvl %d)"
+        authorColored = authorColored .. " |cffaaaaaa" .. string.format(lvlFmt, tonumber(item.creatorLevel)) .. "|r"
+    end
+
+    if toast.iconTex then
+        toast.iconTex:SetTexture(isLFG and "Interface\\Icons\\INV_Misc_GroupNeedMore" or typeIcon)
+    end
+    if toast.SetBackdropBorderColor then
+        if isLFG then
+            toast:SetBackdropBorderColor(0.20, 0.78, 1.00, 1.0)
+        else
+            toast:SetBackdropBorderColor(0.18, 0.85, 0.44, 1.0)
+        end
+    end
+
+    if isLFG then
+        local hdr = curL["GROUP_NOTIF_TOAST_LFG_TITLE"] or "NOVO PROCURANDO GRUPO (LFG)!"
+        toast.headerText:SetText("|cff33ccff" .. hdr .. "|r  " .. typeColored)
+        local bodyFmt = curL["GROUP_NOTIF_LOOKING_FMT"] or "%s está procurando %s"
+        local timePart = (item.timeStr and item.timeStr ~= "") and ("  |cffaaaaaa(" .. truncateToastText(item.timeStr, 22) .. ")|r") or ""
+        toast.bodyText:SetText(string.format(bodyFmt, authorColored, typeColored) .. timePart)
+    else
+        local hdr = curL["GROUP_NOTIF_TOAST_GROUP_TITLE"] or "NOVO GRUPO NA GUILDA!"
+        toast.headerText:SetText("|cff2ecc71" .. hdr .. "|r  " .. typeColored)
+        local byFmt = curL["GROUP_NOTIF_BY_FMT"] or "por %s"
+        local timePart = (item.timeStr and item.timeStr ~= "") and ("  |cffaaaaaa(" .. truncateToastText(item.timeStr, 20) .. ")|r") or ""
+        toast.bodyText:SetText(string.format("|cffffd200%s|r  %s%s",
+            truncateToastText(item.title or "Grupo", 30),
+            string.format(byFmt, authorColored),
+            timePart
+        ))
+    end
+
+    local hint = curL["GROUP_NOTIF_TOAST_HINT"] or "Clique para abrir Grupos & LFG"
+    if item.description and item.description ~= "" then
+        toast.subText:SetText("|cffcccccc" .. truncateToastText(item.description, 44) .. "|r  •  |cff2ecc71" .. hint .. "|r")
+    else
+        toast.subText:SetText("|cff2ecc71" .. hint .. "|r")
+    end
+
+    toast._active = true
+    toast._hoverPaused = false
+    toast:SetAlpha(0.0)
+    toast:Show()
+
+    local fadeIn = 0.25
+    local holdTime = 7.5
+    local fadeOut = 0.75
+    local elapsed = 0
+
+    toast:SetScript("OnUpdate", function(f, dt)
+        local step = dt or 0.016
+        if f._hoverPaused and elapsed >= fadeIn then
+            f:SetAlpha(1.0)
+            return
+        end
+        elapsed = elapsed + step
+        if elapsed < fadeIn then
+            f:SetAlpha(elapsed / fadeIn)
+        elseif elapsed < (fadeIn + holdTime) then
+            f:SetAlpha(1.0)
+        elseif elapsed < (fadeIn + holdTime + fadeOut) then
+            local rem = 1.0 - ((elapsed - fadeIn - holdTime) / fadeOut)
+            f:SetAlpha(math.max(0, rem))
+        else
+            self:dismissCurrentToast()
+        end
+    end)
+end
+
+--- Notifica todos os canais (badge/pulso no minimapa, banner toast clicável na tela, chat e som)
+--- que um novo grupo ou card de LFG foi criado na guilda.
 ---@param kind string @"GROUP" ou "LFG"
 ---@param title string|nil
 ---@param creator string|nil
-function MinimapButton:notifyGroupOrLFG(kind, title, creator)
+---@param extraInfo table|nil @{ groupType, timeStr, description, creatorClass, creatorLevel }
+function MinimapButton:notifyGroupOrLFG(kind, title, creator, extraInfo)
+    extraInfo = type(extraInfo) == "table" and extraInfo or {}
+    local normalizedKind = (kind == "LFG") and "LFG" or "GROUP"
+    local authorName = (creator and creator ~= "") and creator or "?"
+
+    -- Resolve classe do autor pelo MemberService caso não tenha vindo no pacote
+    local creatorClass = extraInfo.creatorClass or ""
+    if creatorClass == "" and _G.GM and _G.GM.memberService and _G.GM.memberService.getMember then
+        local mem = _G.GM.memberService:getMember(authorName)
+        if mem and mem.getClass then
+            creatorClass = mem:getClass() or ""
+        end
+    end
+
+    -- 1. Badge e pulso no botão orbital do Minimapa
     self._pendingGroupNotifications = self._pendingGroupNotifications or {}
     table.insert(self._pendingGroupNotifications, {
-        kind = kind or "GROUP",
+        kind = normalizedKind,
         title = title,
-        creator = creator,
+        creator = authorName,
         time = GetTime and GetTime() or 0,
     })
-    -- Mantém no máximo os últimos 15 avisos
     while #self._pendingGroupNotifications > 15 do
         table.remove(self._pendingGroupNotifications, 1)
     end
@@ -566,6 +812,53 @@ function MinimapButton:notifyGroupOrLFG(kind, title, creator)
         self._button.notifBadge:Show()
     end
     self:pulseButton("GROUP")
+
+    -- 2. Banner flutuante clicável na tela
+    self:displayGroupOrLFGToast({
+        kind = normalizedKind,
+        title = title,
+        creator = authorName,
+        creatorClass = creatorClass,
+        creatorLevel = extraInfo.creatorLevel,
+        groupType = extraInfo.groupType,
+        timeStr = extraInfo.timeStr,
+        description = extraInfo.description,
+    })
+
+    -- 3. Aviso destacado no chat local (permanece no histórico do chat)
+    local curL = (_G.GM and _G.GM.L) or _G.L or {}
+    local typeColored = getGroupTypeVisual(extraInfo.groupType)
+    local authorColored = getClassColor(creatorClass) .. authorName .. "|r"
+    local timeSuffix = ""
+    if extraInfo.timeStr and extraInfo.timeStr ~= "" then
+        local tPref = curL["GROUP_NOTIF_TIME_PREFIX"] or " • Horário: "
+        timeSuffix = tPref .. "|cffffffff" .. truncateToastText(extraInfo.timeStr, 30) .. "|r"
+    end
+    local chatMsg
+    if normalizedKind == "LFG" then
+        local authorWithLvl = authorColored
+        if tonumber(extraInfo.creatorLevel) and tonumber(extraInfo.creatorLevel) > 0 then
+            local lvlFmt = curL["LEVEL_ABBR_FMT"] or "(Lvl %d)"
+            authorWithLvl = authorWithLvl .. " " .. string.format(lvlFmt, tonumber(extraInfo.creatorLevel))
+        end
+        local fmt = curL["GROUP_NOTIF_CHAT_LFG"] or "|cffffd200[GuildManager]|r |cff33ccffNovo Card de LFG:|r %s procurando %s%s — Use |cff00ccff/gmgrupos|r para ver."
+        chatMsg = string.format(fmt, authorWithLvl, typeColored, timeSuffix)
+    else
+        local fmt = curL["GROUP_NOTIF_CHAT_GROUP"] or "|cffffd200[GuildManager]|r |cff2ecc71Novo Grupo criado:|r |cffffd200%s|r (%s) por %s%s — Use |cff00ccff/gmgrupos|r para ver."
+        chatMsg = string.format(fmt, title or "Grupo", typeColored, authorColored, timeSuffix)
+    end
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(chatMsg)
+    elseif print then
+        print(chatMsg)
+    end
+
+    -- 4. Alerta sonoro suave (com debounce de 1s)
+    local now = GetTime and GetTime() or 0
+    if PlaySound and (now - (self._lastGroupNotifSound or 0)) >= 1.0 then
+        self._lastGroupNotifSound = now
+        pcall(PlaySound, 3081, "Master")
+    end
 end
 
 --- Limpa as notificações pendentes de Grupo / LFG no botão do minimapa.

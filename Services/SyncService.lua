@@ -2141,10 +2141,12 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
 
         if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
             self._notifiedGroupIds[groupId] = true
-            if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
-                local author = (gCreator ~= "" and gCreator) or (gLeader ~= "" and gLeader) or senderClean
-                _G.GM.minimapButton:notifyGroupOrLFG("GROUP", gName, author)
-            end
+            local author = (gCreator ~= "" and gCreator) or (gLeader ~= "" and gLeader) or senderClean
+            self:dispatchGroupOrLFGNotification("GROUP", gName, author, {
+                groupType = gType,
+                timeStr = gTime,
+                description = gDesc,
+            })
         end
 
         self:refreshActiveViews()
@@ -2248,10 +2250,14 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
 
         if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedLFGIds[cardId] then
             self._notifiedLFGIds[cardId] = true
-            if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
-                local author = (cCreator ~= "" and cCreator) or senderClean
-                _G.GM.minimapButton:notifyGroupOrLFG("LFG", nil, author)
-            end
+            local author = (cCreator ~= "" and cCreator) or senderClean
+            self:dispatchGroupOrLFGNotification("LFG", nil, author, {
+                groupType = cType,
+                timeStr = cTime,
+                description = cDesc,
+                creatorClass = cClass,
+                creatorLevel = cLevel,
+            })
         end
 
         self:refreshActiveViews()
@@ -2887,13 +2893,38 @@ function SyncService:_tryAssembleIncomingGroup(groupId)
 
     if saved and h.action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
         self._notifiedGroupIds[groupId] = true
-        if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
-            local author = (h.creator ~= "" and h.creator) or (h.leader ~= "" and h.leader) or senderClean
-            _G.GM.minimapButton:notifyGroupOrLFG("GROUP", h.name, author)
-        end
+        local author = (h.creator ~= "" and h.creator) or (h.leader ~= "" and h.leader) or senderClean
+        self:dispatchGroupOrLFGNotification("GROUP", h.name, author, {
+            groupType = h.type,
+            timeStr = h.time,
+            description = buf.desc,
+        })
     end
 
     self:refreshActiveViews()
+end
+
+--- Centraliza o disparo de notificação para todos os membros com o Addon ao criar um novo Grupo ou Card de LFG.
+---@param kind string @"GROUP"|"LFG"
+---@param title string|nil
+---@param author string
+---@param extraInfo table|nil
+function SyncService:dispatchGroupOrLFGNotification(kind, title, author, extraInfo)
+    if _G.GM and _G.GM.minimapButton and _G.GM.minimapButton.notifyGroupOrLFG then
+        _G.GM.minimapButton:notifyGroupOrLFG(kind, title, author, extraInfo)
+        return
+    end
+    local msg
+    if kind == "LFG" then
+        msg = string.format("|cffffd200[GuildManager]|r |cff33ccffNovo Card de LFG:|r %s — Use |cff00ccff/gmgrupos|r para ver.", author or "?")
+    else
+        msg = string.format("|cffffd200[GuildManager]|r |cff2ecc71Novo Grupo criado:|r |cffffd200%s|r por %s — Use |cff00ccff/gmgrupos|r para ver.", title or "Grupo", author or "?")
+    end
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(msg)
+    elseif print then
+        print(msg)
+    end
 end
 
 --- Sincroniza criação ou alteração de um grupo via protocolo P2P fragmentado (suporta até 40 membros dentro do limite de 255 bytes).

@@ -626,6 +626,14 @@ Locales.strings["enUS"] = {
     ["MINIMAP_NOTIF_GROUP_FMT"] = "Group created: |cffffd200%s|r by %s",
     ["MINIMAP_NOTIF_LFG_FMT"] = "LFG card created by |cffffd200%s|r",
     ["MINIMAP_NOTIF_CLICK_OPEN"] = "|cff00ff00Left-Click to open Groups & LFG|r",
+    ["GROUP_NOTIF_TOAST_GROUP_TITLE"] = "NEW GUILD GROUP!",
+    ["GROUP_NOTIF_TOAST_LFG_TITLE"] = "NEW LOOKING FOR GROUP (LFG)!",
+    ["GROUP_NOTIF_TOAST_HINT"] = "Click to open Groups & LFG",
+    ["GROUP_NOTIF_CHAT_GROUP"] = "|cffffd200[GuildManager]|r |cff2ecc71New Group created:|r |cffffd200%s|r (%s) by %s%s — Use |cff00ccff/gmgrupos|r to view.",
+    ["GROUP_NOTIF_CHAT_LFG"] = "|cffffd200[GuildManager]|r |cff33ccffNew LFG Card:|r %s looking for %s%s — Use |cff00ccff/gmgrupos|r to view.",
+    ["GROUP_NOTIF_TIME_PREFIX"] = " • Time: ",
+    ["GROUP_NOTIF_BY_FMT"] = "by %s",
+    ["GROUP_NOTIF_LOOKING_FMT"] = "%s is looking for %s",
 
     -- Mapa Mundial
     ["MAP_BUTTON_TOOLTIP_TITLE"] = "Guild Manager - Radar",
@@ -2039,6 +2047,14 @@ Locales.strings["ptBR"] = {
     ["MINIMAP_NOTIF_GROUP_FMT"] = "Grupo criado: |cffffd200%s|r por %s",
     ["MINIMAP_NOTIF_LFG_FMT"] = "Card de LFG criado por |cffffd200%s|r",
     ["MINIMAP_NOTIF_CLICK_OPEN"] = "|cff00ff00Clique Esquerdo para abrir Grupos & LFG|r",
+    ["GROUP_NOTIF_TOAST_GROUP_TITLE"] = "NOVO GRUPO NA GUILDA!",
+    ["GROUP_NOTIF_TOAST_LFG_TITLE"] = "NOVO PROCURANDO GRUPO (LFG)!",
+    ["GROUP_NOTIF_TOAST_HINT"] = "Clique para abrir Grupos & LFG",
+    ["GROUP_NOTIF_CHAT_GROUP"] = "|cffffd200[GuildManager]|r |cff2ecc71Novo Grupo criado:|r |cffffd200%s|r (%s) por %s%s — Use |cff00ccff/gmgrupos|r para ver.",
+    ["GROUP_NOTIF_CHAT_LFG"] = "|cffffd200[GuildManager]|r |cff33ccffNovo Card de LFG:|r %s procurando %s%s — Use |cff00ccff/gmgrupos|r para ver.",
+    ["GROUP_NOTIF_TIME_PREFIX"] = " • Horário: ",
+    ["GROUP_NOTIF_BY_FMT"] = "por %s",
+    ["GROUP_NOTIF_LOOKING_FMT"] = "%s está procurando %s",
 
     -- Mapa Mundial
     ["MAP_BUTTON_TOOLTIP_TITLE"] = "Guild Manager - Radar",
