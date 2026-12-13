@@ -864,43 +864,51 @@ end
 --- Adiciona uma receita aprendida ao registro da profissão do membro
 ---@param profKey string
 ---@param recipeId number|string
-function Member:addRecipe(profKey, recipeId)
+---@param preserveTimestamp boolean|nil @Se true, preserva o updatedAt atual da profissão (usado em recebimento via Sync P2P)
+function Member:addRecipe(profKey, recipeId, preserveTimestamp)
     if not profKey or not recipeId then return end
     if type(self._professions) ~= "table" then
         self._professions = {}
     end
-    self._professions[profKey] = self._professions[profKey] or { rank = 0, maxRank = 300, recipes = {} }
-    self._professions[profKey].recipes = self._professions[profKey].recipes or {}
-    self._professions[profKey].recipes[recipeId] = true
+    local uKey = tostring(profKey):upper()
+    self._professions[uKey] = self._professions[uKey] or self._professions[profKey] or { rank = 0, maxRank = 300, recipes = {} }
+    if uKey ~= profKey then
+        self._professions[profKey] = nil
+    end
+    local prof = self._professions[uKey]
+    prof.recipes = prof.recipes or {}
+    prof.recipes[recipeId] = true
     local numId = tonumber(recipeId)
     if numId then
-        self._professions[profKey].recipes[numId] = true
-        self._professions[profKey].recipes[tostring(numId)] = true
+        prof.recipes[numId] = true
+        prof.recipes[tostring(numId)] = true
     end
     if ProfessionData and ProfessionData.getRecipeById then
-        local rDef = ProfessionData.getRecipeById(recipeId, profKey)
+        local rDef = ProfessionData.getRecipeById(recipeId, uKey)
         if rDef then
             if rDef.id then
-                self._professions[profKey].recipes[rDef.id] = true
-                self._professions[profKey].recipes[tostring(rDef.id)] = true
+                prof.recipes[rDef.id] = true
+                prof.recipes[tostring(rDef.id)] = true
             end
             if rDef.itemId then
-                self._professions[profKey].recipes[rDef.itemId] = true
-                self._professions[profKey].recipes[tostring(rDef.itemId)] = true
+                prof.recipes[rDef.itemId] = true
+                prof.recipes[tostring(rDef.itemId)] = true
             end
         end
     end
 
-    local ts = nil
-    if GetServerTime then
-        local st = GetServerTime()
-        if st and st > 0 then ts = st end
-    end
-    if not ts or ts == 0 then ts = time and time() or 0 end
-    if ts and ts > 0 then
-        self._professions[profKey].updatedAt = ts
-        if (self._professionsTimestamp or 0) < ts then
-            self._professionsTimestamp = ts
+    if not preserveTimestamp then
+        local ts = nil
+        if GetServerTime then
+            local st = GetServerTime()
+            if st and st > 0 then ts = st end
+        end
+        if not ts or ts == 0 then ts = time and time() or 0 end
+        if ts and ts > 0 then
+            prof.updatedAt = ts
+            if (self._professionsTimestamp or 0) < ts then
+                self._professionsTimestamp = ts
+            end
         end
     end
 end

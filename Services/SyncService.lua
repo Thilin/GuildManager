@@ -1490,6 +1490,13 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
 
         local appliedTs = (timestamp > 0) and timestamp or getCurrentTimestamp()
         member:setProfession(profKey, rank, maxRank, currentRecipes, appliedTs)
+        if totalChunks > 0 and updateId and updateId ~= "" then
+            self._incomingProfTimestamps = self._incomingProfTimestamps or {}
+            self._incomingProfTimestamps[updateId] = {
+                ts = appliedTs,
+                createdAt = (GetTime and GetTime()) or 0,
+            }
+        end
 
         -- Se for uma profissão primária com rank > 0, assegura a regra de no máximo 2 primárias no WoW Classic
         local isPrimary = false
@@ -1565,13 +1572,29 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
             member = Member:new({ name = mClean, isInGuild = true })
         end
 
+        local existingProf = member.getProfession and member:getProfession(profKey)
+        local preservedTs = (self._incomingProfTimestamps and self._incomingProfTimestamps[updateId] and self._incomingProfTimestamps[updateId].ts)
+            or (existingProf and existingProf.updatedAt)
+            or 0
+
         for rId in string.gmatch(idsCsv, "([^,]+)") do
             local num = tonumber(rId)
-            member:addRecipe(profKey, num or rId)
+            member:addRecipe(profKey, num or rId, true)
+        end
+
+        -- Garante que o updatedAt original vindo do PROF_SUM seja preservado intacto (sem ping-pong LWW)
+        if preservedTs and preservedTs > 0 then
+            local pNow = member.getProfession and member:getProfession(profKey)
+            if pNow and (not pNow.updatedAt or pNow.updatedAt == 0) then
+                pNow.updatedAt = preservedTs
+            end
         end
 
         -- Quando o último chunk chega (ou único), salva, atualiza views e envia ACK
         if chunkIdx >= totalChunks then
+            if self._incomingProfTimestamps then
+                self._incomingProfTimestamps[updateId] = nil
+            end
             if self._memberService then
                 self._memberService:saveMember(member, false)
             end
@@ -3845,6 +3868,13 @@ function SyncService:initHooks()
                 for uId, buf in pairs(self._incomingRewardChunks) do
                     if (now - (buf.createdAt or 0)) > 60.0 then
                         self._incomingRewardChunks[uId] = nil
+                    end
+                end
+            end
+            if self._incomingProfTimestamps then
+                for uId, entry in pairs(self._incomingProfTimestamps) do
+                    if (now - (entry.createdAt or 0)) > 60.0 then
+                        self._incomingProfTimestamps[uId] = nil
                     end
                 end
             end
