@@ -26,6 +26,8 @@ function RewardRepository:setDatabase(db)
         self._db.rewardsHistory = {}
     end
     self._historyIdIndex = nil
+    self._itemsCache = {}
+    self._sortedListCache = nil
 end
 
 --- Salva ou atualiza um RewardItem no banco da guilda.
@@ -44,6 +46,9 @@ function RewardRepository:save(item)
     end
 
     self._db.rewards[id] = item:serialize()
+    self._itemsCache = self._itemsCache or {}
+    self._itemsCache[id] = item
+    self._sortedListCache = nil
     return true
 end
 
@@ -62,6 +67,10 @@ function RewardRepository:delete(id, deletedAt)
 
     local existed = (self._db.rewards[id] ~= nil)
     self._db.rewards[id] = nil
+    if self._itemsCache then
+        self._itemsCache[id] = nil
+    end
+    self._sortedListCache = nil
 
     local ts = tonumber(deletedAt)
     if not ts or ts <= 0 then
@@ -103,48 +112,74 @@ function RewardRepository:getDeletedMap()
     return self._db.rewardsDeleted
 end
 
---- Busca um item por ID.
+local function compareRewardItems(a, b)
+    local aExp = a:isExpense() and 1 or 0
+    local bExp = b:isExpense() and 1 or 0
+    if aExp ~= bExp then
+        return aExp < bExp
+    end
+    local an = (a:getName() or ""):lower()
+    local bn = (b:getName() or ""):lower()
+    if an ~= bn then
+        return an < bn
+    end
+    return (a:getId() or "") < (b:getId() or "")
+end
+
+local function compareHistoryEntries(a, b)
+    local ta = tonumber(a.timestamp) or 0
+    local tb = tonumber(b.timestamp) or 0
+    if ta ~= tb then return ta > tb end
+    return (a.id or "") > (b.id or "")
+end
+
+--- Busca um item por ID (com cache em memória).
 ---@param id string
 ---@return RewardItem|nil
 function RewardRepository:findById(id)
     if not id or id == "" or type(self._db.rewards) ~= "table" then
         return nil
     end
+    if self._itemsCache and self._itemsCache[id] then
+        return self._itemsCache[id]
+    end
     local raw = self._db.rewards[id]
     if type(raw) == "table" then
-        return RewardItem:new(raw)
+        local item = RewardItem:new(raw)
+        self._itemsCache = self._itemsCache or {}
+        self._itemsCache[id] = item
+        return item
     end
     return nil
 end
 
---- Retorna todos os RewardItems ordenados (Ganhos primeiro, depois Despesas, ordem alfabética).
+--- Retorna todos os RewardItems ordenados (Ganhos primeiro, depois Despesas, ordem alfabética) com cache em memória.
 ---@return RewardItem[]
 function RewardRepository:findAll()
+    if self._sortedListCache then
+        return self._sortedListCache
+    end
     local list = {}
     if type(self._db.rewards) ~= "table" then
+        self._sortedListCache = list
         return list
     end
+    self._itemsCache = self._itemsCache or {}
     for id, raw in pairs(self._db.rewards) do
         if type(raw) == "table" then
             if not raw.id or raw.id == "" then
                 raw.id = id
             end
-            table.insert(list, RewardItem:new(raw))
+            local item = self._itemsCache[id]
+            if not item then
+                item = RewardItem:new(raw)
+                self._itemsCache[id] = item
+            end
+            list[#list + 1] = item
         end
     end
-    table.sort(list, function(a, b)
-        local aExp = a:isExpense() and 1 or 0
-        local bExp = b:isExpense() and 1 or 0
-        if aExp ~= bExp then
-            return aExp < bExp
-        end
-        local an = (a:getName() or ""):lower()
-        local bn = (b:getName() or ""):lower()
-        if an ~= bn then
-            return an < bn
-        end
-        return (a:getId() or "") < (b:getId() or "")
-    end)
+    table.sort(list, compareRewardItems)
+    self._sortedListCache = list
     return list
 end
 
@@ -200,24 +235,19 @@ function RewardRepository:addHistoryEntry(entry)
     }
 
     local list = self._db.rewardsHistory
-    table.insert(list, record)
     self._historyIdIndex[id] = true
 
-    -- Mantém ordenação cronológica decrescente (mais recente primeiro) quando necessário
-    if #list > 1 and (record.timestamp or 0) > (list[1].timestamp or 0) then
-        table.sort(list, function(a, b)
-            local ta = tonumber(a.timestamp) or 0
-            local tb = tonumber(b.timestamp) or 0
-            if ta ~= tb then return ta > tb end
-            return (a.id or "") > (b.id or "")
-        end)
-    elseif #list > 1 and (list[#list - 1].timestamp or 0) < (record.timestamp or 0) then
-        table.sort(list, function(a, b)
-            local ta = tonumber(a.timestamp) or 0
-            local tb = tonumber(b.timestamp) or 0
-            if ta ~= tb then return ta > tb end
-            return (a.id or "") > (b.id or "")
-        end)
+    -- Mantém ordenação cronológica decrescente (mais recente primeiro) sem sort desnecessário no caso comum
+    local recTs = record.timestamp or 0
+    if #list == 0 then
+        list[1] = record
+    elseif recTs > (tonumber(list[1].timestamp) or 0) or (recTs == (tonumber(list[1].timestamp) or 0) and id > (list[1].id or "")) then
+        table.insert(list, 1, record)
+    elseif recTs <= (tonumber(list[#list].timestamp) or 0) then
+        list[#list + 1] = record
+    else
+        list[#list + 1] = record
+        table.sort(list, compareHistoryEntries)
     end
 
     -- Aplica teto máximo de entradas para evitar crescimento infinito do SavedVariables

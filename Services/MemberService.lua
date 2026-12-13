@@ -1586,9 +1586,17 @@ function MemberService:syncAltFamily(memberNames, mainName, skipSync)
     end
 
     -- Notifica o SyncService para transmitir a família atualizada na hora para todos os outros pares
-    if not skipSync and self._syncService and self._syncService.broadcastMemberCustomData then
-        for _, m in ipairs(members) do
-            self._syncService:broadcastMemberCustomData(m)
+    if not skipSync and self._syncService then
+        if self._syncService.broadcastMemberCustomData then
+            for _, m in ipairs(members) do
+                self._syncService:broadcastMemberCustomData(m)
+            end
+        end
+        if sharedRewards and self._syncService.broadcastMemberRewards then
+            local syncPrimary = mainMemberObj or members[1]
+            if syncPrimary then
+                self._syncService:broadcastMemberRewards(syncPrimary, false)
+            end
         end
     end
 

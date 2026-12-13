@@ -27,7 +27,6 @@ function RewardController:initHooks()
         self._rewardView:setOnCreateItemCallback(function(name, itemType, value, desc)
             local item, err = self._rewardService:createItem(name, itemType, value, desc)
             if item then
-                self:refresh()
                 return true, nil
             end
             return false, err
@@ -36,17 +35,13 @@ function RewardController:initHooks()
         self._rewardView:setOnUpdateItemCallback(function(id, name, itemType, value, desc)
             local item, err = self._rewardService:updateItem(id, name, itemType, value, desc)
             if item then
-                self:refresh()
                 return true, nil
             end
             return false, err
         end)
 
         self._rewardView:setOnDeleteItemCallback(function(id)
-            local ok = self._rewardService:deleteItem(id)
-            if ok then
-                self:refresh()
-            end
+            self._rewardService:deleteItem(id)
         end)
 
         self._rewardView:setOnMemberClickCallback(function(memberOrName)
@@ -63,11 +58,23 @@ function RewardController:initHooks()
         end)
     end
 
-    -- Atualiza Views abertas sempre que o catálogo ou os multiplicadores mudarem (localmente ou via Sync P2P)
+    -- Atualiza Views abertas sempre que o catálogo ou os multiplicadores mudarem (coalescido para evitar lag em rajadas P2P)
     if self._rewardService and self._rewardService.addListener then
         self._rewardService:addListener(function()
             if self._rewardView and self._rewardView:isShown() then
-                self:refresh()
+                if C_Timer and C_Timer.After then
+                    if not self._pendingViewRefresh then
+                        self._pendingViewRefresh = true
+                        C_Timer.After(0.12, function()
+                            self._pendingViewRefresh = false
+                            if self._rewardView and self._rewardView:isShown() then
+                                self:refresh()
+                            end
+                        end)
+                    end
+                else
+                    self:refresh()
+                end
             end
             if _G.GM and _G.GM.memberView and _G.GM.memberView.isShown and _G.GM.memberView:isShown()
                 and _G.GM.memberView.refreshRewardsTab then

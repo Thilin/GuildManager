@@ -696,8 +696,8 @@ function SyncService:processBulkSyncStep()
                         end
                     end
                 end
-                -- 3. Rewards (Ganhos e Despesas) do membro (enfileirados via _sendQueue)
-                if m.getRewards and m.getRewardsTimestamp then
+                -- 3. Rewards (Ganhos e Despesas) do membro (apenas Mains; receptores propagam para toda a família de Alts)
+                if m.getRewards and m.getRewardsTimestamp and (not m.isMain or m:isMain() ~= false) then
                     local rTs = m:getRewardsTimestamp() or 0
                     local rMap = m:getRewards()
                     if rTs > 0 or (type(rMap) == "table" and next(rMap) ~= nil) then
@@ -2741,10 +2741,11 @@ function SyncService:broadcastMemberRewards(member, immediate)
     local safeMember = truncateUtf8Bytes(sanitizeAddonText(mName), 40)
     local updateId = string.format("RM%d%d", ts % 100000, math.random(100, 999))
 
+    local rewardRepo = _G.GM and _G.GM.rewardRepository
     local entries = {}
     for rId, mult in pairs(rewardsMap) do
         local n = tonumber(mult)
-        if rId and n and n > 0 then
+        if rId and n and n > 0 and not (rewardRepo and rewardRepo.isDeleted and rewardRepo:isDeleted(tostring(rId))) then
             local cleanId = sanitizeAddonText(tostring(rId)):gsub("[,=]", "")
             if cleanId ~= "" then
                 table.insert(entries, cleanId .. "=" .. tostring(n))
@@ -3798,6 +3799,21 @@ function SyncService:initHooks()
                 for gId, buf in pairs(self._incomingGroupChunks) do
                     if (now - (buf.receivedAt or 0)) > 60.0 then
                         self._incomingGroupChunks[gId] = nil
+                    end
+                end
+            end
+            if self._recentRewardSeen then
+                for k, v in pairs(self._recentRewardSeen) do
+                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                    if (now - ts) > 600.0 then
+                        self._recentRewardSeen[k] = nil
+                    end
+                end
+            end
+            if self._incomingRewardChunks then
+                for uId, buf in pairs(self._incomingRewardChunks) do
+                    if (now - (buf.createdAt or 0)) > 60.0 then
+                        self._incomingRewardChunks[uId] = nil
                     end
                 end
             end

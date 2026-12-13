@@ -482,6 +482,19 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
             merged.professions = mergedProfs
             merged.professionsTimestamp = math.max(tonumber(mOld.professionsTimestamp) or 0, tonumber(mNew.professionsTimestamp) or 0)
 
+            -- Merge de Rewards do membro (preserva a versão com maior rewardsTimestamp; em empate prefere a não-vazia)
+            local oldRewTs = tonumber(mOld.rewardsTimestamp) or 0
+            local newRewTs = tonumber(mNew.rewardsTimestamp) or 0
+            local oldRew = type(mOld.rewards) == "table" and mOld.rewards or nil
+            local newRew = type(mNew.rewards) == "table" and mNew.rewards or nil
+            if oldRewTs > newRewTs or (oldRewTs == newRewTs and oldRew and next(oldRew) ~= nil and (not newRew or next(newRew) == nil)) then
+                merged.rewards = oldRew or {}
+                merged.rewardsTimestamp = oldRewTs
+            else
+                merged.rewards = newRew or {}
+                merged.rewardsTimestamp = newRewTs
+            end
+
             -- Atualiza customDataTimestamp se recuperamos data de entrada ou alts, para propagar via SyncService
             local maxCustomTs = math.max(tonumber(mOld.customDataTimestamp) or 0, tonumber(mNew.customDataTimestamp) or 0)
             if recoveredCustom then
@@ -533,6 +546,29 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     mergeKeyedCollection("events")
     mergeKeyedCollection("craftOrders")
     mergeKeyedCollection("professions")
+    mergeKeyedCollection("rewards")
+    mergeKeyedCollection("rewardsDeleted")
+
+    -- 2.1 Merge do histórico de Rewards (deduplicado por ID, mais recente primeiro, máx. 1000)
+    local mergedRewHist = {}
+    local seenRewHist = {}
+    local function addRewHist(entry)
+        if type(entry) ~= "table" or not entry.id or entry.id == "" or seenRewHist[entry.id] then return end
+        seenRewHist[entry.id] = true
+        mergedRewHist[#mergedRewHist + 1] = entry
+    end
+    for _, entry in ipairs(olderDb.rewardsHistory or {}) do addRewHist(entry) end
+    for _, entry in ipairs(newerDb.rewardsHistory or {}) do addRewHist(entry) end
+    table.sort(mergedRewHist, function(a, b)
+        local ta = tonumber(a and a.timestamp) or 0
+        local tb = tonumber(b and b.timestamp) or 0
+        if ta ~= tb then return ta > tb end
+        return tostring(a and a.id or "") > tostring(b and b.id or "")
+    end)
+    while #mergedRewHist > 1000 do
+        table.remove(mergedRewHist)
+    end
+    targetDb.rewardsHistory = mergedRewHist
 
     -- 3. Merge de logs históricos + novos, removendo duplicatas e falsos JOINED gerados pelo split
     local mergedLogs = {}

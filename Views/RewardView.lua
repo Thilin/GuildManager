@@ -277,13 +277,10 @@ function RewardView:createColumnPanel(parent, colType, scrollBarName)
     colObj.hActions = hActions
 
     -- ScrollBar independente da coluna
+    panel.SetVerticalScroll = panel.SetVerticalScroll or function() end
     local scrollBar = CreateFrame("Slider", scrollBarName, panel, "UIPanelScrollBarTemplate")
     scrollBar:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -6, -78)
     scrollBar:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -6, 22)
-    scrollBar:SetMinMaxValues(0, 0)
-    scrollBar:SetValueStep(1)
-    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
-    scrollBar:SetValue(0)
     scrollBar:SetScript("OnValueChanged", function(_, val)
         local newOffset = math.floor(val + 0.5)
         if newOffset ~= colObj.offset then
@@ -291,6 +288,10 @@ function RewardView:createColumnPanel(parent, colType, scrollBarName)
             self:renderColumnRows(colObj)
         end
     end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
 
     local upBtn = _G[scrollBarName .. "ScrollUpButton"]
     if upBtn then
@@ -542,13 +543,10 @@ function RewardView:createDashboardUI(parent)
     self._dashHdrTotal = createSortableHeader(colHeader, curX, DASH_COL_TOTAL_W, "RIGHT", "balance")
 
     -- ScrollBar vertical (navega dentro dos 50 membros da página atual)
+    tableBox.SetVerticalScroll = tableBox.SetVerticalScroll or function() end
     local scrollBar = CreateFrame("Slider", "GM_RewardDashScrollBar", tableBox, "UIPanelScrollBarTemplate")
     scrollBar:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -6, -48)
     scrollBar:SetPoint("BOTTOMRIGHT", tableBox, "BOTTOMRIGHT", -6, 48)
-    scrollBar:SetMinMaxValues(0, 0)
-    scrollBar:SetValueStep(1)
-    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
-    scrollBar:SetValue(0)
     scrollBar:SetScript("OnValueChanged", function(_, val)
         local newOff = math.floor(val + 0.5)
         if newOff ~= self._dashScrollOffset then
@@ -556,6 +554,10 @@ function RewardView:createDashboardUI(parent)
             self:renderDashboardRows()
         end
     end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
 
     local upBtn = _G["GM_RewardDashScrollBarScrollUpButton"]
     if upBtn then
@@ -635,9 +637,6 @@ function RewardView:createDashboardUI(parent)
                 local d = r.rowData
                 GameTooltip:SetOwner(r, "ANCHOR_TOP")
                 GameTooltip:AddLine(colorizeMemberName(d.name, d.class))
-                if d.altNames and #d.altNames > 0 then
-                    GameTooltip:AddLine("|cff4aa0e0Alts:|r |cffcccccc" .. table.concat(d.altNames, ", ") .. "|r", 0.85, 0.85, 0.85, true)
-                end
                 local gainItems = self._dashData and self._dashData.gainItems or {}
                 if #gainItems > 0 then
                     GameTooltip:AddLine(" ")
@@ -893,13 +892,10 @@ function RewardView:createHistoryUI(parent)
     self._histHdrChange = hChange
 
     -- ScrollBar vertical
+    tableBox.SetVerticalScroll = tableBox.SetVerticalScroll or function() end
     local scrollBar = CreateFrame("Slider", "GM_RewardHistoryScrollBar", tableBox, "UIPanelScrollBarTemplate")
     scrollBar:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -6, -48)
     scrollBar:SetPoint("BOTTOMRIGHT", tableBox, "BOTTOMRIGHT", -6, 22)
-    scrollBar:SetMinMaxValues(0, 0)
-    scrollBar:SetValueStep(1)
-    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
-    scrollBar:SetValue(0)
     scrollBar:SetScript("OnValueChanged", function(_, val)
         local newOff = math.floor(val + 0.5)
         if newOff ~= self._historyOffset then
@@ -907,6 +903,10 @@ function RewardView:createHistoryUI(parent)
             self:renderHistoryRows()
         end
     end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
 
     local upBtn = _G["GM_RewardHistoryScrollBarScrollUpButton"]
     if upBtn then

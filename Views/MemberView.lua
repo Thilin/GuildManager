@@ -1218,13 +1218,10 @@ function MemberView:createRewardsTabUI()
     self._rewColTotal = hTotal
 
     -- ScrollBar da lista de Rewards do membro
+    container.SetVerticalScroll = container.SetVerticalScroll or function() end
     local scrollBar = CreateFrame("Slider", "GM_MemberRewardsScrollBar", container, "UIPanelScrollBarTemplate")
     scrollBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", -6, -120)
     scrollBar:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -6, 48)
-    scrollBar:SetMinMaxValues(0, 0)
-    scrollBar:SetValueStep(1)
-    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
-    scrollBar:SetValue(0)
     scrollBar:SetScript("OnValueChanged", function(_, val)
         local nextOff = math.floor(val + 0.5)
         if nextOff ~= self._rewardOffset then
@@ -1232,6 +1229,10 @@ function MemberView:createRewardsTabUI()
             self:renderRewardRows()
         end
     end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
 
     local upBtn = _G["GM_MemberRewardsScrollBarScrollUpButton"]
     if upBtn then
@@ -1332,8 +1333,14 @@ function MemberView:createRewardsTabUI()
         local function commitMultiplier(newMult)
             if not self._rewardsCanEdit or not row.entry or not self._currentMember then return end
             if _G.GM and _G.GM.rewardService and _G.GM.rewardService.setMemberRewardMultiplier then
+                local prevMult = tonumber(row.entry.multiplier) or 0
                 _G.GM.rewardService:setMemberRewardMultiplier(self._currentMember, row.entry.id, newMult)
-                self:refreshRewardsTab()
+                -- Se o valor efetivo não mudou (ex.: entrada inválida normalizada para o mesmo valor), restaura o texto do EditBox
+                if row.entry and math.abs((tonumber(row.entry.multiplier) or 0) - prevMult) < 0.0001 then
+                    row._populating = true
+                    row.multEB:SetText(formatRewardNum(row.entry.multiplier))
+                    row._populating = false
+                end
             end
         end
 
@@ -1584,6 +1591,11 @@ function MemberView:renderRewardRows()
     for i = 1, REWARD_VISIBLE_ROWS do
         local row = self._rewardRows[i]
         local item = flat[(self._rewardOffset or 0) + i]
+        -- Limpa foco antes de reaproveitar a linha do pool para impedir gravação no item/membro errado via OnEditFocusLost
+        row._populating = true
+        if row.multEB and row.multEB.HasFocus and row.multEB:HasFocus() then
+            row.multEB:ClearFocus()
+        end
         if item then
             if item.isSection then
                 row.entry = nil
@@ -1613,9 +1625,7 @@ function MemberView:renderRewardRows()
                 row.nameTxt:Show()
 
                 if canEdit then
-                    row._populating = true
                     row.multEB:SetText(formatRewardNum(entry.multiplier))
-                    row._populating = false
                     row.minusBtn:Enable()
                     row.plusBtn:Enable()
                     row.multEB:EnableMouse(true)
@@ -1647,6 +1657,7 @@ function MemberView:renderRewardRows()
             row.entry = nil
             row:Hide()
         end
+        row._populating = false
     end
 end
 
