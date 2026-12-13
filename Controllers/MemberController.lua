@@ -1927,7 +1927,7 @@ function MemberController:handleGuildLeave(memberName, eventTimestamp)
     end
 
     -- Se o membro foi removido (KICK), é um erro de lógica registrar que ele saiu (LEFT)
-    if self._logService and self._logService.hasKickLog and self._logService:hasKickLog(cleanName) then
+    if self._logService and self._logService.hasKickLog and self._logService:hasKickLog(cleanName, eventTimestamp) then
         return
     end
 
@@ -1938,21 +1938,21 @@ function MemberController:handleGuildLeave(memberName, eventTimestamp)
 
     -- Se o evento veio da verificação do log da Blizzard (eventTimestamp presente):
     if eventTimestamp and eventTimestamp > 0 then
-        -- 1. Se o membro já está fora da guilda no banco, evita reprocessar eventos históricos
-        if member and not member:isInGuild() then
+        -- 1. Se o membro ainda está ativo no roster oficial da Blizzard, um evento histórico
+        --    de saída NUNCA pode marcá-lo como fora da guilda.
+        local memberGuid = member and member.getGuid and member:getGuid() or nil
+        if self._guildRosterService and self._guildRosterService.isMemberInRoster
+            and self._guildRosterService:isMemberInRoster(cleanName, memberGuid) then
             return
         end
-        -- 2. Se o membro ESTÁ atualmente ativo na guilda ou no roster, um evento histórico
-        -- antigo de saída da Blizzard NUNCA pode marcá-lo como tendo saído!
-        if member and member:isInGuild() then
-            return
-        end
-        if self._guildRosterService and self._guildRosterService.isMemberInRoster and self._guildRosterService:isMemberInRoster(cleanName) then
-            return
-        end
-        -- 3. Se o membro não existe no banco, mas está ativo no roster do jogo, não cria como ausente
-        if not member and self._guildRosterService and self._guildRosterService.isMemberInRoster and self._guildRosterService:isMemberInRoster(cleanName) then
-            return
+        -- 2. Se já existe log de saída (LEFT) ou expulsão (KICK) equivalente para aquele timestamp, evita duplicata.
+        if self._logService then
+            if self._logService.hasLeaveLog and self._logService:hasLeaveLog(cleanName, eventTimestamp) then
+                return
+            end
+            if self._logService.hasKickLog and self._logService:hasKickLog(cleanName, eventTimestamp) then
+                return
+            end
         end
     end
 
@@ -2075,20 +2075,15 @@ function MemberController:handleGuildKick(kickedName, kickerName, eventTimestamp
 
     -- Se o evento veio da verificação do log da Blizzard (eventTimestamp presente):
     if eventTimestamp and eventTimestamp > 0 then
-        -- 1. Se o membro já está fora da guilda no banco, evita reprocessar eventos históricos
-        if member and not member:isInGuild() then
+        -- 1. Se o membro ainda está ativo no roster oficial da Blizzard, um kick histórico
+        --    NUNCA pode desativar quem está ativo hoje.
+        local memberGuid = member and member.getGuid and member:getGuid() or nil
+        if self._guildRosterService and self._guildRosterService.isMemberInRoster
+            and self._guildRosterService:isMemberInRoster(cleanKicked, memberGuid) then
             return
         end
-        -- 2. Se o membro ESTÁ atualmente ativo na guilda ou no roster, um kick histórico
-        -- antigo da Blizzard NUNCA pode desativar quem está ativo hoje!
-        if member and member:isInGuild() then
-            return
-        end
-        if self._guildRosterService and self._guildRosterService.isMemberInRoster and self._guildRosterService:isMemberInRoster(cleanKicked) then
-            return
-        end
-        -- 3. Se o membro não existe no banco, mas está ativo no roster do jogo, não cria como expulso
-        if not member and self._guildRosterService and self._guildRosterService.isMemberInRoster and self._guildRosterService:isMemberInRoster(cleanKicked) then
+        -- 2. Se já existe log de expulsão (KICK) equivalente para aquele timestamp, evita duplicata.
+        if self._logService and self._logService.hasKickLog and self._logService:hasKickLog(cleanKicked, eventTimestamp) then
             return
         end
     end
