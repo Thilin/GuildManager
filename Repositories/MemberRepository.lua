@@ -237,14 +237,14 @@ function MemberRepository:save(member)
         end
     end
 
-    -- Se o nome foi atualizado (ex: adicionado sobrenome), limpa chave legada sem sobrenome com mesmo GUID
+    -- Se o nome foi atualizado (ex: adicionado sobrenome), limpa chave legada sem sobrenome apenas se mesmo GUID ou sem GUID
     if guid and guid ~= "" and memberName:find("%s") then
         local first = memberName:match("^(%S+)")
         if first and first ~= memberName and self._db.members[first] then
             local oldRaw = self._db.members[first]
-            if oldRaw and (oldRaw.guid == guid or oldRaw.name == first) then
+            if oldRaw and (oldRaw.guid == guid or not oldRaw.guid or oldRaw.guid == "") then
                 self._db.members[first] = nil
-                self:_evictNameFromCaches(first, member)
+                self:_evictNameFromCaches(first, nil)
             end
         end
     end
