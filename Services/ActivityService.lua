@@ -89,14 +89,16 @@ end
 ---@param guildRosterService GuildRosterService|nil
 ---@param locationService LocationService|nil
 ---@param syncService SyncService|nil
+---@param dungeonService DungeonService|nil
 ---@return ActivityService
-function ActivityService:new(db, memberService, logService, guildRosterService, locationService, syncService)
+function ActivityService:new(db, memberService, logService, guildRosterService, locationService, syncService, dungeonService)
     local instance = setmetatable({}, self)
     instance._memberService = memberService
     instance._logService = logService
     instance._guildRosterService = guildRosterService
     instance._locationService = locationService
     instance._syncService = syncService
+    instance._dungeonService = dungeonService
     instance._listeners = {}
     instance._sessionActiveMono = {}
     instance._lastOnlineMap = {}
@@ -104,6 +106,11 @@ function ActivityService:new(db, memberService, logService, guildRosterService, 
     instance._pendingVerify = {}
     instance._lastPosReqMono = 0
     instance:setDatabase(db)
+    if dungeonService and dungeonService.addListener then
+        dungeonService:addListener(function(ev, payload)
+            instance:notifyListeners(ev or "DUNGEON_USAGE_CHANGED", payload)
+        end)
+    end
     return instance
 end
 
@@ -1000,6 +1007,204 @@ function ActivityService:getRecruitmentDashboardData(periodDays)
         overallRetentionPct = overallRetentionPct,
         maxRecruits = maxRecruits,
         topRecruiter = topRecruiter,
+        periodDays = periodDays or 0,
+    }
+end
+
+-- =========================================================================
+-- RANKING DE MASMORRAS EM GRUPO DA GUILDA
+-- =========================================================================
+
+--- Consolida o ranking de jogadores que mais completam masmorras em grupo da guilda (3+ membros),
+--- ordenado do que mais concluiu para o que menos concluiu.
+---@param periodDays number|nil @nil ou 0 = todos; > 0 = últimos N dias
+---@return table
+function ActivityService:getDungeonDashboardData(periodDays)
+    local allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    if #allMembers == 0 and IsInGuild and IsInGuild() and self._guildRosterService and self._guildRosterService.scanRoster then
+        self._guildRosterService:scanRoster()
+        allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    end
+
+    local nowTs = getCurrentTimestamp()
+    local cutoffTs = (periodDays and periodDays > 0 and nowTs > 0) and (nowTs - (periodDays * 86400)) or 0
+
+    -- Indexa membros ativos da guilda por nome completo e primeiro nome não ambíguo
+    local activeByLower = {}
+    local activeByFirst = {}
+    for i = 1, #allMembers do
+        local m = allMembers[i]
+        if m and (not m.isInGuild or m:isInGuild()) then
+            local mName = cleanCharName(m:getName() or "")
+            if mName ~= "" then
+                local low = mName:lower()
+                activeByLower[low] = m
+                local first = (mName:match("^(%S+)") or mName):lower()
+                if activeByFirst[first] == nil then
+                    activeByFirst[first] = low
+                elseif activeByFirst[first] ~= low then
+                    activeByFirst[first] = false
+                end
+            end
+        end
+    end
+
+    local runs = {}
+    if self._dungeonService and self._dungeonService.getAllDungeonRuns then
+        runs = self._dungeonService:getAllDungeonRuns() or {}
+    elseif self._db and type(self._db.dungeonRuns) == "table" then
+        runs = self._db.dungeonRuns
+    end
+
+    local statsByLower = {}
+    local totalRuns = 0
+    local totalParticipations = 0
+
+    local function resolveDisplayDungeon(key, fallback)
+        if self._dungeonService and self._dungeonService.getDungeonDisplayName then
+            return self._dungeonService:getDungeonDisplayName(key, fallback)
+        end
+        return (fallback and fallback ~= "") and fallback or (key or "?")
+    end
+
+    local function resolveDisplayBoss(key, fallback)
+        if self._dungeonService and self._dungeonService.getBossDisplayName then
+            return self._dungeonService:getBossDisplayName(key, fallback)
+        end
+        return fallback or ""
+    end
+
+    for i = 1, #runs do
+        local run = runs[i]
+        if type(run) == "table" and type(run.members) == "table" and #run.members >= 3 then
+            local ts = tonumber(run.timestamp) or 0
+            if cutoffTs <= 0 or ts <= 0 or ts >= cutoffTs then
+                totalRuns = totalRuns + 1
+                local dKey = tostring(run.dungeonKey or "")
+                local dName = resolveDisplayDungeon(dKey, run.dungeonName)
+                local bName = resolveDisplayBoss(dKey, run.bossName)
+                local dDate = (run.date and run.date ~= "") and run.date or formatDateShort("", ts)
+
+                local seenInRun = {}
+                for _, rawParticipant in ipairs(run.members) do
+                    local cleanP = cleanCharName(tostring(rawParticipant or ""))
+                    if cleanP ~= "" then
+                        local low = cleanP:lower()
+                        local mem = activeByLower[low]
+                        if not mem and not cleanP:find("%s") then
+                            local resolvedLow = activeByFirst[low]
+                            if type(resolvedLow) == "string" and activeByLower[resolvedLow] then
+                                low = resolvedLow
+                                mem = activeByLower[resolvedLow]
+                            end
+                        end
+
+                        if not seenInRun[low] then
+                            seenInRun[low] = true
+                            totalParticipations = totalParticipations + 1
+
+                            local st = statsByLower[low]
+                            if not st then
+                                local dispName = (mem and mem.getName and cleanCharName(mem:getName())) or cleanP
+                                st = {
+                                    member = mem,
+                                    name = dispName,
+                                    nameLower = dispName:lower(),
+                                    class = (mem and mem.getClass and mem:getClass()) or "",
+                                    rankName = (mem and mem.getRankName and mem:getRankName()) or "",
+                                    rankIndex = (mem and mem.getRankIndex and mem:getRankIndex()) or 99,
+                                    isOnline = (mem and mem.isOnline and mem:isOnline()) or false,
+                                    isInGuild = (mem ~= nil),
+                                    totalKills = 0,
+                                    uniqueDungeonKeys = {},
+                                    uniqueDungeons = 0,
+                                    dungeonCounts = {},
+                                    lastKillAt = 0,
+                                    lastKillDate = "",
+                                    lastDungeonName = "",
+                                    lastBossName = "",
+                                    recentRuns = {},
+                                }
+                                statsByLower[low] = st
+                            end
+
+                            st.totalKills = st.totalKills + 1
+                            if dKey ~= "" and not st.uniqueDungeonKeys[dKey] then
+                                st.uniqueDungeonKeys[dKey] = true
+                                st.uniqueDungeons = st.uniqueDungeons + 1
+                            end
+                            st.dungeonCounts[dName] = (st.dungeonCounts[dName] or 0) + 1
+
+                            if ts >= st.lastKillAt then
+                                st.lastKillAt = ts
+                                st.lastKillDate = dDate
+                                st.lastDungeonName = dName
+                                st.lastBossName = bName
+                            end
+
+                            if #st.recentRuns < 10 then
+                                st.recentRuns[#st.recentRuns + 1] = {
+                                    date = dDate,
+                                    timestamp = ts,
+                                    dungeonName = dName,
+                                    bossName = bName,
+                                    members = run.members,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local rows = {}
+    local maxKills = 0
+    for _, st in pairs(statsByLower) do
+        if st.totalKills > 0 then
+            local topDungeons = {}
+            for dgName, cnt in pairs(st.dungeonCounts) do
+                topDungeons[#topDungeons + 1] = { name = dgName, count = cnt }
+            end
+            table.sort(topDungeons, function(a, b)
+                if a.count ~= b.count then return a.count > b.count end
+                return a.name < b.name
+            end)
+            st.topDungeons = topDungeons
+
+            table.sort(st.recentRuns, function(a, b)
+                return (a.timestamp or 0) > (b.timestamp or 0)
+            end)
+
+            if st.totalKills > maxKills then
+                maxKills = st.totalKills
+            end
+            rows[#rows + 1] = st
+        end
+    end
+
+    -- Ordena do que mais fez masmorra em grupo para o que menos fez
+    table.sort(rows, function(a, b)
+        if a.totalKills ~= b.totalKills then
+            return a.totalKills > b.totalKills
+        end
+        if a.lastKillAt ~= b.lastKillAt then
+            return a.lastKillAt > b.lastKillAt
+        end
+        return a.nameLower < b.nameLower
+    end)
+
+    for idx = 1, #rows do
+        rows[idx].rankPosition = idx
+    end
+
+    return {
+        rows = rows,
+        totalRuns = totalRuns,
+        totalParticipations = totalParticipations,
+        activePlayersCount = #rows,
+        maxKills = maxKills,
+        topPlayer = rows[1],
         periodDays = periodDays or 0,
     }
 end

@@ -129,10 +129,14 @@ function ActivityController:initHooks()
     SLASH_GUILDMANAGER_ACTIVITY2 = "/gmactivity"
     SLASH_GUILDMANAGER_ACTIVITY3 = "/gmrecrutamento"
     SLASH_GUILDMANAGER_ACTIVITY4 = "/gmaddonuso"
+    SLASH_GUILDMANAGER_ACTIVITY5 = "/gmmasmorras"
+    SLASH_GUILDMANAGER_ACTIVITY6 = "/gmdungeons"
     SlashCmdList["GUILDMANAGER_ACTIVITY"] = function(msg)
         local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
         if arg == "addon" or arg == "uso" or arg == "usage" then
             self:show("ADDON_USAGE")
+        elseif arg == "masmorras" or arg == "masmorra" or arg == "dungeons" or arg == "dungeon" or arg == "dg" then
+            self:show("DUNGEONS")
         elseif arg == "rec" or arg == "recrutamento" or arg == "recruitment" then
             self:show("RECRUITMENT")
         else
@@ -173,6 +177,13 @@ function ActivityController:refresh(periodDays)
     if activeTab == "ADDON_USAGE" then
         local addonData = self._activityService:getAddonUsageDashboardData()
         self._activityView:setAddonUsageData(addonData)
+    elseif activeTab == "DUNGEONS" then
+        local days = periodDays
+        if days == nil and self._activityView.getSelectedDungeonPeriodDays then
+            days = self._activityView:getSelectedDungeonPeriodDays()
+        end
+        local dgData = self._activityService:getDungeonDashboardData(days)
+        self._activityView:setDungeonData(dgData)
     else
         local days = periodDays
         if days == nil and self._activityView.getSelectedPeriodDays then

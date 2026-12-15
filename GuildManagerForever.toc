@@ -39,6 +39,7 @@ Services/LocationService.lua
 Services/SyncService.lua
 Services/ProfessionService.lua
 Services/RewardService.lua
+Services/DungeonService.lua
 Services/ActivityService.lua
 
 Views/NavigationHelper.lua

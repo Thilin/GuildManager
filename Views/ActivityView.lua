@@ -52,6 +52,9 @@ local REC_ROW_HEIGHT = 29
 local ADDON_VISIBLE_ROWS = 12
 local ADDON_ROW_HEIGHT = 29
 
+local DUNGEON_VISIBLE_ROWS = 12
+local DUNGEON_ROW_HEIGHT = 29
+
 local function getCurL()
     return (_G.GM and _G.GM.L) or _G.L or L
 end
@@ -147,7 +150,7 @@ function ActivityView:new()
     local instance = setmetatable({}, self)
     instance._frame = nil
     instance._sideTabs = nil
-    instance._activeSubTab = "RECRUITMENT" -- "RECRUITMENT" | "ADDON_USAGE"
+    instance._activeSubTab = "RECRUITMENT" -- "RECRUITMENT" | "ADDON_USAGE" | "DUNGEONS"
 
     -- Estado da aba Recrutamento
     instance._recData = nil
@@ -169,6 +172,16 @@ function ActivityView:new()
     instance._addonSortField = "status"
     instance._addonSortAsc = false
 
+    -- Estado da aba Masmorras em Grupo
+    instance._dgData = nil
+    instance._dgFilteredRows = {}
+    instance._dgRows = {}
+    instance._dgOffset = 0
+    instance._dgSearchText = ""
+    instance._dgPeriodDays = 0 -- 0 = todos, 30 = 30 dias, 7 = 7 dias
+    instance._dgSortField = "totalKills"
+    instance._dgSortAsc = false
+
     instance._onRefreshCallback = nil
     instance._onVerifyAddonCallback = nil
     instance._onMemberClickCallback = nil
@@ -184,6 +197,7 @@ function ActivityView:getFrame() return self._frame end
 function ActivityView:isShown() return self._frame and self._frame:IsShown() or false end
 function ActivityView:getActiveSubTab() return self._activeSubTab or "RECRUITMENT" end
 function ActivityView:getSelectedPeriodDays() return self._recPeriodDays or 0 end
+function ActivityView:getSelectedDungeonPeriodDays() return self._dgPeriodDays or 0 end
 
 -- =========================================================================
 -- CONSTRUÇÃO DA SUB-ABA: RECRUTAMENTO (APENAS MEMBROS COM >= 1 RECRUTAMENTO)
@@ -932,8 +946,20 @@ function ActivityView:createUI()
     end)
     self._subTabAddonBtn = subTabAddonBtn
 
+    local subTabDungeonBtn = CreateFrame("Button", nil, topBar, template)
+    subTabDungeonBtn:SetSize(165, 25)
+    subTabDungeonBtn:SetPoint("LEFT", subTabAddonBtn, "RIGHT", 8, 0)
+    if subTabDungeonBtn.SetBackdrop then subTabDungeonBtn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+    subTabDungeonBtn.text = subTabDungeonBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    subTabDungeonBtn.text:SetPoint("CENTER", subTabDungeonBtn, "CENTER", 0, 0)
+    subTabDungeonBtn:SetScript("OnClick", function()
+        self:switchSubTab("DUNGEONS")
+    end)
+    self._subTabDungeonBtn = subTabDungeonBtn
+
     self:createRecruitmentUI(frame)
     self:createAddonUsageUI(frame)
+    self:createDungeonsUI(frame)
 
     if _G.GM and _G.GM.createNavigationSideTabs then
         self._sideTabs = _G.GM.createNavigationSideTabs(frame, "activity", self)
@@ -947,28 +973,38 @@ end
 -- SUB-ABAS, FILTROS E RENDERIZAÇÃO
 -- =========================================================================
 
----@param subTab string @"RECRUITMENT"|"ADDON_USAGE"
+---@param subTab string @"RECRUITMENT"|"ADDON_USAGE"|"DUNGEONS"
 ---@param skipRefresh boolean|nil
 function ActivityView:switchSubTab(subTab, skipRefresh)
-    local target = (subTab == "ADDON_USAGE") and "ADDON_USAGE" or "RECRUITMENT"
+    local target = "RECRUITMENT"
+    if subTab == "ADDON_USAGE" then
+        target = "ADDON_USAGE"
+    elseif subTab == "DUNGEONS" then
+        target = "DUNGEONS"
+    end
     self._activeSubTab = target
 
-    local isRec = (target == "RECRUITMENT")
     if self._recruitmentContainer then
-        if isRec then self._recruitmentContainer:Show() else self._recruitmentContainer:Hide() end
+        if target == "RECRUITMENT" then self._recruitmentContainer:Show() else self._recruitmentContainer:Hide() end
     end
     if self._addonUsageContainer then
-        if not isRec then self._addonUsageContainer:Show() else self._addonUsageContainer:Hide() end
+        if target == "ADDON_USAGE" then self._addonUsageContainer:Show() else self._addonUsageContainer:Hide() end
+    end
+    if self._dungeonsContainer then
+        if target == "DUNGEONS" then self._dungeonsContainer:Show() else self._dungeonsContainer:Hide() end
     end
 
     self:updateSubTabButtonsVisual()
     if not skipRefresh then
         if self._onRefreshCallback and self:isShown() then
-            self._onRefreshCallback(self._recPeriodDays)
-        elseif isRec then
+            local pDays = (target == "DUNGEONS") and self._dgPeriodDays or self._recPeriodDays
+            self._onRefreshCallback(pDays)
+        elseif target == "RECRUITMENT" then
             self:applyRecruitmentFilters()
-        else
+        elseif target == "ADDON_USAGE" then
             self:applyAddonUsageFilters()
+        else
+            self:applyDungeonFilters()
         end
     end
 end
@@ -977,6 +1013,7 @@ function ActivityView:updateSubTabButtonsVisual()
     local curL = getCurL()
     stylePillButton(self._subTabRecBtn, curL["ACTIVITY_SUBTAB_RECRUITMENT"] or "Recrutamento", self._activeSubTab == "RECRUITMENT")
     stylePillButton(self._subTabAddonBtn, curL["ACTIVITY_SUBTAB_ADDON_USAGE"] or "Uso do Addon", self._activeSubTab == "ADDON_USAGE")
+    stylePillButton(self._subTabDungeonBtn, curL["ACTIVITY_SUBTAB_DUNGEONS"] or "Masmorras", self._activeSubTab == "DUNGEONS")
 end
 
 -- --- Recrutamento ---
@@ -1408,13 +1445,21 @@ function ActivityView:updateLocale(skipRender)
     if self._addonVerifyBtn then self._addonVerifyBtn:SetText(curL["ACTIVITY_ADDON_BTN_VERIFY"] or "Verificar Online") end
     if self._addonFooterRight then self._addonFooterRight:SetText(curL["ACTIVITY_ADDON_FOOTER_NOTE"] or "Verifica automaticamente ao logar se membros registrados continuam com o addon ativo.") end
 
+    if self._dgSearchPlaceholder then self._dgSearchPlaceholder:SetText(curL["ACTIVITY_DG_SEARCH_PH"] or "Buscar por jogador ou masmorra...") end
+    if self._dgRefreshBtn then self._dgRefreshBtn:SetText(curL["BTN_REFRESH"] or "Atualizar") end
+    if self._dgFooterRight then self._dgFooterRight:SetText(curL["ACTIVITY_DG_FOOTER_NOTE"] or "Contabiliza chefes finais abatidos em grupos com 3+ membros da guilda • Sincronizado P2P.") end
+
     self:updateSubTabButtonsVisual()
     self:updateRecruitmentFilterVisuals()
     self:updateAddonFilterVisuals()
+    self:updateDungeonFilterVisuals()
     if not skipRender then
         if self._activeSubTab == "ADDON_USAGE" then
             self:renderAddonKpiCards()
             self:applyAddonUsageFilters()
+        elseif self._activeSubTab == "DUNGEONS" then
+            self:renderDungeonKpiCards()
+            self:applyDungeonFilters()
         else
             self:renderKpiCards()
             self:applyRecruitmentFilters()
@@ -1433,9 +1478,12 @@ function ActivityView:show()
     end
     self:updateLocale(true)
     if self._onRefreshCallback then
-        self._onRefreshCallback(self._recPeriodDays)
+        local pDays = (self._activeSubTab == "DUNGEONS") and self._dgPeriodDays or self._recPeriodDays
+        self._onRefreshCallback(pDays)
     elseif self._activeSubTab == "ADDON_USAGE" then
         self:applyAddonUsageFilters()
+    elseif self._activeSubTab == "DUNGEONS" then
+        self:applyDungeonFilters()
     else
         self:applyRecruitmentFilters()
     end
@@ -1445,6 +1493,536 @@ end
 function ActivityView:hide()
     if self._frame then
         self._frame:Hide()
+    end
+end
+
+-- =========================================================================
+-- CONSTRUÇÃO E RENDERIZAÇÃO DA SUB-ABA: MASMORRAS EM GRUPO DA GUILDA
+-- =========================================================================
+
+function ActivityView:createDungeonsUI(parent)
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local container = CreateFrame("Frame", nil, parent)
+    container:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, -90)
+    container:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -16, 12)
+    container:Hide()
+    self._dungeonsContainer = container
+
+    -- 1. Faixa de 4 Cards KPI (altura 64px)
+    local kpiBar = CreateFrame("Frame", nil, container)
+    kpiBar:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
+    kpiBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", 0, 0)
+    kpiBar:SetHeight(64)
+
+    self._dgKpiRunsCard = createKpiCardHelper(kpiBar, 0, 278, 0.95, 0.72, 0.22)
+    self._dgKpiPlayersCard = createKpiCardHelper(kpiBar, 290, 278, 0.25, 0.72, 0.95)
+    self._dgKpiPartsCard = createKpiCardHelper(kpiBar, 580, 278, 0.18, 0.80, 0.44)
+    self._dgKpiTopCard = createKpiCardHelper(kpiBar, 870, 278, 0.85, 0.55, 0.95)
+
+    -- 2. Barra de Filtros (período + busca + atualizar)
+    local filterBar = CreateFrame("Frame", nil, container)
+    filterBar:SetPoint("TOPLEFT", kpiBar, "BOTTOMLEFT", 0, -6)
+    filterBar:SetPoint("TOPRIGHT", kpiBar, "BOTTOMRIGHT", 0, -6)
+    filterBar:SetHeight(26)
+
+    local function createFilterPill(anchor, relPoint, xOff, width, onClick)
+        local btn = CreateFrame("Button", nil, filterBar, template)
+        btn:SetSize(width, 24)
+        btn:SetPoint("LEFT", anchor, relPoint, xOff, 0)
+        if btn.SetBackdrop then btn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+        btn.text = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        btn.text:SetPoint("CENTER", btn, "CENTER", 0, 0)
+        btn:SetScript("OnClick", onClick)
+        return btn
+    end
+
+    self._dgPeriodBtnAll = createFilterPill(filterBar, "LEFT", 0, 114, function()
+        self:setDungeonPeriod(0)
+    end)
+    self._dgPeriodBtn30 = createFilterPill(self._dgPeriodBtnAll, "RIGHT", 6, 120, function()
+        self:setDungeonPeriod(30)
+    end)
+    self._dgPeriodBtn7 = createFilterPill(self._dgPeriodBtn30, "RIGHT", 6, 114, function()
+        self:setDungeonPeriod(7)
+    end)
+
+    local refreshBtn = CreateFrame("Button", nil, filterBar, "UIPanelButtonTemplate")
+    refreshBtn:SetSize(96, 24)
+    refreshBtn:SetPoint("RIGHT", filterBar, "RIGHT", 0, 0)
+    refreshBtn:SetScript("OnClick", function()
+        if self._onRefreshCallback then
+            self._onRefreshCallback(self._dgPeriodDays)
+        end
+    end)
+    self._dgRefreshBtn = refreshBtn
+
+    local searchEB = CreateFrame("EditBox", nil, filterBar, template)
+    searchEB:SetSize(250, 24)
+    searchEB:SetPoint("RIGHT", refreshBtn, "LEFT", -8, 0)
+    styleEditBox(searchEB)
+    local searchPh = searchEB:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    searchPh:SetPoint("LEFT", searchEB, "LEFT", 8, 0)
+    self._dgSearchPlaceholder = searchPh
+
+    searchEB:SetScript("OnTextChanged", function(eb)
+        local txt = eb:GetText() or ""
+        if txt == "" then searchPh:Show() else searchPh:Hide() end
+        self._dgSearchText = txt:lower():match("^%s*(.-)%s*$") or ""
+        self._dgOffset = 0
+        self._dgSearchToken = (self._dgSearchToken or 0) + 1
+        local tok = self._dgSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                if self._dgSearchToken == tok and self:isShown() and self._activeSubTab == "DUNGEONS" then
+                    self:applyDungeonFilters()
+                end
+            end)
+        else
+            self:applyDungeonFilters()
+        end
+    end)
+    self._dgSearchEB = searchEB
+
+    -- 3. Tabela principal de Ranking de Masmorras
+    local tableBox = CreateFrame("Frame", nil, container, template)
+    tableBox:SetPoint("TOPLEFT", filterBar, "BOTTOMLEFT", 0, -6)
+    tableBox:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 24)
+    if tableBox.SetBackdrop then
+        tableBox:SetBackdrop(CONTAINER_BACKDROP)
+        tableBox:SetBackdropColor(PALETTE.INSET_BG[1], PALETTE.INSET_BG[2], PALETTE.INSET_BG[3], PALETTE.INSET_BG[4])
+        tableBox:SetBackdropBorderColor(PALETTE.INSET_BORDER[1], PALETTE.INSET_BORDER[2], PALETTE.INSET_BORDER[3], PALETTE.INSET_BORDER[4])
+    end
+
+    local colHeader = CreateFrame("Frame", nil, tableBox)
+    colHeader:SetPoint("TOPLEFT", tableBox, "TOPLEFT", 8, -8)
+    colHeader:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -28, -8)
+    colHeader:SetHeight(24)
+
+    local colHeaderBg = colHeader:CreateTexture(nil, "BACKGROUND")
+    colHeaderBg:SetAllPoints(colHeader)
+    colHeaderBg:SetColorTexture(0.14, 0.09, 0.03, 0.92)
+
+    local function createSortableHeader(x, width, align, sortField)
+        local btn = CreateFrame("Button", nil, colHeader)
+        btn:SetPoint("TOPLEFT", colHeader, "TOPLEFT", x, 0)
+        btn:SetSize(width, 24)
+        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        txt:SetPoint("LEFT", btn, "LEFT", 4, 0)
+        txt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+        txt:SetJustifyH(align or "LEFT")
+        btn.text = txt
+        btn.sortField = sortField
+        btn:SetScript("OnClick", function(b)
+            if not b.sortField then return end
+            if self._dgSortField == b.sortField then
+                self._dgSortAsc = not self._dgSortAsc
+            else
+                self._dgSortField = b.sortField
+                self._dgSortAsc = (b.sortField == "name" or b.sortField == "rankIndex")
+            end
+            self._dgOffset = 0
+            self:applyDungeonFilters()
+        end)
+        return btn
+    end
+
+    self._dgHdrPos = createSortableHeader(4, 42, "CENTER", nil)
+    self._dgHdrMember = createSortableHeader(50, 235, "LEFT", "name")
+    self._dgHdrRank = createSortableHeader(290, 145, "LEFT", "rankIndex")
+    self._dgHdrKills = createSortableHeader(440, 240, "LEFT", "totalKills")
+    self._dgHdrLastDg = createSortableHeader(690, 265, "LEFT", "lastDungeon")
+    self._dgHdrLastDate = createSortableHeader(960, 145, "CENTER", "lastKillAt")
+
+    -- ScrollBar vertical (OnValueChanged SEMPRE antes de SetMinMaxValues/SetValue!)
+    tableBox.SetVerticalScroll = tableBox.SetVerticalScroll or function() end
+    local scrollBar = CreateFrame("Slider", "GM_ActivityDungeonScrollBar", tableBox, "UIPanelScrollBarTemplate")
+    scrollBar:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -6, -48)
+    scrollBar:SetPoint("BOTTOMRIGHT", tableBox, "BOTTOMRIGHT", -6, 22)
+    scrollBar:SetScript("OnValueChanged", function(_, val)
+        local newOff = math.floor((val or 0) + 0.5)
+        if newOff ~= self._dgOffset then
+            self._dgOffset = newOff
+            self:renderDungeonRows()
+        end
+    end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
+
+    local upBtn = _G["GM_ActivityDungeonScrollBarScrollUpButton"]
+    if upBtn then
+        upBtn:SetScript("OnClick", function()
+            scrollBar:SetValue(math.max(0, self._dgOffset - 1))
+        end)
+    end
+    local downBtn = _G["GM_ActivityDungeonScrollBarScrollDownButton"]
+    if downBtn then
+        downBtn:SetScript("OnClick", function()
+            local _, maxVal = scrollBar:GetMinMaxValues()
+            scrollBar:SetValue(math.min(maxVal or 0, self._dgOffset + 1))
+        end)
+    end
+    self._dgScrollBar = scrollBar
+
+    tableBox:EnableMouseWheel(true)
+    tableBox:SetScript("OnMouseWheel", function(_, delta)
+        local _, maxVal = scrollBar:GetMinMaxValues()
+        local target = math.max(0, math.min(maxVal or 0, self._dgOffset - (delta * 3)))
+        scrollBar:SetValue(target)
+    end)
+
+    -- Pool fixo de 12 linhas (zero frame leak)
+    self._dgRows = {}
+    for i = 1, DUNGEON_VISIBLE_ROWS do
+        local row = CreateFrame("Button", nil, tableBox)
+        row:SetPoint("TOPLEFT", colHeader, "BOTTOMLEFT", 0, -4 - ((i - 1) * DUNGEON_ROW_HEIGHT))
+        row:SetPoint("TOPRIGHT", colHeader, "BOTTOMRIGHT", 0, -4 - ((i - 1) * DUNGEON_ROW_HEIGHT))
+        row:SetHeight(DUNGEON_ROW_HEIGHT)
+
+        local bg = row:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints(row)
+        local baseColor = (i % 2 == 0) and PALETTE.ROW_EVEN or PALETTE.ROW_ODD
+        bg:SetColorTexture(baseColor[1], baseColor[2], baseColor[3], baseColor[4])
+        row.bg = bg
+        row.baseColor = baseColor
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints(row)
+        hl:SetColorTexture(1.0, 0.78, 0.25, 0.14)
+
+        local posTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        posTxt:SetPoint("LEFT", row, "LEFT", 4, 0)
+        posTxt:SetWidth(42)
+        posTxt:SetJustifyH("CENTER")
+        row.posTxt = posTxt
+
+        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        nameTxt:SetPoint("LEFT", row, "LEFT", 50, 0)
+        nameTxt:SetWidth(235)
+        nameTxt:SetJustifyH("LEFT")
+        nameTxt:SetWordWrap(false)
+        row.nameTxt = nameTxt
+
+        local rankTxt = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        rankTxt:SetPoint("LEFT", row, "LEFT", 290, 0)
+        rankTxt:SetWidth(145)
+        rankTxt:SetJustifyH("LEFT")
+        rankTxt:SetWordWrap(false)
+        row.rankTxt = rankTxt
+
+        local barBg = row:CreateTexture(nil, "ARTWORK")
+        barBg:SetPoint("LEFT", row, "LEFT", 444, 0)
+        barBg:SetSize(165, 13)
+        barBg:SetColorTexture(0.08, 0.06, 0.03, 0.88)
+        row.barBg = barBg
+
+        local barFill = row:CreateTexture(nil, "OVERLAY")
+        barFill:SetPoint("LEFT", barBg, "LEFT", 0, 0)
+        barFill:SetSize(1, 13)
+        barFill:SetColorTexture(0.20, 0.78, 0.55, 0.85)
+        row.barFill = barFill
+
+        local killsTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        killsTxt:SetPoint("LEFT", barBg, "RIGHT", 8, 0)
+        killsTxt:SetWidth(60)
+        killsTxt:SetJustifyH("LEFT")
+        row.killsTxt = killsTxt
+
+        local lastDgTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lastDgTxt:SetPoint("LEFT", row, "LEFT", 690, 0)
+        lastDgTxt:SetWidth(265)
+        lastDgTxt:SetJustifyH("LEFT")
+        lastDgTxt:SetWordWrap(false)
+        row.lastDgTxt = lastDgTxt
+
+        local lastDateTxt = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        lastDateTxt:SetPoint("LEFT", row, "LEFT", 960, 0)
+        lastDateTxt:SetWidth(145)
+        lastDateTxt:SetJustifyH("CENTER")
+        row.lastDateTxt = lastDateTxt
+
+        row:SetScript("OnEnter", function(selfBtn)
+            local d = selfBtn.rowData
+            if not d or not GameTooltip then return end
+            local curL = getCurL()
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            GameTooltip:ClearLines()
+            GameTooltip:AddLine(colorizeMemberName(d.name, d.class), 1, 1, 1)
+            if d.rankName and d.rankName ~= "" then
+                GameTooltip:AddLine(d.rankName, 0.72, 0.72, 0.72)
+            end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_DG_TT_TOTAL"] or "Masmorras em grupo:", tostring(d.totalKills or 0), 0.85, 0.85, 0.85, 1.0, 0.82, 0.15)
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_DG_TT_UNIQUE"] or "Masmorras distintas:", tostring(d.uniqueDungeons or 0), 0.85, 0.85, 0.85, 0.25, 0.80, 0.95)
+            if d.lastDungeonName and d.lastDungeonName ~= "" then
+                GameTooltip:AddDoubleLine(curL["ACTIVITY_DG_TT_LAST_DG"] or "Última masmorra:", d.lastDungeonName, 0.85, 0.85, 0.85, 0.30, 0.90, 0.55)
+            end
+
+            if d.topDungeons and #d.topDungeons > 0 then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(curL["ACTIVITY_DG_TT_TOP_LIST"] or "Masmorras mais concluídas:", 1.0, 0.82, 0.0)
+                local maxShow = math.min(#d.topDungeons, 5)
+                for idx = 1, maxShow do
+                    local td = d.topDungeons[idx]
+                    GameTooltip:AddDoubleLine("• " .. (td.name or "?"), tostring(td.count or 0) .. "x", 0.90, 0.90, 0.90, 1.0, 0.85, 0.35)
+                end
+            end
+
+            if d.recentRuns and #d.recentRuns > 0 then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(curL["ACTIVITY_DG_TT_RECENT"] or "Últimas conclusões:", 1.0, 0.82, 0.0)
+                local maxR = math.min(#d.recentRuns, 5)
+                for idx = 1, maxR do
+                    local rr = d.recentRuns[idx]
+                    local left = string.format("%s — %s", (rr.date ~= "" and rr.date or "?"), rr.dungeonName or "?")
+                    local right = (rr.bossName and rr.bossName ~= "") and rr.bossName or ""
+                    GameTooltip:AddDoubleLine(left, right, 0.82, 0.92, 0.85, 0.72, 0.72, 0.72)
+                end
+            end
+
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(curL["ACTIVITY_TT_CLICK_PROFILE"] or "Clique para abrir o perfil do membro.", 0.55, 0.78, 1.0)
+            GameTooltip:Show()
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        row:SetScript("OnClick", function(selfBtn)
+            local d = selfBtn.rowData
+            if d and self._onMemberClickCallback then
+                self._onMemberClickCallback(d.member or d.name)
+            end
+        end)
+
+        row:Hide()
+        self._dgRows[i] = row
+    end
+
+    local emptyTxt = tableBox:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    emptyTxt:SetPoint("CENTER", tableBox, "CENTER", 0, -10)
+    emptyTxt:Hide()
+    self._dgEmptyText = emptyTxt
+
+    local footerLeft = container:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    footerLeft:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", 4, 2)
+    self._dgFooterLeft = footerLeft
+
+    local footerRight = container:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    footerRight:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -4, 2)
+    self._dgFooterRight = footerRight
+end
+
+function ActivityView:setDungeonPeriod(days)
+    local d = tonumber(days) or 0
+    if d == self._dgPeriodDays then return end
+    self._dgPeriodDays = d
+    self._dgOffset = 0
+    self:updateDungeonFilterVisuals()
+    if self._onRefreshCallback then
+        self._onRefreshCallback(d)
+    end
+end
+
+function ActivityView:updateDungeonFilterVisuals()
+    local curL = getCurL()
+    stylePillButton(self._dgPeriodBtnAll, curL["ACTIVITY_PERIOD_ALL"] or "Todo o período", self._dgPeriodDays == 0)
+    stylePillButton(self._dgPeriodBtn30, curL["ACTIVITY_PERIOD_30D"] or "Últimos 30 dias", self._dgPeriodDays == 30)
+    stylePillButton(self._dgPeriodBtn7, curL["ACTIVITY_PERIOD_7D"] or "Últimos 7 dias", self._dgPeriodDays == 7)
+end
+
+function ActivityView:setDungeonData(data)
+    self._dgData = data or {
+        rows = {},
+        totalRuns = 0,
+        totalParticipations = 0,
+        activePlayersCount = 0,
+        maxKills = 0,
+        topPlayer = nil,
+    }
+    self:renderDungeonKpiCards()
+    self:applyDungeonFilters()
+end
+
+function ActivityView:renderDungeonKpiCards()
+    local d = self._dgData or {}
+    local curL = getCurL()
+
+    if self._dgKpiRunsCard then
+        self._dgKpiRunsCard.label:SetText(curL["ACTIVITY_DG_KPI_RUNS"] or "MASMORRAS CONCLUÍDAS")
+        self._dgKpiRunsCard.value:SetText("|cffffd200" .. tostring(d.totalRuns or 0) .. "|r")
+        self._dgKpiRunsCard.sub:SetText("|cff999999" .. (curL["ACTIVITY_DG_KPI_RUNS_SUB"] or "chefes finais em grupo da guilda (3+)") .. "|r")
+    end
+
+    if self._dgKpiPlayersCard then
+        self._dgKpiPlayersCard.label:SetText(curL["ACTIVITY_DG_KPI_PLAYERS"] or "JOGADORES PARTICIPANTES")
+        self._dgKpiPlayersCard.value:SetText("|cff33ccff" .. tostring(d.activePlayersCount or 0) .. "|r")
+        self._dgKpiPlayersCard.sub:SetText("|cff999999" .. (curL["ACTIVITY_DG_KPI_PLAYERS_SUB"] or "membros com 1+ masmorra em grupo") .. "|r")
+    end
+
+    if self._dgKpiPartsCard then
+        self._dgKpiPartsCard.label:SetText(curL["ACTIVITY_DG_KPI_PARTS"] or "PARTICIPAÇÕES TOTAIS")
+        self._dgKpiPartsCard.value:SetText("|cff2ecc71" .. tostring(d.totalParticipations or 0) .. "|r")
+        local avg = ((d.totalRuns or 0) > 0) and string.format("%.1f", (d.totalParticipations or 0) / d.totalRuns) or "0.0"
+        local subFmt = curL["ACTIVITY_DG_KPI_PARTS_SUB_FMT"] or "média de %s membros da guilda por grupo"
+        self._dgKpiPartsCard.sub:SetText("|cff999999" .. string.format(subFmt, avg) .. "|r")
+    end
+
+    if self._dgKpiTopCard then
+        self._dgKpiTopCard.label:SetText(curL["ACTIVITY_DG_KPI_TOP"] or "LÍDER EM MASMORRAS")
+        if d.topPlayer then
+            self._dgKpiTopCard.value:SetText(colorizeMemberName(d.topPlayer.name, d.topPlayer.class))
+            local subFmt = curL["ACTIVITY_DG_KPI_TOP_SUB_FMT"] or "%d masmorra(s) • %d distinta(s)"
+            self._dgKpiTopCard.sub:SetText("|cffcccccc" .. string.format(subFmt, d.topPlayer.totalKills or 0, d.topPlayer.uniqueDungeons or 0) .. "|r")
+        else
+            self._dgKpiTopCard.value:SetText("|cff666666-|r")
+            self._dgKpiTopCard.sub:SetText("|cff888888" .. (curL["ACTIVITY_DG_KPI_NONE"] or "Nenhuma masmorra registrada ainda") .. "|r")
+        end
+    end
+end
+
+function ActivityView:applyDungeonFilters()
+    local rows = (self._dgData and self._dgData.rows) or {}
+    local filtered = {}
+    local q = self._dgSearchText or ""
+
+    for i = 1, #rows do
+        local r = rows[i]
+        local ok = true
+        if q ~= "" then
+            local nameMatch = r.nameLower and r.nameLower:find(q, 1, true)
+            local rankMatch = r.rankName and r.rankName:lower():find(q, 1, true)
+            local dgMatch = r.lastDungeonName and r.lastDungeonName:lower():find(q, 1, true)
+            if not nameMatch and not rankMatch and not dgMatch then
+                ok = false
+            end
+        end
+        if ok then
+            filtered[#filtered + 1] = r
+        end
+    end
+
+    local field = self._dgSortField or "totalKills"
+    local asc = self._dgSortAsc == true
+
+    table.sort(filtered, function(a, b)
+        if field == "name" then
+            if a.nameLower ~= b.nameLower then
+                return asc and (a.nameLower < b.nameLower) or (a.nameLower > b.nameLower)
+            end
+        elseif field == "rankIndex" then
+            if a.rankIndex ~= b.rankIndex then
+                return asc and (a.rankIndex < b.rankIndex) or (a.rankIndex > b.rankIndex)
+            end
+        elseif field == "lastDungeon" then
+            local da = (a.lastDungeonName or ""):lower()
+            local db = (b.lastDungeonName or ""):lower()
+            if da ~= db then
+                return asc and (da < db) or (da > db)
+            end
+        elseif field == "lastKillAt" then
+            if (a.lastKillAt or 0) ~= (b.lastKillAt or 0) then
+                return asc and ((a.lastKillAt or 0) < (b.lastKillAt or 0)) or ((a.lastKillAt or 0) > (b.lastKillAt or 0))
+            end
+        else
+            if a.totalKills ~= b.totalKills then
+                return asc and (a.totalKills < b.totalKills) or (a.totalKills > b.totalKills)
+            end
+        end
+        if a.totalKills ~= b.totalKills then
+            return a.totalKills > b.totalKills
+        end
+        if (a.lastKillAt or 0) ~= (b.lastKillAt or 0) then
+            return (a.lastKillAt or 0) > (b.lastKillAt or 0)
+        end
+        return a.nameLower < b.nameLower
+    end)
+
+    self._dgFilteredRows = filtered
+    local maxOffset = math.max(0, #filtered - DUNGEON_VISIBLE_ROWS)
+    if self._dgOffset > maxOffset then
+        self._dgOffset = maxOffset
+    end
+    if self._dgScrollBar then
+        self._dgScrollBar:SetMinMaxValues(0, maxOffset)
+        self._dgScrollBar:SetValue(self._dgOffset)
+    end
+
+    local curL = getCurL()
+    local function sortSuffix(f)
+        if self._dgSortField ~= f then return "" end
+        return self._dgSortAsc and " ▲" or " ▼"
+    end
+    if self._dgHdrPos then self._dgHdrPos.text:SetText("#") end
+    if self._dgHdrMember then self._dgHdrMember.text:SetText((curL["ACTIVITY_COL_MEMBER"] or "JOGADOR") .. sortSuffix("name")) end
+    if self._dgHdrRank then self._dgHdrRank.text:SetText((curL["ACTIVITY_COL_RANK"] or "CARGO") .. sortSuffix("rankIndex")) end
+    if self._dgHdrKills then self._dgHdrKills.text:SetText("|cffffd200" .. (curL["ACTIVITY_DG_COL_KILLS"] or "MASMORRAS EM GRUPO") .. sortSuffix("totalKills") .. "|r") end
+    if self._dgHdrLastDg then self._dgHdrLastDg.text:SetText((curL["ACTIVITY_DG_COL_LAST_DG"] or "ÚLTIMA MASMORRA") .. sortSuffix("lastDungeon")) end
+    if self._dgHdrLastDate then self._dgHdrLastDate.text:SetText((curL["ACTIVITY_DG_COL_LAST_DATE"] or "ÚLTIMA KILL") .. sortSuffix("lastKillAt")) end
+
+    if self._dgFooterLeft then
+        local fmt = curL["ACTIVITY_DG_FOOTER_FMT"] or "Exibindo %d de %d jogador(es) com masmorras em grupo"
+        self._dgFooterLeft:SetText("|cffcccccc" .. string.format(fmt, #filtered, #rows) .. "|r")
+    end
+
+    self:renderDungeonRows()
+end
+
+function ActivityView:renderDungeonRows()
+    local curL = getCurL()
+    local filtered = self._dgFilteredRows or {}
+    local maxKills = (self._dgData and self._dgData.maxKills) or 0
+    if maxKills < 1 then maxKills = 1 end
+
+    if #filtered == 0 then
+        if self._dgEmptyText then
+            self._dgEmptyText:SetText(curL["ACTIVITY_DG_EMPTY"] or "Nenhuma conclusão de masmorra em grupo da guilda registrada neste período.")
+            self._dgEmptyText:Show()
+        end
+    else
+        if self._dgEmptyText then self._dgEmptyText:Hide() end
+    end
+
+    for i = 1, DUNGEON_VISIBLE_ROWS do
+        local row = self._dgRows[i]
+        local d = filtered[self._dgOffset + i]
+        if d then
+            row.rowData = d
+            local rankPos = d.rankPosition or (self._dgOffset + i)
+            if rankPos == 1 then
+                row.posTxt:SetText("|cffffd7001º|r")
+            elseif rankPos == 2 then
+                row.posTxt:SetText("|cffd9d9d92º|r")
+            elseif rankPos == 3 then
+                row.posTxt:SetText("|cffcd7f323º|r")
+            else
+                row.posTxt:SetText("|cff999999" .. tostring(rankPos) .. "º|r")
+            end
+
+            local onlineDot = d.isOnline and "|cff2ecc71●|r " or "|cff555555●|r "
+            row.nameTxt:SetText(onlineDot .. colorizeMemberName(d.name, d.class))
+            row.rankTxt:SetText(d.rankName ~= "" and d.rankName or "-")
+
+            local ratio = math.min(1, math.max(0.04, (d.totalKills or 0) / maxKills))
+            row.barFill:SetWidth(math.max(4, math.floor(165 * ratio)))
+            if rankPos == 1 then
+                row.barFill:SetColorTexture(0.95, 0.72, 0.18, 0.90)
+            elseif rankPos == 2 then
+                row.barFill:SetColorTexture(0.30, 0.75, 0.95, 0.85)
+            elseif rankPos == 3 then
+                row.barFill:SetColorTexture(0.85, 0.50, 0.22, 0.85)
+            else
+                row.barFill:SetColorTexture(0.20, 0.78, 0.50, 0.80)
+            end
+
+            row.killsTxt:SetText("|cffffd200" .. tostring(d.totalKills or 0) .. "|r")
+            row.lastDgTxt:SetText((d.lastDungeonName and d.lastDungeonName ~= "") and ("|cffcccccc" .. d.lastDungeonName .. "|r") or "|cff555555-|r")
+            row.lastDateTxt:SetText((d.lastKillDate and d.lastKillDate ~= "") and ("|cffaaaaaa" .. d.lastKillDate .. "|r") or "|cff555555-|r")
+            row:Show()
+        else
+            row.rowData = nil
+            row:Hide()
+        end
     end
 end
 

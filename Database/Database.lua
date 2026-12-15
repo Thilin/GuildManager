@@ -89,6 +89,10 @@ function Database:init()
         _G.GM_DB.addonUsers = {}
     end
 
+    if type(_G.GM_DB.dungeonRuns) ~= "table" then
+        _G.GM_DB.dungeonRuns = {}
+    end
+
     _G.GM_DB.version = self._version
 
     -- Tenta inicializar com a guilda atual do jogador se já estiver disponível
@@ -113,6 +117,7 @@ function Database:init()
         rewardsDeleted = {},
         rewardsHistory = {},
         addonUsers = {},
+        dungeonRuns = {},
         rosterInitialized = false,
     }
     return self._activeDb
@@ -576,6 +581,27 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     end
     targetDb.rewardsHistory = mergedRewHist
 
+    -- 2.2 Merge do histórico de conclusões de masmorras em grupo da guilda (deduplicado por ID, mais recente primeiro, máx. 2000)
+    local mergedDgRuns = {}
+    local seenDgRuns = {}
+    local function addDgRun(entry)
+        if type(entry) ~= "table" or not entry.id or entry.id == "" or seenDgRuns[entry.id] then return end
+        seenDgRuns[entry.id] = true
+        mergedDgRuns[#mergedDgRuns + 1] = entry
+    end
+    for _, entry in ipairs(olderDb.dungeonRuns or {}) do addDgRun(entry) end
+    for _, entry in ipairs(newerDb.dungeonRuns or {}) do addDgRun(entry) end
+    table.sort(mergedDgRuns, function(a, b)
+        local ta = tonumber(a and a.timestamp) or 0
+        local tb = tonumber(b and b.timestamp) or 0
+        if ta ~= tb then return ta > tb end
+        return tostring(a and a.id or "") > tostring(b and b.id or "")
+    end)
+    while #mergedDgRuns > 2000 do
+        table.remove(mergedDgRuns)
+    end
+    targetDb.dungeonRuns = mergedDgRuns
+
     -- 3. Merge de logs históricos + novos, removendo duplicatas e falsos JOINED gerados pelo split
     local mergedLogs = {}
     local seenLogs = {}
@@ -745,6 +771,7 @@ function Database:getGuildData(guildKey)
             rewardsDeleted = {},
             rewardsHistory = {},
             addonUsers = {},
+            dungeonRuns = {},
             rosterInitialized = false,
         }
     else
@@ -762,6 +789,7 @@ function Database:getGuildData(guildKey)
         if type(g.rewardsDeleted) ~= "table" then g.rewardsDeleted = {} end
         if type(g.rewardsHistory) ~= "table" then g.rewardsHistory = {} end
         if type(g.addonUsers) ~= "table" then g.addonUsers = {} end
+        if type(g.dungeonRuns) ~= "table" then g.dungeonRuns = {} end
     end
 
     return _G.GM_DB.guilds[guildKey]
@@ -825,6 +853,7 @@ function Database:getActiveDatabase()
         rewardsDeleted = {},
         rewardsHistory = {},
         addonUsers = {},
+        dungeonRuns = {},
         rosterInitialized = false,
     }
 end

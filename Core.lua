@@ -120,7 +120,9 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         local rewardView = RewardView:new()
         local rewardController = RewardController:new(rewardService, rewardView)
 
-        local activityService = ActivityService:new(dbTable, memberService, logService, guildRosterService, locationService, syncService)
+        local dungeonService = DungeonService:new(dbTable, memberService, guildRosterService, syncService)
+
+        local activityService = ActivityService:new(dbTable, memberService, logService, guildRosterService, locationService, syncService, dungeonService)
         local activityView = ActivityView:new()
         local activityController = ActivityController:new(activityService, activityView, guildRosterService)
 
@@ -169,6 +171,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         GM.rewardService = rewardService
         GM.rewardView = rewardView
         GM.rewardController = rewardController
+        GM.dungeonService = dungeonService
         GM.activityService = activityService
         GM.activityView = activityView
         GM.activityController = activityController
@@ -190,6 +193,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         professionService:initHooks()
         professionController:initHooks()
         rewardController:initHooks()
+        dungeonService:initHooks()
         activityController:initHooks()
         introController:initHooks()
 
@@ -364,7 +368,7 @@ function GM.switchActiveGuild(guildName, realmName, force)
 
         local targetDb = guildDb
         if not targetDb then
-            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {} }
+            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {} }
         end
 
         if GM.memberRepository and GM.memberRepository.setDatabase then
@@ -396,6 +400,9 @@ function GM.switchActiveGuild(guildName, realmName, force)
             if GM.rewardController and GM.rewardView and GM.rewardView:isShown() then
                 GM.rewardController:refresh()
             end
+        end
+        if GM.dungeonService and GM.dungeonService.setDatabase then
+            GM.dungeonService:setDatabase(targetDb)
         end
         if GM.activityService and GM.activityService.setDatabase then
             GM.activityService:setDatabase(targetDb)

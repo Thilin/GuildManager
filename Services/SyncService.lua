@@ -2021,6 +2021,69 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
     -- =========================================================================
+    -- SINCRONIZAÇÃO P2P DE MASMORRAS EM GRUPO DA GUILDA (DG_REQ / DG_KILL)
+    -- =========================================================================
+    elseif tag == "DG_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        if not self._dungeonP2PResponseScheduled then
+            self._dungeonP2PResponseScheduled = true
+            local jitter = 1.2 + (math.random(0, 32) / 10.0)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._dungeonP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    pcall(function() self:broadcastKnownDungeonRunsP2P(true, 45) end)
+                end)
+            else
+                self._dungeonP2PResponseScheduled = false
+                pcall(function() self:broadcastKnownDungeonRunsP2P(true, 45) end)
+            end
+        end
+
+    elseif tag == "DG_KILL" then
+        local dId = arg1 or ""
+        local dTs = tonumber(arg2) or getCurrentTimestamp()
+        local dKey = arg3 or ""
+        local dMembersCsv = arg4 or ""
+        if dId == "" or dKey == "" or dMembersCsv == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentDungeonSeen = self._recentDungeonSeen or {}
+        -- Limpeza leve para evitar crescimento ilimitado em sessões longas
+        if not self._lastDungeonSeenPrune or (nowMono - self._lastDungeonSeenPrune) > 300 then
+            self._lastDungeonSeenPrune = nowMono
+            for k, seenAt in pairs(self._recentDungeonSeen) do
+                if (nowMono - (seenAt or 0)) > 300 then
+                    self._recentDungeonSeen[k] = nil
+                end
+            end
+        end
+        self._recentDungeonSeen[dId] = nowMono
+
+        local membersList = {}
+        for nm in string.gmatch(dMembersCsv, "[^,]+") do
+            local trimmed = nm:match("^%s*(.-)%s*$")
+            if trimmed and trimmed ~= "" then
+                membersList[#membersList + 1] = trimmed
+            end
+        end
+        if #membersList < 3 then return end
+
+        if _G.GM and _G.GM.dungeonService and _G.GM.dungeonService.recordDungeonKill then
+            _G.GM.dungeonService:recordDungeonKill({
+                id = dId,
+                timestamp = dTs,
+                dungeonKey = dKey,
+                members = membersList,
+                recordedBy = senderClean,
+            }, true)
+        end
+
+    -- =========================================================================
     -- SOLICITAÇÃO LEVE DE GRUPOS (GRP_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
     elseif tag == "GRP_REQ" then
@@ -2825,6 +2888,88 @@ function SyncService:broadcastRewardHistoryEntry(entry, immediate)
         safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
     else
         self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Solicita aos membros online da guilda o histórico recente de conclusões de masmorras em grupo (P2P).
+---@param queued boolean|nil
+function SyncService:requestDungeonRunsSync(queued)
+    if not (IsInGuild and IsInGuild()) then return end
+    local myName = sanitizeAddonText(self._myPlayerName or (UnitName and UnitName("player")) or "Unknown")
+    local payload = string.format("DG_REQ~%s", myName)
+    if queued then
+        self:enqueuePacket(payload, "GUILD")
+    else
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    end
+end
+
+--- Transmite uma conclusão de masmorra em grupo da guilda (<= 248 bytes).
+---@param runEntry table
+---@param immediate boolean|nil
+function SyncService:broadcastDungeonKill(runEntry, immediate)
+    if type(runEntry) ~= "table" or not (IsInGuild and IsInGuild()) then return end
+    local id = truncateUtf8Bytes(sanitizeAddonText(tostring(runEntry.id or "")), 24)
+    local dKey = truncateUtf8Bytes(sanitizeAddonText(tostring(runEntry.dungeonKey or "")), 22)
+    if id == "" or dKey == "" then return end
+
+    local ts = tonumber(runEntry.timestamp) or getCurrentTimestamp()
+    local prefixStr = string.format("DG_KILL~%s~%d~%s~", id, ts, dKey)
+    local maxMembersBytes = math.max(24, 248 - #prefixStr)
+
+    local parts = {}
+    local curLen = 0
+    for _, m in ipairs(runEntry.members or {}) do
+        local clean = sanitizeAddonText(tostring(m or "")):gsub(",", " ")
+        clean = clean:match("^%s*(.-)%s*$") or ""
+        if clean ~= "" then
+            local addLen = #clean + (curLen > 0 and 1 or 0)
+            if (curLen + addLen) <= maxMembersBytes then
+                parts[#parts + 1] = clean
+                curLen = curLen + addLen
+            else
+                break
+            end
+        end
+    end
+    if #parts < 3 then return end
+
+    local payload = prefixStr .. table.concat(parts, ",")
+    local nowMono = (GetTime and GetTime()) or 0
+    self._recentDungeonSeen = self._recentDungeonSeen or {}
+    self._recentDungeonSeen[id] = nowMono
+
+    if immediate then
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    else
+        self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Transmite o histórico recente de masmorras em grupo da guilda com supressão anti-duplicata.
+---@param queued boolean|nil
+---@param suppressWindow number|nil
+function SyncService:broadcastKnownDungeonRunsP2P(queued, suppressWindow)
+    if not (IsInGuild and IsInGuild()) then return end
+    if not (_G.GM and _G.GM.dungeonService and _G.GM.dungeonService.getAllDungeonRuns) then return end
+
+    local runs = _G.GM.dungeonService:getAllDungeonRuns() or {}
+    if #runs == 0 then return end
+
+    local nowMono = (GetTime and GetTime()) or 0
+    local window = suppressWindow or 0
+    self._recentDungeonSeen = self._recentDungeonSeen or {}
+
+    local maxShare = math.min(#runs, 60)
+    for i = 1, maxShare do
+        local run = runs[i]
+        if type(run) == "table" and run.id and run.id ~= "" then
+            local lastSeen = self._recentDungeonSeen[run.id] or 0
+            if window <= 0 or (nowMono - lastSeen) >= window then
+                self:broadcastDungeonKill(run, not queued)
+                self._recentDungeonSeen[run.id] = nowMono
+            end
+        end
     end
 end
 
@@ -3669,6 +3814,7 @@ function SyncService:forceSyncAll()
     pcall(function()
         self:broadcastKnownGroupsP2P(true, 0)
         self:broadcastAllLFGCards()
+        self:broadcastKnownDungeonRunsP2P(true, 0)
     end)
 
     -- Envia uma solicitação para os colegas também transmitirem o que eles possuem
@@ -3826,6 +3972,7 @@ function SyncService:initHooks()
                 pcall(function() self:requestGroupsSync(true) end)
                 pcall(function() self:requestLFGSync(true) end)
                 pcall(function() self:requestRewardsSync(true) end)
+                pcall(function() self:requestDungeonRunsSync(true) end)
 
                 -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
                 C_Timer.After(4.0, function()
