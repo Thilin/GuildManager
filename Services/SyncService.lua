@@ -1184,6 +1184,9 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
 
     local senderClean = cleanName(sender)
     self:touchPeer(senderClean)
+    if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
+        _G.GM.activityService:recordAddonActive(senderClean)
+    end
 
     local parts = { strsplit("~", message) }
     local tag = parts[1]
@@ -1193,7 +1196,48 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
     -- RECEBIMENTO DE ANÚNCIO DE LOGIN / HELLO
     -- =========================================================================
     if tag == "LOGIN" or tag == "HELLO" then
-        -- O peer já foi registrado em touchPeer() e onPeerLoggedIn foi disparado automaticamente
+        if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
+            local loginName = (arg1 and arg1 ~= "" and cleanName(arg1)) or senderClean
+            _G.GM.activityService:recordAddonActive(loginName, arg2)
+        end
+        return
+
+    -- =========================================================================
+    -- VERIFICAÇÃO DIRECIONADA DE USO DO ADDON (PING_USER / PONG_USER)
+    -- =========================================================================
+    elseif tag == "PING_USER" then
+        local targetLower = (arg1 or ""):lower():match("^%s*(.-)%s*$") or ""
+        if targetLower == "" then return end
+
+        local myBase = cleanName(self._myPlayerName or (UnitName and UnitName("player")) or ""):lower()
+        local myFull = ""
+        if self._memberService and self._memberService.resolvePlayerFullName then
+            myFull = cleanName(self._memberService:resolvePlayerFullName() or ""):lower()
+        end
+        local isTargetMe = (myFull ~= "" and targetLower == myFull)
+            or (myBase ~= "" and targetLower == myBase)
+            or (myFull ~= "" and not targetLower:find("%s") and (myFull:match("^(%S+)") or "") == targetLower)
+
+        if isTargetMe and IsInGuild and IsInGuild() then
+            local myDisplay = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName())
+                or self._myPlayerName or (UnitName and UnitName("player")) or ""
+            local myVer = (_G.GM and _G.GM.locationService and _G.GM.locationService.getLocalAddonVersion and _G.GM.locationService:getLocalAddonVersion()) or ""
+            local safeDisp = tostring(myDisplay):gsub("[\r\n\t~|]+", " ")
+            local safeVer = tostring(myVer):gsub("[\r\n\t~|%s]+", "")
+            local pong = string.format("PONG_USER~%s~%s", safeDisp, safeVer)
+            safeSendAddonMessage(SYNC_PREFIX, pong, "GUILD", nil, "NORMAL")
+        end
+        return
+
+    elseif tag == "PONG_USER" then
+        local respName = (arg1 and arg1 ~= "" and cleanName(arg1)) or senderClean
+        local respVer = (arg2 and arg2 ~= "") and arg2 or nil
+        if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
+            _G.GM.activityService:recordAddonActive(respName, respVer)
+        end
+        if _G.GM and _G.GM.locationService and _G.GM.locationService.touchPeer then
+            _G.GM.locationService:touchPeer(senderClean, respVer and { addonVersion = respVer } or nil)
+        end
         return
 
     -- =========================================================================
@@ -2683,6 +2727,23 @@ local function truncateUtf8Bytes(str, maxBytes)
         cut = cut - 1
     end
     return str:sub(1, cut)
+end
+
+--- Envia um ping leve direcionado para verificar se um membro específico está com o addon ativo.
+---@param targetName string
+function SyncService:sendAddonPingToUser(targetName)
+    if not targetName or targetName == "" or not (IsInGuild and IsInGuild()) then return end
+    local cleanTarget = cleanName(targetName)
+    if cleanTarget == "" then return end
+    local key = cleanTarget:lower()
+    local now = (GetTime and GetTime()) or 0
+    self._lastUserPingSent = self._lastUserPingSent or {}
+    if self._lastUserPingSent[key] and (now - self._lastUserPingSent[key]) < 10.0 then
+        return
+    end
+    self._lastUserPingSent[key] = now
+    local payload = string.format("PING_USER~%s", sanitizeAddonText(cleanTarget))
+    self:enqueuePacket(payload, "GUILD")
 end
 
 --- Solicita à guilda o catálogo de Rewards (Ganhos/Despesas e exclusões).

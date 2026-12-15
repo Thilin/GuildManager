@@ -39,6 +39,7 @@ Services/LocationService.lua
 Services/SyncService.lua
 Services/ProfessionService.lua
 Services/RewardService.lua
+Services/ActivityService.lua
 
 Views/NavigationHelper.lua
 Views/MemberView.lua
@@ -55,6 +56,7 @@ Views/IntroView.lua
 Views/SyncConflictView.lua
 Views/ChangelogView.lua
 Views/RewardView.lua
+Views/ActivityView.lua
 
 Controllers/MemberController.lua
 Controllers/LogController.lua
@@ -67,5 +69,6 @@ Controllers/ChatMentionController.lua
 Controllers/ProfessionController.lua
 Controllers/IntroController.lua
 Controllers/RewardController.lua
+Controllers/ActivityController.lua
 
 Core.lua

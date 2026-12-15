@@ -120,6 +120,10 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         local rewardView = RewardView:new()
         local rewardController = RewardController:new(rewardService, rewardView)
 
+        local activityService = ActivityService:new(dbTable, memberService, logService, guildRosterService, locationService, syncService)
+        local activityView = ActivityView:new()
+        local activityController = ActivityController:new(activityService, activityView, guildRosterService)
+
         local introView = IntroView:new()
         local introController = IntroController:new(introView, memberService, guildRosterService, settingsService, syncService)
 
@@ -165,6 +169,9 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         GM.rewardService = rewardService
         GM.rewardView = rewardView
         GM.rewardController = rewardController
+        GM.activityService = activityService
+        GM.activityView = activityView
+        GM.activityController = activityController
         GM.introView = introView
         GM.introController = introController
         GM.syncConflictView = syncConflictView
@@ -183,6 +190,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         professionService:initHooks()
         professionController:initHooks()
         rewardController:initHooks()
+        activityController:initHooks()
         introController:initHooks()
 
         -- Sanitiza o banco de dados contra duplicatas espúrias geradas por loops de eventos da Blizzard
@@ -212,6 +220,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
                 if minimapButton and minimapButton.updateLocale then minimapButton:updateLocale() end
                 if professionView and professionView.updateLocale then professionView:updateLocale() end
                 if rewardView and rewardView.updateLocale then rewardView:updateLocale() end
+                if activityView and activityView.updateLocale then activityView:updateLocale() end
                 if introView and introView.updateLocale then introView:updateLocale() end
                 if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
             end)
@@ -232,6 +241,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         if minimapButton and minimapButton.updateLocale then minimapButton:updateLocale() end
         if professionView and professionView.updateLocale then professionView:updateLocale() end
         if rewardView and rewardView.updateLocale then rewardView:updateLocale() end
+        if activityView and activityView.updateLocale then activityView:updateLocale() end
         if introView and introView.updateLocale then introView:updateLocale() end
         if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
 
@@ -354,7 +364,7 @@ function GM.switchActiveGuild(guildName, realmName, force)
 
         local targetDb = guildDb
         if not targetDb then
-            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {} }
+            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {} }
         end
 
         if GM.memberRepository and GM.memberRepository.setDatabase then
@@ -386,6 +396,12 @@ function GM.switchActiveGuild(guildName, realmName, force)
             if GM.rewardController and GM.rewardView and GM.rewardView:isShown() then
                 GM.rewardController:refresh()
             end
+        end
+        if GM.activityService and GM.activityService.setDatabase then
+            GM.activityService:setDatabase(targetDb)
+        end
+        if GM.activityController and GM.activityView and GM.activityView:isShown() then
+            GM.activityController:refresh()
         end
         if GM.settingsService and GM.settingsService.setGuildDatabase then
             GM.settingsService:setGuildDatabase(guildDb)

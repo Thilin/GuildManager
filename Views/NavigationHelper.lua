@@ -159,6 +159,22 @@ local NAV_TABS = {
         end,
     },
     {
+        id = "activity",
+        name = "Activity",
+        icon = "Interface\\Icons\\INV_Banner_03",
+        fallbackIcon = "Interface\\Icons\\INV_Misc_GroupNeedMore",
+        texCoord = { 0.08, 0.92, 0.08, 0.92 },
+        tooltipKey = "TAB_ACTIVITY_TOOLTIP",
+        tooltipDescKey = "TAB_ACTIVITY_TOOLTIP_DESC",
+        fallbackTitle = "Dashboard de Atividades",
+        fallbackDesc = "Acompanhe a atuação e o ranking de recrutamento da guilda (Oficiais e Líder).",
+        getController = function() return (_G.GM and _G.GM.activityController) or _G.activityController end,
+        getViewFrame = function()
+            local v = (_G.GM and _G.GM.activityView) or _G.activityView
+            return (v and v.getFrame and v:getFrame()) or (v and v._frame)
+        end,
+    },
+    {
         id = "settings",
         name = "Settings",
         icon = "Interface\\Icons\\Trade_Engineering",
@@ -218,7 +234,7 @@ function _G.GM.createNavigationSideTabs(parentFrame, activeTabId, viewInstance)
         local btn = CreateFrame("Button", nil, parentFrame, template)
         btn:SetSize(36, 36)
         btn.tabId = tabDef.id
-        btn.requiresOfficer = (tabDef.id == "logs" or tabDef.id == "rewards")
+        btn.requiresOfficer = (tabDef.id == "logs" or tabDef.id == "rewards" or tabDef.id == "activity")
 
         if btn.SetBackdrop then
             btn:SetBackdrop(SIDE_TAB_BACKDROP)

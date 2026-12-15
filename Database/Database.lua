@@ -85,6 +85,10 @@ function Database:init()
         _G.GM_DB.rewardsHistory = {}
     end
 
+    if type(_G.GM_DB.addonUsers) ~= "table" then
+        _G.GM_DB.addonUsers = {}
+    end
+
     _G.GM_DB.version = self._version
 
     -- Tenta inicializar com a guilda atual do jogador se já estiver disponível
@@ -108,6 +112,7 @@ function Database:init()
         rewards = {},
         rewardsDeleted = {},
         rewardsHistory = {},
+        addonUsers = {},
         rosterInitialized = false,
     }
     return self._activeDb
@@ -548,6 +553,7 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     mergeKeyedCollection("professions")
     mergeKeyedCollection("rewards")
     mergeKeyedCollection("rewardsDeleted")
+    mergeKeyedCollection("addonUsers")
 
     -- 2.1 Merge do histórico de Rewards (deduplicado por ID, mais recente primeiro, máx. 1000)
     local mergedRewHist = {}
@@ -738,6 +744,7 @@ function Database:getGuildData(guildKey)
             rewards = {},
             rewardsDeleted = {},
             rewardsHistory = {},
+            addonUsers = {},
             rosterInitialized = false,
         }
     else
@@ -754,6 +761,7 @@ function Database:getGuildData(guildKey)
         if type(g.rewards) ~= "table" then g.rewards = {} end
         if type(g.rewardsDeleted) ~= "table" then g.rewardsDeleted = {} end
         if type(g.rewardsHistory) ~= "table" then g.rewardsHistory = {} end
+        if type(g.addonUsers) ~= "table" then g.addonUsers = {} end
     end
 
     return _G.GM_DB.guilds[guildKey]
@@ -816,6 +824,7 @@ function Database:getActiveDatabase()
         rewards = {},
         rewardsDeleted = {},
         rewardsHistory = {},
+        addonUsers = {},
         rosterInitialized = false,
     }
 end

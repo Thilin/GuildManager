@@ -871,6 +871,9 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
         self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
+        if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
+            _G.GM.activityService:recordAddonActive(finalName, peerData.addonVersion, peerData.classFile)
+        end
         self:notifyListeners("PEER_UPDATE", finalName, peerData)
         if isNewPeer or nameChanged then
             self:notifyListeners("PEER_LIST_CHANGED")
@@ -951,6 +954,9 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
         self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
+        if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
+            _G.GM.activityService:recordAddonActive(finalName, peerData.addonVersion, peerData.classFile)
+        end
         self:notifyListeners("PEER_UPDATE", finalName, peerData)
         if isNewPeer or nameChanged then
             self:notifyListeners("PEER_LIST_CHANGED")

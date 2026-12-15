@@ -1,0 +1,1007 @@
+---@class ActivityService
+---@field private _db table
+---@field private _memberService MemberService|nil
+---@field private _logService LogService|nil
+---@field private _guildRosterService GuildRosterService|nil
+---@field private _locationService LocationService|nil
+---@field private _syncService SyncService|nil
+---@field private _listeners function[]
+ActivityService = {}
+ActivityService.__index = ActivityService
+
+local function getCurrentTimestamp()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
+local function getMonoTime()
+    return (GetTime and GetTime()) or 0
+end
+
+local function cleanCharName(name)
+    if type(name) ~= "string" or name == "" then return "" end
+    local clean = name:match("^[^-]+") or name
+    return clean:match("^%s*(.-)%s*$") or ""
+end
+
+local function formatIsoDate(ts)
+    local t = tonumber(ts) or getCurrentTimestamp()
+    if t > 0 then
+        if date then return date("%Y-%m-%d", t) end
+        if os and os.date then return os.date("%Y-%m-%d", t) end
+    end
+    if date then return date("%Y-%m-%d") end
+    if os and os.date then return os.date("%Y-%m-%d") end
+    return ""
+end
+
+local function parseIsoDateToTimestamp(dateStr)
+    if type(dateStr) ~= "string" or dateStr == "" then return 0 end
+    local y, m, d, hh, mm, ss = dateStr:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[ T]?(%d?%d?):?(%d?%d?):?(%d?%d?)")
+    if not y or not m or not d then return 0 end
+    local tbl = {
+        year = tonumber(y),
+        month = tonumber(m),
+        day = tonumber(d),
+        hour = tonumber(hh) or 12,
+        min = tonumber(mm) or 0,
+        sec = tonumber(ss) or 0,
+    }
+    if time then
+        local ok, ts = pcall(time, tbl)
+        if ok and ts and ts > 0 then return ts end
+    end
+    if os and os.time then
+        local ok, ts = pcall(os.time, tbl)
+        if ok and ts and ts > 0 then return ts end
+    end
+    return 0
+end
+
+local function formatDateShort(dateStr, ts)
+    if type(dateStr) == "string" and dateStr ~= "" then
+        local y, m, d = dateStr:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+        if y and m and d then
+            return y .. "-" .. m .. "-" .. d
+        end
+        return dateStr:sub(1, 10)
+    end
+    if ts and ts > 0 then
+        return formatIsoDate(ts)
+    end
+    return ""
+end
+
+--- Construtor do serviço da Dashboard de Atividades da Guilda.
+---@param db table|nil
+---@param memberService MemberService|nil
+---@param logService LogService|nil
+---@param guildRosterService GuildRosterService|nil
+---@param locationService LocationService|nil
+---@param syncService SyncService|nil
+---@return ActivityService
+function ActivityService:new(db, memberService, logService, guildRosterService, locationService, syncService)
+    local instance = setmetatable({}, self)
+    instance._memberService = memberService
+    instance._logService = logService
+    instance._guildRosterService = guildRosterService
+    instance._locationService = locationService
+    instance._syncService = syncService
+    instance._listeners = {}
+    instance._sessionActiveMono = {}
+    instance._lastOnlineMap = {}
+    instance._hasInitialOnlineSnapshot = false
+    instance._pendingVerify = {}
+    instance._lastPosReqMono = 0
+    instance:setDatabase(db)
+    return instance
+end
+
+--- Atualiza a referência da partição de banco da guilda ativa.
+---@param db table|nil
+function ActivityService:setDatabase(db)
+    self._db = db or {}
+    if type(self._db.addonUsers) ~= "table" then
+        self._db.addonUsers = {}
+    end
+    self._lastOnlineMap = {}
+    self._hasInitialOnlineSnapshot = false
+    self._pendingVerify = {}
+end
+
+function ActivityService:addListener(cb)
+    if type(cb) ~= "function" then return end
+    for _, existing in ipairs(self._listeners) do
+        if existing == cb then return end
+    end
+    table.insert(self._listeners, cb)
+end
+
+function ActivityService:notifyListeners(event, payload)
+    for _, cb in ipairs(self._listeners) do
+        pcall(cb, event, payload)
+    end
+end
+
+--- Verifica se o jogador local é Oficial ou Líder da Guilda (únicos autorizados a acessar a Dashboard de Atividades).
+---@return boolean
+function ActivityService:canAccessActivity()
+    if IsInGuild and not IsInGuild() then
+        return false
+    end
+    if self._guildRosterService and self._guildRosterService.isPlayerOfficerOrLeader then
+        return self._guildRosterService:isPlayerOfficerOrLeader() == true
+    end
+    if IsGuildLeader and IsGuildLeader() then
+        return true
+    end
+    if CanEditOfficerNote and CanEditOfficerNote() then
+        return true
+    end
+    if C_GuildInfo and C_GuildInfo.CanEditOfficerNote and C_GuildInfo.CanEditOfficerNote() then
+        return true
+    end
+    return false
+end
+
+-- =========================================================================
+-- RASTREAMENTO DE USO DO ADDON (REGISTRO + DETECÇÃO DE DESATIVADO AO LOGAR)
+-- =========================================================================
+
+--- Resolve o nome canônico e a entidade Member (se existir) para um personagem da guilda.
+---@param rawName string
+---@param guid string|nil
+---@return string canonicalName, string lowerKey, Member|nil memberObj
+function ActivityService:_resolveCanonicalMember(rawName, guid)
+    local clean = cleanCharName(rawName)
+    local memberObj = nil
+
+    if self._memberService then
+        if guid and guid ~= "" and self._memberService.getMemberByGuid then
+            memberObj = self._memberService:getMemberByGuid(guid)
+        end
+        if not memberObj and clean ~= "" and self._memberService.getMember then
+            memberObj = self._memberService:getMember(clean)
+        end
+        if not memberObj and clean ~= "" and not clean:find("%s") and self._memberService.resolveFullName then
+            local resolved = self._memberService:resolveFullName(clean)
+            if resolved and resolved ~= "" and resolved:find("%s") then
+                clean = cleanCharName(resolved)
+                if self._memberService.getMember then
+                    memberObj = self._memberService:getMember(clean)
+                end
+            end
+        end
+    end
+
+    if memberObj and memberObj.getName then
+        local mName = cleanCharName(memberObj:getName())
+        if mName ~= "" then
+            clean = mName
+        end
+    end
+
+    return clean, clean:lower(), memberObj
+end
+
+--- Migra/localiza uma entrada existente em addonUsers por chave exata, GUID ou primeiro nome legado.
+---@param lowerKey string
+---@param guid string|nil
+---@return table|nil entry, string|nil existingKey
+function ActivityService:_findAddonUserEntry(lowerKey, guid)
+    if type(self._db.addonUsers) ~= "table" then
+        self._db.addonUsers = {}
+    end
+    local store = self._db.addonUsers
+    if lowerKey ~= "" and type(store[lowerKey]) == "table" then
+        return store[lowerKey], lowerKey
+    end
+    if guid and guid ~= "" then
+        for k, entry in pairs(store) do
+            if type(entry) == "table" and entry.guid == guid then
+                return entry, k
+            end
+        end
+    end
+    -- Verifica se existia registro legado apenas com primeiro nome (sem sobrenome) para o mesmo jogador
+    local first = lowerKey:match("^(%S+)")
+    if first and first ~= lowerKey and type(store[first]) == "table" then
+        local cand = store[first]
+        if not guid or guid == "" or not cand.guid or cand.guid == "" or cand.guid == guid then
+            return cand, first
+        end
+    end
+    return nil, nil
+end
+
+--- Registra ou atualiza um membro como usuário ATIVO do Addon (chamado em qualquer sinal GM_POS / GM_SYNC / PONG_USER).
+---@param memberName string
+---@param version string|nil
+---@param classToken string|nil
+---@param guid string|nil
+function ActivityService:recordAddonActive(memberName, version, classToken, guid)
+    if not memberName or memberName == "" then return end
+    if IsInGuild and not IsInGuild() then return end
+
+    local canonicalName, lowerKey, memberObj = self:_resolveCanonicalMember(memberName, guid)
+    if lowerKey == "" then return end
+
+    local effectiveGuid = (guid and guid ~= "" and guid) or (memberObj and memberObj.getGuid and memberObj:getGuid()) or ""
+    local effectiveClass = (classToken and classToken ~= "" and classToken) or (memberObj and memberObj.getClass and memberObj:getClass()) or ""
+
+    if type(self._db.addonUsers) ~= "table" then
+        self._db.addonUsers = {}
+    end
+
+    local entry, oldKey = self:_findAddonUserEntry(lowerKey, effectiveGuid)
+    local nowTs = getCurrentTimestamp()
+    local todayStr = formatIsoDate(nowTs)
+    local nowMono = getMonoTime()
+    local cleanVer = (type(version) == "string") and version:gsub("[:~%s]+", ""):gsub("^[vV]", "") or ""
+
+    local changed = false
+    if not entry then
+        entry = {
+            name = canonicalName,
+            class = effectiveClass,
+            guid = effectiveGuid,
+            firstSeenAt = nowTs,
+            firstSeenDate = todayStr,
+            lastActiveAt = nowTs,
+            lastActiveDate = todayStr,
+            lastLoginAt = nowTs,
+            lastLoginDate = todayStr,
+            lastVersion = cleanVer,
+            status = "ACTIVE",
+            disabledDetectedAt = 0,
+            disabledDetectedDate = "",
+            updatedAt = nowTs,
+        }
+        self._db.addonUsers[lowerKey] = entry
+        changed = true
+    else
+        if oldKey and oldKey ~= lowerKey then
+            self._db.addonUsers[oldKey] = nil
+            self._db.addonUsers[lowerKey] = entry
+            changed = true
+        end
+        if entry.name ~= canonicalName then
+            entry.name = canonicalName
+            changed = true
+        end
+        if effectiveClass ~= "" and entry.class ~= effectiveClass then
+            entry.class = effectiveClass
+        end
+        if effectiveGuid ~= "" and entry.guid ~= effectiveGuid then
+            entry.guid = effectiveGuid
+        end
+        if entry.status ~= "ACTIVE" then
+            entry.status = "ACTIVE"
+            entry.disabledDetectedAt = 0
+            entry.disabledDetectedDate = ""
+            changed = true
+        end
+        if entry.lastActiveDate ~= todayStr then
+            changed = true
+        end
+        entry.lastActiveAt = nowTs
+        entry.lastActiveDate = todayStr
+        if (entry.lastLoginAt or 0) < nowTs then
+            entry.lastLoginAt = nowTs
+            entry.lastLoginDate = todayStr
+        end
+        if cleanVer ~= "" and entry.lastVersion ~= cleanVer then
+            entry.lastVersion = cleanVer
+            changed = true
+        end
+        entry.updatedAt = nowTs
+    end
+
+    self._sessionActiveMono[lowerKey] = nowMono
+    if oldKey and oldKey ~= lowerKey then
+        self._sessionActiveMono[oldKey] = nowMono
+    end
+    self._pendingVerify[lowerKey] = nil
+
+    if changed then
+        self:notifyListeners("ADDON_USAGE_CHANGED", entry)
+    end
+end
+
+--- Registra o jogador local como usuário ATIVO do Addon.
+function ActivityService:recordLocalPlayerActive()
+    if IsInGuild and not IsInGuild() then return end
+    local myName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName())
+        or (UnitName and UnitName("player")) or ""
+    if myName == "" then return end
+    local myClass = ""
+    if UnitClass then
+        local _, tok = UnitClass("player")
+        myClass = tok or ""
+    end
+    local myGuid = UnitGUID and UnitGUID("player") or ""
+    local myVer = (self._locationService and self._locationService.getLocalAddonVersion and self._locationService:getLocalAddonVersion()) or ""
+    self:recordAddonActive(myName, myVer, myClass, myGuid)
+end
+
+--- Verifica diretamente na API do roster da Blizzard se um membro está online neste exato momento.
+---@param memberName string
+---@param memberGuid string|nil
+---@return boolean
+function ActivityService:isMemberCurrentlyOnline(memberName, memberGuid)
+    if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then
+        return false
+    end
+    local clean = cleanCharName(memberName)
+    local targetLower = clean:lower()
+    local targetFirst = (clean:match("^(%S+)") or clean):lower()
+    local hasSurname = (clean:find("%s") ~= nil)
+
+    local num = GetNumGuildMembers() or 0
+    for i = 1, num do
+        local gName, _, _, _, _, _, _, _, isOnline, _, _, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
+        if memberGuid and memberGuid ~= "" and gGuid and gGuid == memberGuid then
+            return isOnline == true
+        end
+        if gName then
+            local gClean = cleanCharName(gName)
+            local gLower = gClean:lower()
+            if gLower == targetLower then
+                return isOnline == true
+            end
+            if not hasSurname and not gClean:find("%s") and gLower == targetFirst then
+                return isOnline == true
+            end
+        end
+    end
+    return false
+end
+
+--- Verifica se o nome/GUID corresponde ao próprio jogador local.
+---@param memberName string
+---@param memberGuid string|nil
+---@return boolean
+function ActivityService:_isLocalPlayer(memberName, memberGuid)
+    local myGuid = UnitGUID and UnitGUID("player")
+    if myGuid and myGuid ~= "" and memberGuid and memberGuid ~= "" then
+        return myGuid == memberGuid
+    end
+    if self._locationService and self._locationService.isSelf then
+        return self._locationService:isSelf(memberName, memberName)
+    end
+    local myName = (UnitName and UnitName("player")) or ""
+    return myName ~= "" and cleanCharName(memberName):lower() == cleanCharName(myName):lower()
+end
+
+--- Envia ping leve direcionado (PING_USER) e opcionalmente POS_REQ throttled para verificar se o membro usa o addon.
+---@param memberName string
+function ActivityService:_sendVerificationPing(memberName)
+    if not (IsInGuild and IsInGuild()) then return end
+    if self._syncService and self._syncService.sendAddonPingToUser then
+        self._syncService:sendAddonPingToUser(memberName)
+    end
+    -- Também dispara POS_REQ (com throttle de 15s) para compatibilidade com versões antigas (< 1.3.2)
+    local nowMono = getMonoTime()
+    if self._locationService and self._locationService.requestPositions and (nowMono - (self._lastPosReqMono or 0)) >= 15.0 then
+        self._lastPosReqMono = nowMono
+        pcall(function() self._locationService:requestPositions() end)
+    end
+end
+
+--- Agenda a verificação de um membro registrado que acabou de logar (ou está online).
+--- Aguarda carregamento + ping direcionado + janela de 30s; se continuar online sem sinal do addon, marca como DESATIVADO.
+---@param lowerKey string
+---@param memberName string
+---@param memberGuid string|nil
+---@param pingDelay number|nil
+---@param finalizeDelay number|nil
+function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberGuid, pingDelay, finalizeDelay)
+    if not lowerKey or lowerKey == "" or self:_isLocalPlayer(memberName, memberGuid) then
+        return
+    end
+    if self._pendingVerify[lowerKey] then
+        return
+    end
+
+    local startedMono = getMonoTime()
+    -- Se já recebemos sinal do addon deste membro nos últimos 15s, ele já está ativo
+    local lastSig = self._sessionActiveMono[lowerKey] or 0
+    if lastSig > 0 and (startedMono - lastSig) <= 15.0 then
+        return
+    end
+
+    local token = startedMono + math.random()
+    self._pendingVerify[lowerKey] = {
+        token = token,
+        startedMono = startedMono,
+        name = memberName,
+        guid = memberGuid,
+    }
+
+    local waitPing = pingDelay or 10.0
+    local waitFinal = finalizeDelay or 20.0
+
+    local function finalizeCheck()
+        local pending = self._pendingVerify[lowerKey]
+        if not pending or pending.token ~= token then
+            return
+        end
+        self._pendingVerify[lowerKey] = nil
+
+        -- 1. Recebeu qualquer sinal de addon durante a janela?
+        local latestSig = self._sessionActiveMono[lowerKey] or 0
+        if latestSig >= (startedMono - 5.0) then
+            return
+        end
+
+        -- 2. Verifica também se está vivo no LocationService
+        if self._locationService and self._locationService.getPeer then
+            local peer = self._locationService:getPeer(memberName)
+            if peer and (peer.lastSeen or 0) >= (startedMono - 5.0) then
+                self:recordAddonActive(memberName, peer.addonVersion, peer.classFile, memberGuid)
+                return
+            end
+        end
+
+        -- 3. Só marca como DESATIVADO se o membro CONTINUA ONLINE na guilda (evita falso positivo se deslogou/caiu)
+        if not self:isMemberCurrentlyOnline(memberName, memberGuid) then
+            return
+        end
+
+        local entry = self:_findAddonUserEntry(lowerKey, memberGuid)
+        if not entry then return end
+
+        local nowTs = getCurrentTimestamp()
+        local todayStr = formatIsoDate(nowTs)
+        entry.status = "DISABLED"
+        entry.disabledDetectedAt = nowTs
+        entry.disabledDetectedDate = todayStr
+        entry.lastLoginAt = nowTs
+        entry.lastLoginDate = todayStr
+        entry.updatedAt = nowTs
+        -- Mantém entry.lastActiveAt e entry.lastActiveDate intactos (último dia em que o addon esteve ativo!)
+
+        self:notifyListeners("ADDON_USAGE_CHANGED", entry)
+    end
+
+    if C_Timer and C_Timer.After then
+        C_Timer.After(waitPing, function()
+            local pending = self._pendingVerify[lowerKey]
+            if not pending or pending.token ~= token then return end
+
+            local latestSig = self._sessionActiveMono[lowerKey] or 0
+            if latestSig >= (startedMono - 5.0) then
+                self._pendingVerify[lowerKey] = nil
+                return
+            end
+
+            if not self:isMemberCurrentlyOnline(memberName, memberGuid) then
+                self._pendingVerify[lowerKey] = nil
+                return
+            end
+
+            self:_sendVerificationPing(memberName)
+            C_Timer.After(waitFinal, finalizeCheck)
+        end)
+    else
+        self:_sendVerificationPing(memberName)
+    end
+end
+
+--- Varre o roster online da Blizzard para detectar quando membros registrados no addon acabaram de logar.
+function ActivityService:onGuildRosterUpdate()
+    if InCombatLockdown and InCombatLockdown() then return end
+    if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then return end
+
+    local num = GetNumGuildMembers() or 0
+    if num == 0 then return end
+
+    self:recordLocalPlayerActive()
+
+    local currentOnline = {}
+    local onlineInfo = {}
+    local onlineByGuid = {}
+
+    for i = 1, num do
+        local gName, _, _, _, _, _, _, _, isOnline, _, gClass, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
+        if gName and isOnline then
+            local canonicalName, lowerKey = self:_resolveCanonicalMember(gName, gGuid)
+            if lowerKey ~= "" then
+                currentOnline[lowerKey] = true
+                onlineInfo[lowerKey] = {
+                    name = canonicalName,
+                    class = gClass or "",
+                    guid = gGuid or "",
+                }
+                if gGuid and gGuid ~= "" then
+                    onlineByGuid[gGuid] = lowerKey
+                end
+            end
+        end
+    end
+
+    if type(self._db.addonUsers) == "table" then
+        local nowTs = getCurrentTimestamp()
+        local todayStr = formatIsoDate(nowTs)
+        local keysToCheck = {}
+        for key in pairs(self._db.addonUsers) do
+            keysToCheck[#keysToCheck + 1] = key
+        end
+
+        for i = 1, #keysToCheck do
+            local key = keysToCheck[i]
+            local entry = self._db.addonUsers[key]
+            if type(entry) == "table" then
+                local effectiveKey = key
+                if not currentOnline[effectiveKey] and entry.guid and entry.guid ~= "" and onlineByGuid[entry.guid] then
+                    effectiveKey = onlineByGuid[entry.guid]
+                    if effectiveKey ~= key and not self._db.addonUsers[effectiveKey] then
+                        self._db.addonUsers[effectiveKey] = entry
+                        self._db.addonUsers[key] = nil
+                    end
+                end
+
+                local isNowOnline = currentOnline[effectiveKey] == true
+                local wasOnline = (self._lastOnlineMap[effectiveKey] == true) or (self._lastOnlineMap[key] == true)
+                local info = onlineInfo[effectiveKey]
+
+                if isNowOnline and not wasOnline then
+                    entry.lastLoginAt = nowTs
+                    entry.lastLoginDate = todayStr
+                    if info then
+                        if info.name and info.name ~= "" then entry.name = info.name end
+                        if info.class ~= "" then entry.class = info.class end
+                        if info.guid ~= "" then entry.guid = info.guid end
+                    end
+                    -- Só agenda verificação automática em transições offline -> online após o snapshot inicial
+                    -- (os já online no momento do login são verificados após o warmup inicial de 24s)
+                    if self._hasInitialOnlineSnapshot then
+                        self:scheduleLoginVerification(effectiveKey, (info and info.name) or entry.name, (info and info.guid) or entry.guid, 10.0, 20.0)
+                    end
+                end
+            end
+        end
+    end
+
+    self._lastOnlineMap = currentOnline
+    self._hasInitialOnlineSnapshot = true
+end
+
+--- Verifica ativamente todos os membros registrados que estão online neste momento.
+--- Chamado automaticamente após o warmup de login e manualmente pelo botão "Verificar Online".
+---@return number @Quantidade de verificações agendadas
+function ActivityService:verifyOnlineRegisteredMembers()
+    if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then
+        return 0
+    end
+    if type(self._db.addonUsers) ~= "table" then
+        return 0
+    end
+
+    self:recordLocalPlayerActive()
+
+    local num = GetNumGuildMembers() or 0
+    if num == 0 then return 0 end
+
+    local nowMono = getMonoTime()
+    local nowTs = getCurrentTimestamp()
+    local todayStr = formatIsoDate(nowTs)
+    local scheduled = 0
+
+    for i = 1, num do
+        local gName, _, _, _, _, _, _, _, isOnline, _, gClass, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
+        if gName and isOnline then
+            local canonicalName, lowerKey = self:_resolveCanonicalMember(gName, gGuid)
+            local entry = self:_findAddonUserEntry(lowerKey, gGuid)
+            if entry and not self:_isLocalPlayer(canonicalName, gGuid) then
+                entry.lastLoginAt = nowTs
+                entry.lastLoginDate = todayStr
+                if gClass and gClass ~= "" then entry.class = gClass end
+                if gGuid and gGuid ~= "" then entry.guid = gGuid end
+
+                local lastSig = self._sessionActiveMono[lowerKey] or 0
+                local peer = self._locationService and self._locationService.getPeer and self._locationService:getPeer(canonicalName)
+                if (lastSig > 0 and (nowMono - lastSig) <= 45.0) or (peer and (nowMono - (peer.lastSeen or 0)) <= 45.0) then
+                    self:recordAddonActive(canonicalName, peer and peer.addonVersion, gClass, gGuid)
+                else
+                    self:scheduleLoginVerification(lowerKey, canonicalName, gGuid, 1.0, 15.0)
+                    scheduled = scheduled + 1
+                end
+            end
+        end
+    end
+
+    return scheduled
+end
+
+--- Retorna os dados consolidados da aba "Uso do Addon" (apenas membros atualmente ativos na guilda).
+---@return table
+function ActivityService:getAddonUsageDashboardData()
+    local allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    if #allMembers == 0 and IsInGuild and IsInGuild() and self._guildRosterService and self._guildRosterService.scanRoster then
+        self._guildRosterService:scanRoster()
+        allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    end
+
+    self:recordLocalPlayerActive()
+
+    -- Indexa membros ativos na guilda por lowerName e GUID
+    local activeByLower = {}
+    local activeByGuid = {}
+    for i = 1, #allMembers do
+        local m = allMembers[i]
+        if m and (not m.isInGuild or m:isInGuild()) then
+            local mName = cleanCharName(m:getName() or "")
+            if mName ~= "" then
+                activeByLower[mName:lower()] = m
+            end
+            local g = m.getGuid and m:getGuid()
+            if g and g ~= "" then
+                activeByGuid[g] = m
+            end
+        end
+    end
+
+    -- Sincroniza também peers atualmente vivos no LocationService (com sinal recente)
+    if self._locationService and self._locationService.getPeers then
+        local peers = self._locationService:getPeers() or {}
+        local nowMono = getMonoTime()
+        local seenRefs = {}
+        for _, p in pairs(peers) do
+            if type(p) == "table" and not p.isTest and not seenRefs[p] and (nowMono - (p.lastSeen or 0)) <= 45.0 then
+                seenRefs[p] = true
+                local pName = p.fullName or p.name
+                if pName and pName ~= "" then
+                    local low = cleanCharName(pName):lower()
+                    local existing = self._db and self._db.addonUsers and self._db.addonUsers[low]
+                    local skipStaleOverDisabled = existing and existing.status == "DISABLED"
+                        and (tonumber(p.lastSeenClock) or 0) > 0
+                        and (tonumber(p.lastSeenClock) or 0) < (tonumber(existing.disabledDetectedAt) or 0)
+                    if activeByLower[low] and not skipStaleOverDisabled then
+                        self:recordAddonActive(pName, p.addonVersion, p.classFile, activeByLower[low]:getGuid())
+                    end
+                end
+            end
+        end
+    end
+
+    local rows = {}
+    local activeCount = 0
+    local disabledCount = 0
+    local onlineWithAddon = 0
+    local onlineWithoutAddon = 0
+    local store = (type(self._db.addonUsers) == "table") and self._db.addonUsers or {}
+
+    for key, entry in pairs(store) do
+        if type(entry) == "table" then
+            local mem = activeByLower[key] or (entry.guid and entry.guid ~= "" and activeByGuid[entry.guid]) or nil
+            -- Exibe apenas membros que estão atualmente na guilda
+            if mem then
+                local mName = cleanCharName(mem:getName() or entry.name or key)
+                local isOnline = (mem.isOnline and mem:isOnline()) or false
+                local status = (entry.status == "DISABLED") and "DISABLED" or "ACTIVE"
+
+                if status == "DISABLED" then
+                    disabledCount = disabledCount + 1
+                    if isOnline then onlineWithoutAddon = onlineWithoutAddon + 1 end
+                else
+                    activeCount = activeCount + 1
+                    if isOnline then onlineWithAddon = onlineWithAddon + 1 end
+                end
+
+                local ver = entry.lastVersion or ""
+                if ver == "" and self._locationService and self._locationService.getPeer then
+                    local peer = self._locationService:getPeer(mName)
+                    if peer and peer.addonVersion then
+                        ver = peer.addonVersion
+                    end
+                end
+
+                rows[#rows + 1] = {
+                    member = mem,
+                    name = mName,
+                    nameLower = mName:lower(),
+                    class = (mem.getClass and mem:getClass()) or entry.class or "",
+                    rankName = (mem.getRankName and mem:getRankName()) or "",
+                    rankIndex = (mem.getRankIndex and mem:getRankIndex()) or 99,
+                    isOnline = isOnline,
+                    status = status,
+                    isDisabled = (status == "DISABLED"),
+                    lastActiveAt = tonumber(entry.lastActiveAt) or 0,
+                    lastActiveDate = (entry.lastActiveDate and entry.lastActiveDate ~= "") and entry.lastActiveDate or formatDateShort("", entry.lastActiveAt),
+                    lastLoginAt = tonumber(entry.lastLoginAt) or 0,
+                    lastLoginDate = (entry.lastLoginDate and entry.lastLoginDate ~= "") and entry.lastLoginDate or formatDateShort("", entry.lastLoginAt),
+                    firstSeenDate = entry.firstSeenDate or "",
+                    disabledDetectedDate = entry.disabledDetectedDate or "",
+                    lastVersion = ver,
+                }
+            end
+        end
+    end
+
+    -- Ordenação padrão: Desativados primeiro, depois Online, depois último ativo mais recente, depois nome
+    table.sort(rows, function(a, b)
+        if a.isDisabled ~= b.isDisabled then
+            return a.isDisabled
+        end
+        if a.isOnline ~= b.isOnline then
+            return a.isOnline
+        end
+        if a.lastActiveAt ~= b.lastActiveAt then
+            return a.lastActiveAt > b.lastActiveAt
+        end
+        return a.nameLower < b.nameLower
+    end)
+
+    return {
+        rows = rows,
+        totalRegistered = #rows,
+        activeCount = activeCount,
+        disabledCount = disabledCount,
+        onlineWithAddon = onlineWithAddon,
+        onlineWithoutAddon = onlineWithoutAddon,
+    }
+end
+
+-- =========================================================================
+-- RANKING DE RECRUTAMENTO (APENAS MEMBROS ATIVOS COM >= 1 RECRUTAMENTO)
+-- =========================================================================
+
+--- Consolida o ranking de recrutamentos em O(N), exibindo exclusivamente membros
+--- atualmente na guilda que possuem >= 1 recrutamento, ordenados do que mais recrutou para o que menos recrutou.
+---@param periodDays number|nil @nil ou 0 = todos; > 0 = últimos N dias
+---@return table
+function ActivityService:getRecruitmentDashboardData(periodDays)
+    local allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    if #allMembers == 0 and IsInGuild and IsInGuild() and self._guildRosterService and self._guildRosterService.scanRoster then
+        self._guildRosterService:scanRoster()
+        allMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    end
+    local nowTs = getCurrentTimestamp()
+    local cutoffTs = (periodDays and periodDays > 0 and nowTs > 0) and (nowTs - (periodDays * 86400)) or 0
+
+    -- 1. Indexa apenas membros ATUALMENTE na guilda (recrutadores elegíveis)
+    local activeByLower = {}
+    local activeByFirst = {} -- firstLower -> lowerName (ou false se ambíguo)
+    local statsByLower = {}
+    local countedRecruits = {} -- [recruiterLower][recruitLower] = entry
+    local totalActiveMembers = 0
+
+    for i = 1, #allMembers do
+        local m = allMembers[i]
+        if m and (not m.isInGuild or m:isInGuild()) then
+            local mName = cleanCharName(m:getName() or "")
+            if mName ~= "" then
+                local mLower = mName:lower()
+                activeByLower[mLower] = m
+                totalActiveMembers = totalActiveMembers + 1
+
+                local first = (mName:match("^(%S+)") or mName):lower()
+                if activeByFirst[first] == nil then
+                    activeByFirst[first] = mLower
+                elseif activeByFirst[first] ~= mLower then
+                    activeByFirst[first] = false
+                end
+
+                statsByLower[mLower] = {
+                    member = m,
+                    name = mName,
+                    nameLower = mLower,
+                    class = (m.getClass and m:getClass()) or "",
+                    level = (m.getLevel and m:getLevel()) or 1,
+                    rankName = (m.getRankName and m:getRankName()) or "",
+                    rankIndex = (m.getRankIndex and m:getRankIndex()) or 99,
+                    isOnline = (m.isOnline and m:isOnline()) or false,
+                    totalRecruits = 0,
+                    activeRecruits = 0,
+                    leftRecruits = 0,
+                    retentionPct = 0,
+                    lastRecruitDate = "",
+                    lastRecruitTs = 0,
+                    recruits = {},
+                }
+                countedRecruits[mLower] = {}
+            end
+        end
+    end
+
+    local function resolveActiveRecruiterLower(rawRecruiter)
+        local clean = cleanCharName(rawRecruiter)
+        if clean == "" then return nil end
+        local low = clean:lower()
+        if low == "desconhecido" or low == "unknown" or low == "-" then return nil end
+
+        if activeByLower[low] then
+            return low
+        end
+        if not clean:find("%s") then
+            local uniqueMatch = activeByFirst[low]
+            if type(uniqueMatch) == "string" and activeByLower[uniqueMatch] then
+                return uniqueMatch
+            end
+        end
+        return nil
+    end
+
+    local function registerRecruitment(recruiterLower, recruitName, recruitClass, isRecruitActive, dateStr, ts)
+        local recStats = statsByLower[recruiterLower]
+        if not recStats then return end
+
+        local cleanRecruit = cleanCharName(recruitName)
+        if cleanRecruit == "" then return end
+        local recruitLower = cleanRecruit:lower()
+        if recruitLower == recruiterLower then return end
+
+        local effectiveTs = tonumber(ts) or 0
+        if effectiveTs <= 0 and dateStr and dateStr ~= "" then
+            effectiveTs = parseIsoDateToTimestamp(dateStr)
+        end
+
+        if cutoffTs > 0 then
+            if effectiveTs <= 0 or effectiveTs < cutoffTs then
+                return
+            end
+        end
+
+        local seenMap = countedRecruits[recruiterLower]
+        local existing = seenMap[recruitLower]
+        if existing then
+            if effectiveTs > (existing.timestamp or 0) then
+                existing.timestamp = effectiveTs
+                existing.date = formatDateShort(dateStr, effectiveTs)
+                if effectiveTs > recStats.lastRecruitTs then
+                    recStats.lastRecruitTs = effectiveTs
+                    recStats.lastRecruitDate = existing.date
+                end
+            end
+            if (existing.class == "" or not existing.class) and recruitClass and recruitClass ~= "" then
+                existing.class = recruitClass
+            end
+            return
+        end
+
+        local formattedDate = formatDateShort(dateStr, effectiveTs)
+        local recEntry = {
+            name = cleanRecruit,
+            class = recruitClass or "",
+            isInGuild = (isRecruitActive == true),
+            date = formattedDate,
+            timestamp = effectiveTs,
+        }
+        seenMap[recruitLower] = recEntry
+        recStats.recruits[#recStats.recruits + 1] = recEntry
+
+        recStats.totalRecruits = recStats.totalRecruits + 1
+        if isRecruitActive then
+            recStats.activeRecruits = recStats.activeRecruits + 1
+        else
+            recStats.leftRecruits = recStats.leftRecruits + 1
+        end
+
+        if effectiveTs > recStats.lastRecruitTs then
+            recStats.lastRecruitTs = effectiveTs
+            recStats.lastRecruitDate = formattedDate
+        elseif recStats.lastRecruitDate == "" and formattedDate ~= "" then
+            recStats.lastRecruitDate = formattedDate
+        end
+    end
+
+    -- 2. Contabiliza a partir da base de membros (ativos e ex-membros)
+    for i = 1, #allMembers do
+        local m = allMembers[i]
+        if m and m.getRecruiter then
+            local rawRec = m:getRecruiter()
+            if rawRec and rawRec ~= "" then
+                local recruiterLower = resolveActiveRecruiterLower(rawRec)
+                if recruiterLower then
+                    local isRecruitActive = (not m.isInGuild) or (m:isInGuild() == true)
+                    local joinDate = (m.getDateJoin and m:getDateJoin()) or ""
+                    local mClass = (m.getClass and m:getClass()) or ""
+                    registerRecruitment(recruiterLower, m:getName() or "", mClass, isRecruitActive, joinDate, 0)
+                end
+            end
+        end
+    end
+
+    -- 3. Complementa com logs JOINED / REJOINED
+    if self._logService and self._logService.getAllLogs then
+        local allLogs = self._logService:getAllLogs() or {}
+        for i = 1, #allLogs do
+            local lg = allLogs[i]
+            if lg and lg.getEvent then
+                local ev = lg:getEvent()
+                if ev == "JOINED" or ev == "REJOINED" then
+                    local rawRec = lg.getRecruiter and lg:getRecruiter() or ""
+                    if rawRec ~= "" then
+                        local recruiterLower = resolveActiveRecruiterLower(rawRec)
+                        if recruiterLower then
+                            local targetName = (lg.getName and lg:getName()) or ""
+                            local targetClean = cleanCharName(targetName)
+                            local targetLower = targetClean:lower()
+                            local targetActiveMember = activeByLower[targetLower]
+                            local isTargetActive = (targetActiveMember ~= nil)
+                            local targetClass = (targetActiveMember and targetActiveMember.getClass and targetActiveMember:getClass())
+                                or (lg.getClass and lg:getClass()) or ""
+                            local logTs = (lg.getTimestamp and lg:getTimestamp()) or 0
+                            local logDate = (lg.getDate and lg:getDate()) or ""
+                            registerRecruitment(recruiterLower, targetClean, targetClass, isTargetActive, logDate, logTs)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Inclui APENAS membros atualmente na guilda que possuem >= 1 recrutamento, ordenados do maior para o menor
+    local rows = {}
+    local totalRecruitments = 0
+    local totalActiveRecruits = 0
+    local maxRecruits = 0
+
+    for _, st in pairs(statsByLower) do
+        if st.totalRecruits > 0 then
+            st.retentionPct = math.floor(((st.activeRecruits / st.totalRecruits) * 100) + 0.5)
+            totalRecruitments = totalRecruitments + st.totalRecruits
+            totalActiveRecruits = totalActiveRecruits + st.activeRecruits
+            if st.totalRecruits > maxRecruits then
+                maxRecruits = st.totalRecruits
+            end
+            if #st.recruits > 1 then
+                table.sort(st.recruits, function(a, b)
+                    if (a.timestamp or 0) ~= (b.timestamp or 0) then
+                        return (a.timestamp or 0) > (b.timestamp or 0)
+                    end
+                    return (a.name or ""):lower() < (b.name or ""):lower()
+                end)
+            end
+            rows[#rows + 1] = st
+        end
+    end
+
+    table.sort(rows, function(a, b)
+        if a.totalRecruits ~= b.totalRecruits then
+            return a.totalRecruits > b.totalRecruits
+        end
+        if a.activeRecruits ~= b.activeRecruits then
+            return a.activeRecruits > b.activeRecruits
+        end
+        if a.rankIndex ~= b.rankIndex then
+            return a.rankIndex < b.rankIndex
+        end
+        return a.nameLower < b.nameLower
+    end)
+
+    for idx = 1, #rows do
+        rows[idx].rankPosition = idx
+    end
+
+    local overallRetentionPct = (totalRecruitments > 0)
+        and math.floor(((totalActiveRecruits / totalRecruitments) * 100) + 0.5)
+        or 0
+
+    local topRecruiter = (rows[1] and rows[1].totalRecruits > 0) and rows[1] or nil
+
+    return {
+        rows = rows,
+        totalActiveMembers = totalActiveMembers,
+        activeRecruitersCount = #rows,
+        totalRecruitments = totalRecruitments,
+        totalActiveRecruits = totalActiveRecruits,
+        overallRetentionPct = overallRetentionPct,
+        maxRecruits = maxRecruits,
+        topRecruiter = topRecruiter,
+        periodDays = periodDays or 0,
+    }
+end
+
+_G.ActivityService = ActivityService

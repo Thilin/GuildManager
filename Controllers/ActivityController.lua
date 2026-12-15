@@ -1,0 +1,214 @@
+---@class ActivityController
+---@field private _activityService ActivityService
+---@field private _activityView ActivityView
+---@field private _guildRosterService GuildRosterService|nil
+ActivityController = {}
+ActivityController.__index = ActivityController
+
+--- Construtor do controlador da Dashboard de Atividades da Guilda.
+---@param activityService ActivityService
+---@param activityView ActivityView
+---@param guildRosterService GuildRosterService|nil
+---@return ActivityController
+function ActivityController:new(activityService, activityView, guildRosterService)
+    local instance = setmetatable({}, self)
+    instance._activityService = activityService
+    instance._activityView = activityView
+    instance._guildRosterService = guildRosterService
+    instance._hooksInitialized = false
+    instance._initialVerifyScheduled = false
+    return instance
+end
+
+function ActivityController:initHooks()
+    if self._hooksInitialized then return end
+    self._hooksInitialized = true
+
+    if self._activityView then
+        self._activityView:setOnRefreshCallback(function(periodDays)
+            self:refresh(periodDays)
+        end)
+
+        self._activityView:setOnVerifyAddonCallback(function()
+            if not self:canAccessActivity() or not self._activityService then return end
+            local count = self._activityService:verifyOnlineRegisteredMembers() or 0
+            local curL = (_G.GM and _G.GM.L) or _G.L or {}
+            if count > 0 then
+                local fmt = curL["ACTIVITY_ADDON_VERIFY_SENT_FMT"] or "Verificando %d membro(s) online registrado(s)... O resultado aparecerá em até 15s."
+                if print then print("|cff00ccff[GuildManager]|r " .. string.format(fmt, count)) end
+            else
+                local msg = curL["ACTIVITY_ADDON_VERIFY_ALL_OK"] or "Todos os membros registrados online já responderam com o addon ativo."
+                if print then print("|cff2ecc71[GuildManager]|r " .. msg) end
+            end
+            self:refresh()
+        end)
+
+        self._activityView:setOnMemberClickCallback(function(memberOrName)
+            local member = memberOrName
+            if type(memberOrName) == "string" and _G.GM and _G.GM.memberService and _G.GM.memberService.getMember then
+                member = _G.GM.memberService:getMember(memberOrName)
+            end
+            if member and type(member) == "table" and _G.GM and _G.GM.memberView and _G.GM.memberView.showMember then
+                _G.GM.memberView:showMember(member, true)
+                if _G.GM.memberView.switchTab then
+                    _G.GM.memberView:switchTab("PROFILE")
+                end
+            end
+        end)
+    end
+
+    if self._activityService and self._activityService.addListener then
+        self._activityService:addListener(function()
+            if self._activityView and self._activityView:isShown() then
+                if C_Timer and C_Timer.After then
+                    if not self._pendingListenerRefresh then
+                        self._pendingListenerRefresh = true
+                        C_Timer.After(0.20, function()
+                            self._pendingListenerRefresh = false
+                            if self._activityView and self._activityView:isShown() then
+                                self:refresh()
+                            end
+                        end)
+                    end
+                else
+                    self:refresh()
+                end
+            end
+        end)
+    end
+
+    if not self._eventFrame then
+        local eventFrame = CreateFrame("Frame")
+        eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+        eventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
+        eventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+        eventFrame:SetScript("OnEvent", function(_, event)
+            if event == "PLAYER_ENTERING_WORLD" then
+                if self._activityService and self._activityService.recordLocalPlayerActive then
+                    self._activityService:recordLocalPlayerActive()
+                end
+                if not self._initialVerifyScheduled and C_Timer and C_Timer.After then
+                    self._initialVerifyScheduled = true
+                    C_Timer.After(24.0, function()
+                        if IsInGuild and IsInGuild() and self._activityService then
+                            self._activityService:onGuildRosterUpdate()
+                            self._activityService:verifyOnlineRegisteredMembers()
+                        end
+                    end)
+                end
+            elseif event == "GUILD_ROSTER_UPDATE" then
+                if self._activityService and self._activityService.onGuildRosterUpdate then
+                    self._activityService:onGuildRosterUpdate()
+                end
+            elseif event == "PLAYER_GUILD_UPDATE" then
+                if self._activityView and self._activityView:isShown() then
+                    if not self:canAccessActivity() then
+                        self:hide()
+                        return
+                    end
+                    if C_Timer and C_Timer.After then
+                        if not self._pendingRefresh then
+                            self._pendingRefresh = true
+                            C_Timer.After(0.5, function()
+                                self._pendingRefresh = false
+                                if self._activityView and self._activityView:isShown() then
+                                    self:refresh()
+                                end
+                            end)
+                        end
+                    else
+                        self:refresh()
+                    end
+                end
+            end
+        end)
+        self._eventFrame = eventFrame
+    end
+
+    SLASH_GUILDMANAGER_ACTIVITY1 = "/gmatividade"
+    SLASH_GUILDMANAGER_ACTIVITY2 = "/gmactivity"
+    SLASH_GUILDMANAGER_ACTIVITY3 = "/gmrecrutamento"
+    SLASH_GUILDMANAGER_ACTIVITY4 = "/gmaddonuso"
+    SlashCmdList["GUILDMANAGER_ACTIVITY"] = function(msg)
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "addon" or arg == "uso" or arg == "usage" then
+            self:show("ADDON_USAGE")
+        elseif arg == "rec" or arg == "recrutamento" or arg == "recruitment" then
+            self:show("RECRUITMENT")
+        else
+            self:toggle()
+        end
+    end
+end
+
+--- Verifica se o jogador local é Oficial ou Líder da Guilda (únicos com acesso à Dashboard de Atividades).
+---@return boolean
+function ActivityController:canAccessActivity()
+    if self._activityService and self._activityService.canAccessActivity then
+        return self._activityService:canAccessActivity() == true
+    end
+    if _G.GM and _G.GM.canAccessLogs then
+        return _G.GM.canAccessLogs() == true
+    end
+    return false
+end
+
+--- Notifica no chat quando um membro sem permissão tenta abrir a tela de Atividades.
+function ActivityController:notifyAccessDenied()
+    local curL = (_G.GM and _G.GM.L) or _G.L or {}
+    local msg = curL["ACTIVITY_OFFICER_ONLY_ACCESS"] or "Apenas Oficiais ou o Líder da Guilda têm acesso à Dashboard de Atividades."
+    if print then
+        print("|cffff4444[GuildManager]|r " .. msg)
+    end
+end
+
+---@param periodDays number|nil
+function ActivityController:refresh(periodDays)
+    if not self._activityService or not self._activityView then return end
+    if not self:canAccessActivity() then
+        self:hide()
+        return
+    end
+    local activeTab = self._activityView.getActiveSubTab and self._activityView:getActiveSubTab() or "RECRUITMENT"
+    if activeTab == "ADDON_USAGE" then
+        local addonData = self._activityService:getAddonUsageDashboardData()
+        self._activityView:setAddonUsageData(addonData)
+    else
+        local days = periodDays
+        if days == nil and self._activityView.getSelectedPeriodDays then
+            days = self._activityView:getSelectedPeriodDays()
+        end
+        local recData = self._activityService:getRecruitmentDashboardData(days)
+        self._activityView:setRecruitmentData(recData)
+    end
+end
+
+---@param subTab string|nil @"RECRUITMENT"|"ADDON_USAGE"
+function ActivityController:show(subTab)
+    if not self._activityView then return end
+    if not self:canAccessActivity() then
+        self._activityView:hide()
+        self:notifyAccessDenied()
+        return
+    end
+    if subTab and self._activityView.switchSubTab then
+        self._activityView:switchSubTab(subTab, true)
+    end
+    self._activityView:show()
+end
+
+function ActivityController:hide()
+    if self._activityView then
+        self._activityView:hide()
+    end
+end
+
+function ActivityController:toggle()
+    if self._activityView and self._activityView:isShown() then
+        self:hide()
+    else
+        self:show()
+    end
+end
+
+_G.ActivityController = ActivityController
