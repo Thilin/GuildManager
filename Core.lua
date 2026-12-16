@@ -126,6 +126,8 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         local guildBankView = GuildBankView:new()
         local guildBankController = GuildBankController:new(guildBankService, guildBankView, memberService)
 
+        local guildQuestService = GuildQuestService:new(dbTable, memberService, guildRosterService, syncService)
+
         local activityService = ActivityService:new(dbTable, memberService, logService, guildRosterService, locationService, syncService, dungeonService)
         local activityView = ActivityView:new()
         local activityController = ActivityController:new(activityService, activityView, guildRosterService)
@@ -179,6 +181,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         GM.guildBankService = guildBankService
         GM.guildBankView = guildBankView
         GM.guildBankController = guildBankController
+        GM.guildQuestService = guildQuestService
         GM.activityService = activityService
         GM.activityView = activityView
         GM.activityController = activityController
@@ -203,6 +206,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         dungeonService:initHooks()
         guildBankService:initHooks()
         guildBankController:initHooks()
+        guildQuestService:initHooks()
         activityController:initHooks()
         introController:initHooks()
 
@@ -379,7 +383,7 @@ function GM.switchActiveGuild(guildName, realmName, force)
 
         local targetDb = guildDb
         if not targetDb then
-            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {}, guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} } }
+            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {}, guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }, guildQuests = {} }
         end
 
         if GM.memberRepository and GM.memberRepository.setDatabase then
@@ -417,6 +421,9 @@ function GM.switchActiveGuild(guildName, realmName, force)
         end
         if GM.guildBankService and GM.guildBankService.setDatabase then
             GM.guildBankService:setDatabase(targetDb)
+        end
+        if GM.guildQuestService and GM.guildQuestService.setDatabase then
+            GM.guildQuestService:setDatabase(targetDb)
         end
         if GM.guildBankController and GM.guildBankView and GM.guildBankView:isShown() then
             GM.guildBankController:refresh()

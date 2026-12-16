@@ -41,6 +41,7 @@ Services/ProfessionService.lua
 Services/RewardService.lua
 Services/DungeonService.lua
 Services/GuildBankService.lua
+Services/GuildQuestService.lua
 Services/ActivityService.lua
 
 Views/NavigationHelper.lua

@@ -2328,6 +2328,71 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
     -- =========================================================================
+    -- SINCRONIZAÇÃO P2P DE QUESTS EM GRUPO DA GUILDA (GQ_REQ / GQ_DONE)
+    -- =========================================================================
+    elseif tag == "GQ_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        if not self._gqP2PResponseScheduled then
+            self._gqP2PResponseScheduled = true
+            local jitter = 1.4 + (math.random(0, 32) / 10.0)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._gqP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    pcall(function() self:broadcastKnownGuildQuestsP2P(true, 45) end)
+                end)
+            else
+                self._gqP2PResponseScheduled = false
+                pcall(function() self:broadcastKnownGuildQuestsP2P(true, 45) end)
+            end
+        end
+
+    elseif tag == "GQ_DONE" then
+        local qEntryId = arg1 or ""
+        local qTs = tonumber(arg2) or getCurrentTimestamp()
+        local qId = tonumber(arg3) or 0
+        local qCompletedBy = arg4 or senderClean
+        local qCreditedCsv = arg5 or ""
+        local qTitle = arg6 or ""
+        if qEntryId == "" or qCreditedCsv == "" then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._recentGuildQuestSeen = self._recentGuildQuestSeen or {}
+        if not self._lastGqSeenPrune or (nowMono - self._lastGqSeenPrune) > 300 then
+            self._lastGqSeenPrune = nowMono
+            for k, seenAt in pairs(self._recentGuildQuestSeen) do
+                if (nowMono - (seenAt or 0)) > 300 then
+                    self._recentGuildQuestSeen[k] = nil
+                end
+            end
+        end
+        self._recentGuildQuestSeen[qEntryId] = nowMono
+
+        local credited = {}
+        for nm in string.gmatch(qCreditedCsv, "[^,]+") do
+            local trimmed = nm:match("^%s*(.-)%s*$")
+            if trimmed and trimmed ~= "" then
+                credited[#credited + 1] = trimmed
+            end
+        end
+        if #credited == 0 then return end
+
+        if _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.recordGuildQuest then
+            _G.GM.guildQuestService:recordGuildQuest({
+                id = qEntryId,
+                timestamp = qTs,
+                questId = qId,
+                completedBy = qCompletedBy,
+                creditedMembers = credited,
+                questTitle = qTitle,
+            }, true)
+        end
+
+    -- =========================================================================
     -- SOLICITAÇÃO LEVE DE GRUPOS (GRP_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
     elseif tag == "GRP_REQ" then
@@ -3410,6 +3475,94 @@ function SyncService:broadcastGuildBankSnapshot(snapshot, onlyTabIndices)
     sendNextPacket()
 end
 
+--- Solicita aos membros online o histórico recente de Quests em Grupo da Guilda (P2P).
+---@param queued boolean|nil
+function SyncService:requestGuildQuestsSync(queued)
+    if not (IsInGuild and IsInGuild()) then return end
+    local myName = sanitizeAddonText(self._myPlayerName or (UnitName and UnitName("player")) or "Unknown")
+    local payload = string.format("GQ_REQ~%s", myName)
+    if queued then
+        self:enqueuePacket(payload, "GUILD")
+    else
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    end
+end
+
+--- Transmite uma conclusão de quest em grupo da guilda (<= 248 bytes).
+---@param entry table
+---@param immediate boolean|nil
+function SyncService:broadcastGuildQuest(entry, immediate)
+    if type(entry) ~= "table" or not (IsInGuild and IsInGuild()) then return end
+    local id = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.id or "")), 24)
+    if id == "" then return end
+
+    local ts = tonumber(entry.timestamp) or getCurrentTimestamp()
+    local qid = tonumber(entry.questId) or 0
+    local completedBy = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.completedBy or "")), 34)
+    local prefixBase = string.format("GQ_DONE~%s~%d~%d~%s~", id, ts, qid, completedBy)
+
+    local parts = {}
+    local curLen = 0
+    local maxMembersBytes = 120
+    for _, nm in ipairs(entry.creditedMembers or {}) do
+        local clean = sanitizeAddonText(tostring(nm or "")):gsub(",", " ")
+        clean = clean:match("^%s*(.-)%s*$") or ""
+        if clean ~= "" then
+            local addLen = #clean + (curLen > 0 and 1 or 0)
+            if (curLen + addLen) <= maxMembersBytes then
+                parts[#parts + 1] = clean
+                curLen = curLen + addLen
+            else
+                break
+            end
+        end
+    end
+    if #parts == 0 then return end
+
+    local creditedCsv = table.concat(parts, ",")
+    local preWithMembers = prefixBase .. creditedCsv .. "~"
+    local maxTitleBytes = math.max(12, 248 - #preWithMembers)
+    local safeTitle = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.questTitle or "")), maxTitleBytes)
+    local payload = preWithMembers .. safeTitle
+
+    local nowMono = (GetTime and GetTime()) or 0
+    self._recentGuildQuestSeen = self._recentGuildQuestSeen or {}
+    self._recentGuildQuestSeen[id] = nowMono
+
+    if immediate then
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    else
+        self:enqueuePacket(payload, "GUILD")
+    end
+end
+
+--- Transmite o histórico recente de Quests em Grupo da Guilda com supressão anti-duplicata.
+---@param queued boolean|nil
+---@param suppressWindow number|nil
+function SyncService:broadcastKnownGuildQuestsP2P(queued, suppressWindow)
+    if not (IsInGuild and IsInGuild()) then return end
+    if not (_G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.getAllGuildQuests) then return end
+
+    local list = _G.GM.guildQuestService:getAllGuildQuests() or {}
+    if #list == 0 then return end
+
+    local nowMono = (GetTime and GetTime()) or 0
+    local window = suppressWindow or 0
+    self._recentGuildQuestSeen = self._recentGuildQuestSeen or {}
+
+    local maxShare = math.min(#list, 80)
+    for i = 1, maxShare do
+        local entry = list[i]
+        if type(entry) == "table" and entry.id and entry.id ~= "" then
+            local lastSeen = self._recentGuildQuestSeen[entry.id] or 0
+            if window <= 0 or (nowMono - lastSeen) >= window then
+                self:broadcastGuildQuest(entry, not queued)
+                self._recentGuildQuestSeen[entry.id] = nowMono
+            end
+        end
+    end
+end
+
 --- Transmite o catálogo conhecido de Rewards (itens ativos, tombstones e histórico recente) com supressão anti-duplicata.
 ---@param queued boolean|nil
 ---@param suppressWindow number|nil
@@ -4258,6 +4411,7 @@ function SyncService:forceSyncAll()
                 self:broadcastGuildBankSnapshot(gbSnap)
             end
         end
+        self:broadcastKnownGuildQuestsP2P(true, 0)
     end)
 
     -- Envia uma solicitação para os colegas também transmitirem o que eles possuem
@@ -4417,6 +4571,7 @@ function SyncService:initHooks()
                 pcall(function() self:requestRewardsSync(true) end)
                 pcall(function() self:requestDungeonRunsSync(true) end)
                 pcall(function() self:requestGuildBankSync(true) end)
+                pcall(function() self:requestGuildQuestsSync(true) end)
 
                 -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
                 C_Timer.After(4.0, function()

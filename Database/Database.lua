@@ -97,6 +97,10 @@ function Database:init()
         _G.GM_DB.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }
     end
 
+    if type(_G.GM_DB.guildQuests) ~= "table" then
+        _G.GM_DB.guildQuests = {}
+    end
+
     _G.GM_DB.version = self._version
 
     -- Tenta inicializar com a guilda atual do jogador se já estiver disponível
@@ -123,6 +127,7 @@ function Database:init()
         addonUsers = {},
         dungeonRuns = {},
         guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
+        guildQuests = {},
         rosterInitialized = false,
     }
     return self._activeDb
@@ -643,6 +648,27 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
         targetDb.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }
     end
 
+    -- 2.4 Merge do histórico de quests concluídas em grupo da guilda (deduplicado por ID, mais recente primeiro, máx. 3000)
+    local mergedGq = {}
+    local seenGq = {}
+    local function addGq(entry)
+        if type(entry) ~= "table" or not entry.id or entry.id == "" or seenGq[entry.id] then return end
+        seenGq[entry.id] = true
+        mergedGq[#mergedGq + 1] = entry
+    end
+    for _, entry in ipairs(olderDb.guildQuests or {}) do addGq(entry) end
+    for _, entry in ipairs(newerDb.guildQuests or {}) do addGq(entry) end
+    table.sort(mergedGq, function(a, b)
+        local ta = tonumber(a and a.timestamp) or 0
+        local tb = tonumber(b and b.timestamp) or 0
+        if ta ~= tb then return ta > tb end
+        return tostring(a and a.id or "") > tostring(b and b.id or "")
+    end)
+    while #mergedGq > 3000 do
+        table.remove(mergedGq)
+    end
+    targetDb.guildQuests = mergedGq
+
     -- 3. Merge de logs históricos + novos, removendo duplicatas e falsos JOINED gerados pelo split
     local mergedLogs = {}
     local seenLogs = {}
@@ -814,6 +840,7 @@ function Database:getGuildData(guildKey)
             addonUsers = {},
             dungeonRuns = {},
             guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
+            guildQuests = {},
             rosterInitialized = false,
         }
     else
@@ -833,6 +860,7 @@ function Database:getGuildData(guildKey)
         if type(g.addonUsers) ~= "table" then g.addonUsers = {} end
         if type(g.dungeonRuns) ~= "table" then g.dungeonRuns = {} end
         if type(g.guildBank) ~= "table" then g.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} } end
+        if type(g.guildQuests) ~= "table" then g.guildQuests = {} end
     end
 
     return _G.GM_DB.guilds[guildKey]
@@ -898,6 +926,7 @@ function Database:getActiveDatabase()
         addonUsers = {},
         dungeonRuns = {},
         guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
+        guildQuests = {},
         rosterInitialized = false,
     }
 end
