@@ -26,6 +26,8 @@ function WorldMapController:new(memberService, guildRosterService, worldMapView,
     instance._lastMapID = nil
     instance._updateTicker = nil
     instance._eventFrame = nil
+    instance._mapMetaCache = {}
+    instance._pendingEventRefresh = false
 
     return instance
 end
@@ -253,16 +255,19 @@ function WorldMapController:getCurrentMapName(mapID)
     return (curL and curL["CURRENT_REGION"]) or "Current Region"
 end
 
---- Verifica se a zona do membro pertence à região, continente ou mundo visualizado no mapa.
----@param memberZone string|nil
----@param currentMapName string
+--- Obtém (ou constrói e cacheia 1 vez por mapID) os metadados do mapa e a lista de filhos limpos de C_Map.GetMapChildrenInfo.
 ---@param currentMapID number|nil
----@return boolean, boolean, boolean @matches, isContinent, isWorld
-function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID)
-    local cleanCurrent = cleanString(currentMapName)
-    local cleanMZone = cleanString(memberZone)
+---@param currentMapName string|nil
+---@return table
+function WorldMapController:_getMapMeta(currentMapID, currentMapName)
+    self._mapMetaCache = self._mapMetaCache or {}
+    local cacheKey = (currentMapID and currentMapID > 0) and currentMapID or ("N:" .. tostring(currentMapName or ""))
+    local cached = self._mapMetaCache[cacheKey]
+    if cached then
+        return cached
+    end
 
-    -- 1. Determina o tipo de mapa (Mundo, Continente ou Zona)
+    local cleanCurrent = cleanString(currentMapName)
     local mapInfo = currentMapID and C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(currentMapID)
     local mapType = mapInfo and mapInfo.mapType
 
@@ -284,16 +289,7 @@ function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID
         isContinent = true
     end
 
-    if cleanMZone == "" then
-        return false, isContinent, isWorld
-    end
-
-    -- Se for visão global do Mundo: qualquer membro online na guilda é considerado presente
-    if isWorld then
-        return true, false, true
-    end
-
-    -- Se for visão de Continente: identifica qual continente está sendo visualizado
+    local cleanChildren = {}
     if isContinent then
         if currentMapID == 1415 or cleanCurrent:find("reinos do leste", 1, true) or cleanCurrent:find("eastern kingdoms", 1, true) then
             continentKey = "eastern_kingdoms"
@@ -305,41 +301,104 @@ function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID
             continentKey = "northrend"
         end
 
-        -- A. Validação via dicionário pré-definido
-        if continentKey and CONTINENT_ZONES[continentKey] then
-            for _, zonePattern in ipairs(CONTINENT_ZONES[continentKey]) do
-                if cleanMZone == zonePattern or cleanMZone:find(zonePattern, 1, true) or zonePattern:find(cleanMZone, 1, true) then
-                    return true, true, false
-                end
-            end
-        end
-
-        -- B. Validação dinâmica via C_Map.GetMapChildrenInfo
         if currentMapID and C_Map and C_Map.GetMapChildrenInfo then
             local children = C_Map.GetMapChildrenInfo(currentMapID)
             if children and type(children) == "table" then
+                local seenChild = {}
                 for _, child in ipairs(children) do
-                    if child.name and child.name ~= "" then
+                    if child and child.name and child.name ~= "" then
                         local cleanChild = cleanString(child.name)
-                        if cleanMZone == cleanChild or cleanMZone:find(cleanChild, 1, true) or cleanChild:find(cleanMZone, 1, true) then
-                            return true, true, false
+                        if cleanChild ~= "" and not seenChild[cleanChild] then
+                            seenChild[cleanChild] = true
+                            cleanChildren[#cleanChildren + 1] = cleanChild
                         end
                     end
                 end
             end
         end
-
-        return false, true, false
     end
 
-    -- 3. Visão de Zona específica regular
-    if cleanCurrent ~= "" then
-        if cleanMZone == cleanCurrent or cleanCurrent:find(cleanMZone, 1, true) or cleanMZone:find(cleanCurrent, 1, true) then
-            return true, false, false
+    local meta = {
+        cleanCurrent = cleanCurrent,
+        mapType = mapType,
+        isWorld = isWorld,
+        isContinent = isContinent,
+        continentKey = continentKey,
+        cleanChildren = cleanChildren,
+        zoneMatchCache = {},
+        zoneMatchCount = 0,
+    }
+    self._mapMetaCache[cacheKey] = meta
+    return meta
+end
+
+--- Verifica se a zona do membro pertence à região, continente ou mundo visualizado no mapa.
+---@param memberZone string|nil
+---@param currentMapName string
+---@param currentMapID number|nil
+---@return boolean, boolean, boolean @matches, isContinent, isWorld
+function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID)
+    local meta = self:_getMapMeta(currentMapID, currentMapName)
+    local isWorld = meta.isWorld
+    local isContinent = meta.isContinent
+
+    local cleanMZone = cleanString(memberZone)
+    if cleanMZone == "" then
+        return false, isContinent, isWorld
+    end
+
+    -- Se for visão global do Mundo: qualquer membro online na guilda é considerado presente
+    if isWorld then
+        return true, false, true
+    end
+
+    local cachedRes = meta.zoneMatchCache[cleanMZone]
+    if cachedRes ~= nil then
+        return cachedRes, isContinent, false
+    end
+
+    local matched = false
+
+    -- Se for visão de Continente: usa dicionário pré-definido + filhos já normalizados e cacheados por mapID
+    if isContinent then
+        local continentKey = meta.continentKey
+        if continentKey and CONTINENT_ZONES[continentKey] then
+            local patterns = CONTINENT_ZONES[continentKey]
+            for i = 1, #patterns do
+                local zonePattern = patterns[i]
+                if cleanMZone == zonePattern or cleanMZone:find(zonePattern, 1, true) or zonePattern:find(cleanMZone, 1, true) then
+                    matched = true
+                    break
+                end
+            end
+        end
+
+        if not matched and meta.cleanChildren then
+            local children = meta.cleanChildren
+            for i = 1, #children do
+                local cleanChild = children[i]
+                if cleanMZone == cleanChild or cleanMZone:find(cleanChild, 1, true) or cleanChild:find(cleanMZone, 1, true) then
+                    matched = true
+                    break
+                end
+            end
+        end
+    else
+        -- 3. Visão de Zona específica regular
+        local cleanCurrent = meta.cleanCurrent
+        if cleanCurrent ~= "" then
+            if cleanMZone == cleanCurrent or cleanCurrent:find(cleanMZone, 1, true) or cleanMZone:find(cleanCurrent, 1, true) then
+                matched = true
+            end
         end
     end
 
-    return false, false, false
+    if meta.zoneMatchCount < 256 then
+        meta.zoneMatchCache[cleanMZone] = matched
+        meta.zoneMatchCount = meta.zoneMatchCount + 1
+    end
+
+    return matched, isContinent, false
 end
 
 --- Inicializa os ganchos com a interface do WorldMapFrame da Blizzard e eventos.
@@ -433,13 +492,15 @@ function WorldMapController:initHooks()
         end
 
         if autoScan and showBtn then
-            self:scanCurrentZone()
+            if not (InCombatLockdown and InCombatLockdown()) then
+                self:scanCurrentZone()
+            end
             self:startPeriodicUpdate()
 
             if C_Timer and C_Timer.After then
-                C_Timer.After(0.1, function()
+                C_Timer.After(0.15, function()
+                    if InCombatLockdown and InCombatLockdown() then return end
                     if WorldMapFrame and WorldMapFrame:IsShown() then
-                        self:scanCurrentZone()
                         if self._mapPinsEnabled then
                             if self._locationService and self._locationService.requestPositions then
                                 self._locationService:requestPositions()
@@ -450,7 +511,8 @@ function WorldMapController:initHooks()
                 end)
             end
         elseif self._mapPinsEnabled and C_Timer and C_Timer.After then
-            C_Timer.After(0.1, function()
+            C_Timer.After(0.15, function()
+                if InCombatLockdown and InCombatLockdown() then return end
                 if WorldMapFrame and WorldMapFrame:IsShown() then
                     if self._locationService and self._locationService.requestPositions then
                         self._locationService:requestPositions()
@@ -461,41 +523,38 @@ function WorldMapController:initHooks()
         end
     end)
 
-    -- Hook nas mudanças de mapa oficial para reposicionamento instantâneo
-    if WorldMapFrame.OnMapChanged then
-        pcall(hooksecurefunc, WorldMapFrame, "OnMapChanged", function()
-            if IsInGuild and not IsInGuild() then
-                if self._worldMapView then self._worldMapView:renderNoGuild() end
-            else
-                if self._mapPinsEnabled and self._worldMapView then self._worldMapView:updateRealtimePins() end
-                if self._worldMapView and self._worldMapView:isPanelShown() then
-                    self:scanCurrentZone()
-                end
+    -- Apenas 1 hook oficial de troca de mapa (OnMapChanged ou fallback SetMapID), com guarda de combate
+    local function handleMapChanged()
+        if InCombatLockdown and InCombatLockdown() then return end
+        if not (WorldMapFrame and WorldMapFrame:IsShown()) then return end
+        if IsInGuild and not IsInGuild() then
+            if self._worldMapView then self._worldMapView:renderNoGuild() end
+        else
+            if self._mapPinsEnabled and self._worldMapView then
+                self._worldMapView:updateRealtimePins()
             end
-        end)
+            if self._worldMapView and self._worldMapView:isPanelShown() then
+                self:scanCurrentZone()
+            end
+        end
     end
-    if WorldMapFrame.SetMapID then
-        pcall(hooksecurefunc, WorldMapFrame, "SetMapID", function()
-            if IsInGuild and not IsInGuild() then
-                if self._worldMapView then self._worldMapView:renderNoGuild() end
-            else
-                if self._mapPinsEnabled and self._worldMapView then self._worldMapView:updateRealtimePins() end
-                if self._worldMapView and self._worldMapView:isPanelShown() then
-                    self:scanCurrentZone()
-                end
-            end
-        end)
+
+    if WorldMapFrame.OnMapChanged then
+        pcall(hooksecurefunc, WorldMapFrame, "OnMapChanged", handleMapChanged)
+    elseif WorldMapFrame.SetMapID then
+        pcall(hooksecurefunc, WorldMapFrame, "SetMapID", handleMapChanged)
     end
 
     -- Hook do WorldMapFrame OnHide: interrompe atualizações periódicas e garante limpeza de pinos
     WorldMapFrame:HookScript("OnHide", function()
         self:stopPeriodicUpdate()
+        self._pendingEventRefresh = false
         if self._mapPinsEnabled then
             self._worldMapView:clearPins()
         end
     end)
 
-    -- Frame de eventos para monitorar atualizações de mapa e roster da guilda
+    -- Frame de eventos para monitorar atualizações de mapa e roster da guilda (com guarda de combate + debounce)
     local eventFrame = CreateFrame("Frame")
     eventFrame:RegisterEvent("ZONE_CHANGED")
     eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
@@ -506,27 +565,44 @@ function WorldMapController:initHooks()
     eventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
     pcall(function() eventFrame:RegisterEvent("WORLD_MAP_UPDATE") end)
 
+    local function runDebouncedMapEventRefresh()
+        if InCombatLockdown and InCombatLockdown() then return end
+        if not (WorldMapFrame and WorldMapFrame:IsShown()) then return end
+        if IsInGuild and not IsInGuild() then
+            self._worldMapView:renderNoGuild()
+        else
+            local showBtn = not (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("showWorldMapButton") == false)
+            if showBtn then
+                self:scanCurrentZone()
+            end
+            if self._mapPinsEnabled then
+                if self._locationService and self._locationService.requestPositions then
+                    self._locationService:requestPositions()
+                end
+                self._worldMapView:updateRealtimePins()
+            end
+        end
+    end
+
     eventFrame:SetScript("OnEvent", function(_, event)
         if event == "PLAYER_GUILD_UPDATE" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_LOGIN" then
             if _G.GM and _G.GM.switchActiveGuild then
                 _G.GM.switchActiveGuild()
             end
         end
-        if WorldMapFrame and WorldMapFrame:IsShown() then
-            if IsInGuild and not IsInGuild() then
-                self._worldMapView:renderNoGuild()
-            else
-                local showBtn = not (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("showWorldMapButton") == false)
-                if showBtn then
-                    self:scanCurrentZone()
-                end
-                if self._mapPinsEnabled then
-                    if self._locationService and self._locationService.requestPositions then
-                        self._locationService:requestPositions()
-                    end
-                    self._worldMapView:updateRealtimePins()
-                end
+        if InCombatLockdown and InCombatLockdown() then return end
+        if not (WorldMapFrame and WorldMapFrame:IsShown()) then return end
+
+        if C_Timer and C_Timer.After then
+            if not self._pendingEventRefresh then
+                self._pendingEventRefresh = true
+                C_Timer.After(0.15, function()
+                    self._pendingEventRefresh = false
+                    runDebouncedMapEventRefresh()
+                end)
             end
+        else
+            runDebouncedMapEventRefresh()
         end
     end)
 
@@ -563,6 +639,7 @@ function WorldMapController:startPeriodicUpdate()
 
     if C_Timer and C_Timer.NewTicker then
         self._updateTicker = C_Timer.NewTicker(2.5, function()
+            if InCombatLockdown and InCombatLockdown() then return end
             if WorldMapFrame and WorldMapFrame:IsShown() then
                 if IsInGuild and not IsInGuild() then
                     self._worldMapView:renderNoGuild()
@@ -586,6 +663,9 @@ end
 
 --- Varre e filtra os membros da guilda presentes no mapa/região/continente atual.
 function WorldMapController:scanCurrentZone()
+    if InCombatLockdown and InCombatLockdown() then
+        return
+    end
     if IsInGuild and not IsInGuild() then
         if self._worldMapView then
             self._worldMapView:renderNoGuild()
@@ -597,12 +677,12 @@ function WorldMapController:scanCurrentZone()
     local currentMapName = self:getCurrentMapName(currentMapID)
     self._lastMapID = currentMapID
 
-    local cleanCurrentMap = cleanString(currentMapName)
     local regionMembers = {}
-    local addedByName = {}
 
-    -- Determina o escopo do mapa visualizado (Continente, Mundo ou Zona)
-    local _, isContinent, isWorld = self:isZoneMatch("dummy", currentMapName, currentMapID)
+    -- Determina o escopo do mapa visualizado (Continente, Mundo ou Zona) via metadados cacheados por mapID
+    local mapMeta = self:_getMapMeta(currentMapID, currentMapName)
+    local isContinent = mapMeta.isContinent
+    local isWorld = mapMeta.isWorld
 
     -- Identificação rigorosa do jogador local por GUID e Nome Completo (nome e sobrenome)
     local myGUID = UnitGUID and UnitGUID("player")
@@ -631,7 +711,7 @@ function WorldMapController:scanCurrentZone()
                 end
             end
             if myFullName == "" and self._memberService.resolvePlayerFullName then
-                local resolved = self._memberService:resolvePlayerFullName()
+                local resolved = self._memberService:resolvePlayerFullName(true)
                 if resolved and matchesMyFirstName(resolved) then
                     myFullName = resolved
                 end
@@ -639,7 +719,7 @@ function WorldMapController:scanCurrentZone()
         end
 
         if myFullName == "" and _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-            local resolved = _G.GM.memberController:resolvePlayerFullName()
+            local resolved = _G.GM.memberController:resolvePlayerFullName(true)
             if resolved and matchesMyFirstName(resolved) then
                 myFullName = resolved
             end
@@ -656,6 +736,11 @@ function WorldMapController:scanCurrentZone()
     if myFullName == "" then
         myFullName = myName
     end
+
+    -- Pré-calcula cleanString do jogador local uma única vez fora dos loops
+    local cMyFull = cleanString(myFullName)
+    local cMyFullHasSpace = (cMyFull:find("%s") ~= nil)
+    local cMyName = cleanString(myName)
 
     local addedByName = {}
     local addedByGuid = {}
@@ -682,7 +767,6 @@ function WorldMapController:scanCurrentZone()
         end
         if not name or name == "" then return false end
         local cName = cleanString(name)
-        local cMyFull = cleanString(myFullName)
         if cMyFull ~= "" and cName == cMyFull then
             return true
         end
@@ -694,7 +778,7 @@ function WorldMapController:scanCurrentZone()
                 return cleanString(res) == cMyFull
             end
         end
-        if not cName:find("%s") and not cMyFull:find("%s") and cName == cleanString(myName) then
+        if not cName:find("%s") and not cMyFullHasSpace and cName == cMyName then
             return true
         end
         return false
