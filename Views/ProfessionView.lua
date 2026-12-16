@@ -437,6 +437,9 @@ function ProfessionView:createUI()
         if PlaySound then
             pcall(PlaySound, SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_OPEN or 839)
         end
+        if self._itemEventFrame then
+            pcall(self._itemEventFrame.RegisterEvent, self._itemEventFrame, "GET_ITEM_INFO_RECEIVED")
+        end
         self:refresh()
     end)
 
@@ -444,6 +447,10 @@ function ProfessionView:createUI()
         if PlaySound then
             pcall(PlaySound, SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_CLOSE or 840)
         end
+        if self._itemEventFrame then
+            pcall(self._itemEventFrame.UnregisterEvent, self._itemEventFrame, "GET_ITEM_INFO_RECEIVED")
+        end
+        self._pendingItemInfoRefresh = false
         if self._orderModal and self._orderModal:IsShown() then
             self._orderModal:Hide()
         end
@@ -569,15 +576,33 @@ function ProfessionView:createUI()
     -- Abas Laterais (Audit, Logs, Groups, Agenda, Professions [Ativa], Settings)
     self:createSideTabs()
 
-    -- Listener para atualização assíncrona de itens da Blizzard
+    -- Listener para atualização assíncrona de itens da Blizzard (registrado APENAS enquanto a janela está aberta: OnShow/OnHide)
     local evtFrame = CreateFrame("Frame", nil, frame)
-    pcall(function() evtFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED") end)
-    evtFrame:SetScript("OnEvent", function(_, event)
-        if event == "GET_ITEM_INFO_RECEIVED" then
-            if ProfessionData and ProfessionData.clearItemCache then
-                ProfessionData.clearItemCache()
-            end
-            if frame:IsShown() and self._currentSubTab == "BROWSER" then
+    self._itemEventFrame = evtFrame
+    self._pendingItemInfoRefresh = false
+    evtFrame:SetScript("OnEvent", function(_, event, itemId, success)
+        if event ~= "GET_ITEM_INFO_RECEIVED" then return end
+        if not itemId or success == false then return end
+
+        if ProfessionData and ProfessionData.invalidateItemCache then
+            ProfessionData.invalidateItemCache(itemId)
+        end
+
+        if frame:IsShown() and self._currentSubTab == "BROWSER" then
+            if C_Timer and C_Timer.After then
+                if not self._pendingItemInfoRefresh then
+                    self._pendingItemInfoRefresh = true
+                    C_Timer.After(0.15, function()
+                        self._pendingItemInfoRefresh = false
+                        if frame:IsShown() and self._currentSubTab == "BROWSER" then
+                            self:renderRecipeRows()
+                            if self._selectedRecipe then
+                                self:updateRecipeDetails(self._selectedRecipe)
+                            end
+                        end
+                    end)
+                end
+            else
                 self:renderRecipeRows()
                 if self._selectedRecipe then
                     self:updateRecipeDetails(self._selectedRecipe)

@@ -1204,9 +1204,22 @@ end
 --- Cache em memória para dados de itens mesclados (estáticos + GetItemInfo)
 local _itemDataCache = {}
 
---- Limpa o cache de dados de itens (chamado no evento GET_ITEM_INFO_RECEIVED)
+--- Limpa todo o cache de dados de itens (ex.: ao trocar o idioma da interface)
 function ProfessionData.clearItemCache()
     _itemDataCache = {}
+end
+
+--- Invalida apenas o itemID especificado no cache de dados de itens (usado em GET_ITEM_INFO_RECEIVED)
+---@param itemId number|string
+function ProfessionData.invalidateItemCache(itemId)
+    if not itemId then return end
+    local prefix = tostring(itemId) .. "_"
+    _itemDataCache[prefix .. "enUS"] = nil
+    _itemDataCache[prefix .. "ptBR"] = nil
+    local curLoc = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale()) or nil
+    if curLoc then
+        _itemDataCache[prefix .. curLoc] = nil
+    end
 end
 
 --- Retorna a estrutura consolidada de dados do item produzido pela receita
