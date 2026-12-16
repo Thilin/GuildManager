@@ -911,23 +911,66 @@ function MemberController:hookInviteAPIs()
     end
 end
 
+--- Invalida o cache do nome completo do jogador local no MemberController.
+function MemberController:invalidatePlayerFullNameCache()
+    self._cachedPlayerFullName = nil
+    self._cachedPlayerFullNameBase = nil
+    self._cachedPlayerFullNameAt = 0
+end
+
 --- Resolve o nome completo (primeiro nome e sobrenome) do jogador local (suporte ao WoW Forever).
+--- Cacheia inclusive jogadores sem sobrenome (TTL 60s) e evita varreduras em GetGuildRosterInfo em combate ou quando o cache já está válido.
+---@param noRosterScan boolean|nil
 ---@return string
-function MemberController:resolvePlayerFullName()
-    -- 1. Tenta resolver via MemberService (validação por GUID e nome completo)
+function MemberController:resolvePlayerFullName(noRosterScan)
+    local rawMyName = UnitName and UnitName("player") or ""
+    local myName = (rawMyName:match("^[^-]+") or rawMyName):match("^%s*(.-)%s*$") or ""
+    if myName == "" then return "" end
+
+    local now = (GetTime and GetTime()) or 0
+    if myName:find("%s") then
+        self._cachedPlayerFullName = myName
+        self._cachedPlayerFullNameBase = myName
+        self._cachedPlayerFullNameAt = now
+        return myName
+    end
+
+    if self._cachedPlayerFullName and self._cachedPlayerFullName ~= "" and self._cachedPlayerFullNameBase == myName then
+        if self._cachedPlayerFullName:find("%s") then
+            return self._cachedPlayerFullName
+        end
+        if (now - (self._cachedPlayerFullNameAt or 0)) < 60.0 or (InCombatLockdown and InCombatLockdown()) then
+            return self._cachedPlayerFullName
+        end
+    end
+
+    -- 1. Tenta resolver via MemberService (validação por GUID e nome completo em O(1))
     if self._memberService and self._memberService.resolvePlayerFullName then
-        local resolved = self._memberService:resolvePlayerFullName()
+        local resolved = self._memberService:resolvePlayerFullName(noRosterScan)
         if resolved and resolved ~= "" and resolved:find("%s") then
+            self._cachedPlayerFullName = resolved
+            self._cachedPlayerFullNameBase = myName
+            self._cachedPlayerFullNameAt = now
             return resolved
         end
     end
 
-    local myGUID = UnitGUID and UnitGUID("player")
-    local myName = UnitName and UnitName("player") or ""
-    if myName == "" then return "" end
+    -- 2. Tenta resolver via MemberService:resolveFullName (O(1) sem tocar GetGuildRosterInfo)
+    if self._memberService and self._memberService.resolveFullName then
+        local resolved = self._memberService:resolveFullName(myName)
+        if resolved and resolved ~= "" and resolved:find("%s") then
+            self._cachedPlayerFullName = resolved
+            self._cachedPlayerFullNameBase = myName
+            self._cachedPlayerFullNameAt = now
+            return resolved
+        end
+    end
 
-    -- 2. Tenta buscar no Roster da guilda via GUID ou primeiro nome
-    if GetNumGuildMembers and GetGuildRosterInfo then
+    -- 3. Fallback no Roster da guilda somente fora de combate, quando explicitamente permitido e sem roster cacheado
+    local hasRosterCache = self._guildRosterService and self._guildRosterService._activeMemberList ~= nil
+    if not noRosterScan and not hasRosterCache and not (InCombatLockdown and InCombatLockdown())
+        and GetNumGuildMembers and GetGuildRosterInfo then
+        local myGUID = UnitGUID and UnitGUID("player")
         local num = GetNumGuildMembers() or 0
         local myNameLower = myName:lower()
         for i = 1, num do
@@ -937,10 +980,16 @@ function MemberController:resolvePlayerFullName()
                 clean = clean:match("^%s*(.-)%s*$") or clean
                 if clean ~= "" and clean:find("%s") then
                     if guid and myGUID and guid == myGUID then
+                        self._cachedPlayerFullName = clean
+                        self._cachedPlayerFullNameBase = myName
+                        self._cachedPlayerFullNameAt = now
                         return clean
                     end
                     local first = clean:match("^(%S+)") or clean
                     if myNameLower ~= "" and first:lower() == myNameLower then
+                        self._cachedPlayerFullName = clean
+                        self._cachedPlayerFullNameBase = myName
+                        self._cachedPlayerFullNameAt = now
                         return clean
                     end
                 end
@@ -948,14 +997,10 @@ function MemberController:resolvePlayerFullName()
         end
     end
 
-    -- 3. Fallback via MemberService:resolveFullName
-    if self._memberService and self._memberService.resolveFullName then
-        local resolved = self._memberService:resolveFullName(myName)
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            return resolved
-        end
-    end
-
+    -- Cacheia também nomes sem sobrenome para não repetir a resolução
+    self._cachedPlayerFullName = myName
+    self._cachedPlayerFullNameBase = myName
+    self._cachedPlayerFullNameAt = now
     return myName
 end
 

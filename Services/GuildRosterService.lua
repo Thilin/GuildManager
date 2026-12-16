@@ -146,6 +146,17 @@ function GuildRosterService:scanRoster(force)
             self._guildLeaderCacheTime = now
         end
         self._memberService:reconcileGuildMembers(activeRosterNames, activeRosterGuids)
+        if _G.GM then
+            if _G.GM.locationService and _G.GM.locationService.invalidateLocalPlayerFullNameCache then
+                _G.GM.locationService:invalidateLocalPlayerFullNameCache()
+            end
+            if _G.GM.memberController and _G.GM.memberController.invalidatePlayerFullNameCache then
+                _G.GM.memberController:invalidatePlayerFullNameCache()
+            end
+            if _G.GM.memberService and _G.GM.memberService.invalidatePlayerFullNameCache then
+                _G.GM.memberService:invalidatePlayerFullNameCache()
+            end
+        end
         if self._memberService and self._memberService._repository and self._memberService._repository._db then
             self._memberService._repository._db.rosterInitialized = true
         end

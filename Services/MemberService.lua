@@ -337,18 +337,30 @@ function MemberService:resolveFullName(name)
     return clean
 end
 
+--- Invalida o cache do nome completo do jogador local no MemberService.
+function MemberService:invalidatePlayerFullNameCache()
+    self._cachedPlayerFullName = nil
+    self._cachedPlayerFullNameBase = nil
+    self._cachedPlayerFullNameAt = 0
+end
+
 --- Resolve o nome completo (nome e sobrenome) do jogador local utilizando GUID prioritariamente,
 --- sempre validando contra o nome ao vivo da Blizzard para não retornar nome antigo após renomeação.
+--- Cacheia também nomes sem sobrenome (TTL 60s) e evita varredura de GetGuildRosterInfo em combate.
+---@param noRosterScan boolean|nil
 ---@return string
-function MemberService:resolvePlayerFullName()
+function MemberService:resolvePlayerFullName(noRosterScan)
     local myGUID = UnitGUID and UnitGUID("player")
     local rawMyName = UnitName and UnitName("player") or ""
     local myName = (rawMyName:match("^[^-]+") or rawMyName):match("^%s*(.-)%s*$") or ""
     local myNameLower = myName:lower()
+    local now = (GetTime and GetTime()) or 0
 
     -- Se a Blizzard já retorna nome e sobrenome ao vivo, prevalece sobre qualquer cache/DB
     if myName ~= "" and myName:find("%s") then
         self._cachedPlayerFullName = myName
+        self._cachedPlayerFullNameBase = myName
+        self._cachedPlayerFullNameAt = now
         return myName
     end
 
@@ -363,7 +375,16 @@ function MemberService:resolvePlayerFullName()
         return candFirst == myNameLower
     end
 
-    if self._cachedPlayerFullName and matchesLivePlayer(self._cachedPlayerFullName) then
+    if self._cachedPlayerFullName and self._cachedPlayerFullName ~= "" and self._cachedPlayerFullNameBase == myName then
+        if matchesLivePlayer(self._cachedPlayerFullName) then
+            return self._cachedPlayerFullName
+        end
+        if self._cachedPlayerFullName == myName and ((now - (self._cachedPlayerFullNameAt or 0)) < 60.0 or (InCombatLockdown and InCombatLockdown())) then
+            return self._cachedPlayerFullName
+        end
+    elseif self._cachedPlayerFullName and matchesLivePlayer(self._cachedPlayerFullName) then
+        self._cachedPlayerFullNameBase = myName
+        self._cachedPlayerFullNameAt = now
         return self._cachedPlayerFullName
     end
     self._cachedPlayerFullName = nil
@@ -372,9 +393,12 @@ function MemberService:resolvePlayerFullName()
         local m = self:getMemberByGuid(myGUID)
         if m and m:getName() and matchesLivePlayer(m:getName()) then
             self._cachedPlayerFullName = m:getName()
+            self._cachedPlayerFullNameBase = myName
+            self._cachedPlayerFullNameAt = now
             return m:getName()
         end
-        if not (_G.GM and _G.GM.guildRosterService and _G.GM.guildRosterService._activeMemberList) then
+        if not noRosterScan and not (InCombatLockdown and InCombatLockdown())
+            and not (_G.GM and _G.GM.guildRosterService and _G.GM.guildRosterService._activeMemberList) then
             if GetNumGuildMembers and GetGuildRosterInfo then
                 local num = GetNumGuildMembers() or 0
                 for i = 1, num do
@@ -384,11 +408,15 @@ function MemberService:resolvePlayerFullName()
                         if clean ~= "" and clean:find("%s") then
                             if guid and guid == myGUID then
                                 self._cachedPlayerFullName = clean
+                                self._cachedPlayerFullNameBase = myName
+                                self._cachedPlayerFullNameAt = now
                                 return clean
                             end
                             local first = clean:match("^(%S+)") or clean
                             if myNameLower ~= "" and first:lower() == myNameLower then
                                 self._cachedPlayerFullName = clean
+                                self._cachedPlayerFullNameBase = myName
+                                self._cachedPlayerFullNameAt = now
                                 return clean
                             end
                         end
@@ -401,7 +429,16 @@ function MemberService:resolvePlayerFullName()
     local resolved = self:resolveFullName(myName)
     if resolved and matchesLivePlayer(resolved) then
         self._cachedPlayerFullName = resolved
+        self._cachedPlayerFullNameBase = myName
+        self._cachedPlayerFullNameAt = now
         return resolved
+    end
+
+    -- Cacheia também nomes sem sobrenome para evitar recomputação repetida
+    if myName ~= "" then
+        self._cachedPlayerFullName = myName
+        self._cachedPlayerFullNameBase = myName
+        self._cachedPlayerFullNameAt = now
     end
     return myName
 end
@@ -501,13 +538,22 @@ function MemberService:renameMember(member, oldName, newName)
         _G.GM.locationService:renamePeer(oldName, newName)
     end
 
-    -- Se for o jogador local, invalida o cache de nome completo
+    -- Se for o jogador local, atualiza e invalida os caches de nome completo
     local myGuid = UnitGUID and UnitGUID("player")
     if (myGuid and myGuid ~= "" and member:getGuid() == myGuid)
         or (self._cachedPlayerFullName and self._cachedPlayerFullName:lower() == oldLower) then
+        local now = (GetTime and GetTime()) or 0
         self._cachedPlayerFullName = newName
+        self._cachedPlayerFullNameAt = now
         if _G.GM and _G.GM.locationService then
+            if _G.GM.locationService.invalidateLocalPlayerFullNameCache then
+                _G.GM.locationService:invalidateLocalPlayerFullNameCache()
+            end
             _G.GM.locationService._myFullName = newName
+            _G.GM.locationService._myFullNameCachedAt = now
+        end
+        if _G.GM and _G.GM.memberController and _G.GM.memberController.invalidatePlayerFullNameCache then
+            _G.GM.memberController:invalidatePlayerFullNameCache()
         end
         if _G.GM and _G.GM.syncService then
             _G.GM.syncService._myFullName = newName

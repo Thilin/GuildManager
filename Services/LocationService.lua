@@ -73,6 +73,7 @@ local SYNC_PREFIX = "GM_SYNC"
 local COMM_CHANNEL_NAME = "AJShare"
 
 local MOVE_THROTTLE = 1.5     -- Intervalo quando o jogador está em movimento (1.5s)
+local FULL_NAME_CACHE_TTL = 60.0 -- TTL do cache de nome local (inclusive para jogadores sem sobrenome)
 local IDLE_HEARTBEAT = 5.0    -- Intervalo de heartbeat quando o jogador está parado (5.0s)
 local PEER_TIMEOUT = 45.0     -- Tempo sem sinal para considerar o jogador offline (45s)
 
@@ -122,6 +123,8 @@ function LocationService:new(memberService)
     instance._lastJoinAttempt = 0
     instance._myPlayerName = nil
     instance._myFullName = nil
+    instance._myFullNameCachedBase = nil
+    instance._myFullNameCachedAt = 0
     instance._lastSendTime = GetTime and GetTime() or 0
     instance._lastSentX = -1
     instance._lastSentY = -1
@@ -475,58 +478,75 @@ function LocationService:renamePeer(oldName, newName)
     self:notifyListeners("PEER_LIST_CHANGED")
 end
 
---- ObtÃ©m o nome completo (nome e sobrenome) do jogador local
+--- Invalida o cache do nome completo do jogador local (chamado em PLAYER_ENTERING_WORLD, renameMember, scanRoster e troca de guilda).
+function LocationService:invalidateLocalPlayerFullNameCache()
+    self._myFullName = nil
+    self._myFullNameCachedBase = nil
+    self._myFullNameCachedAt = 0
+end
+
+--- Obtém o nome completo (nome e sobrenome, ou apenas nome se o personagem não tiver sobrenome) do jogador local.
+--- Totalmente O(1) com cache + TTL (nunca executa loop em GetGuildRosterInfo no caminho de CHAT_MSG_ADDON / isSelf).
 ---@return string
 function LocationService:getLocalPlayerFullName()
     local liveRaw = UnitName and UnitName("player")
     if liveRaw and liveRaw ~= "" then
         local liveClean = (liveRaw:match("^[^-]+") or liveRaw):match("^%s*(.-)%s*$") or liveRaw
         self._myPlayerName = liveClean
+        local now = (GetTime and GetTime()) or 0
 
         -- Se a API nativa da Blizzard já retorna nome e sobrenome, prevalece sempre sobre qualquer cache/DB
         if liveClean:find("%s") then
             self._myFullName = liveClean
+            self._myFullNameCachedBase = liveClean
+            self._myFullNameCachedAt = now
             return liveClean
         end
 
-        if self._myFullName and self._myFullName ~= "" and isCompatibleFullName(liveClean, self._myFullName) then
-            local clean = (self._myFullName:match("^[^-]+") or self._myFullName):match("^%s*(.-)%s*$") or self._myFullName
-            return clean
+        -- Cache válido para este mesmo nome base (cobre TANTO nomes com sobrenome QUANTO jogadores sem sobrenome)
+        if self._myFullName and self._myFullName ~= "" and self._myFullNameCachedBase == liveClean then
+            local cleanCached = (self._myFullName:match("^[^-]+") or self._myFullName):match("^%s*(.-)%s*$") or self._myFullName
+            if isCompatibleFullName(liveClean, cleanCached) then
+                return cleanCached
+            end
+            if cleanCached == liveClean and ((now - (self._myFullNameCachedAt or 0)) < FULL_NAME_CACHE_TTL or (InCombatLockdown and InCombatLockdown())) then
+                return cleanCached
+            end
+        elseif self._myFullName and self._myFullName ~= "" and isCompatibleFullName(liveClean, self._myFullName) then
+            local cleanCached = (self._myFullName:match("^[^-]+") or self._myFullName):match("^%s*(.-)%s*$") or self._myFullName
+            self._myFullName = cleanCached
+            self._myFullNameCachedBase = liveClean
+            self._myFullNameCachedAt = now
+            return cleanCached
         end
 
-        -- Cache antigo não corresponde mais ao personagem atual (ex: troca de nome): invalida
-        self._myFullName = nil
-
+        -- Cache expirado ou personagem trocado: resolve apenas via lookup O(1) no banco local (JAMAIS varre GetGuildRosterInfo)
+        local resolved = nil
         local myGUID = UnitGUID and UnitGUID("player")
         if myGUID and myGUID ~= "" and self._memberService then
             if self._memberService.getMemberByGuid then
                 local m = self._memberService:getMemberByGuid(myGUID)
                 if m and m:getName() and isCompatibleFullName(liveClean, m:getName()) then
-                    self._myFullName = m:getName()
-                    return self._myFullName
+                    resolved = m:getName()
                 end
             end
-            if self._memberService.resolvePlayerFullName then
-                local res = self._memberService:resolvePlayerFullName()
-                if res and isCompatibleFullName(liveClean, res) then
-                    self._myFullName = res
-                    return self._myFullName
+            if not resolved and self._memberService.resolveFullName then
+                local cand = self._memberService:resolveFullName(liveClean)
+                if cand and isCompatibleFullName(liveClean, cand) then
+                    resolved = cand
                 end
             end
         end
 
-        if _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-            local res = _G.GM.memberController:resolvePlayerFullName()
-            if res and isCompatibleFullName(liveClean, res) then
-                self._myFullName = res
-                return self._myFullName
-            end
-        end
-
-        return liveClean
+        -- Cacheia o resultado encontrado OU o próprio liveClean (sem sobrenome) com TTL de 60s
+        local finalName = resolved or liveClean
+        self._myFullName = finalName
+        self._myFullNameCachedBase = liveClean
+        self._myFullNameCachedAt = now
+        return finalName
     end
 
-    if self._myFullName and self._myFullName ~= "" and self._myFullName:find("%s") then
+    if self._myFullName and self._myFullName ~= "" then
         local clean = self._myFullName:match("^[^-]+") or self._myFullName
         return clean:match("^%s*(.-)%s*$") or clean
     end
@@ -1085,7 +1105,11 @@ function LocationService:initHooks()
 
     frame:SetScript("OnEvent", function(_, event, ...)
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
+            self:invalidateLocalPlayerFullNameCache()
             setupSession()
+        elseif event == "PLAYER_GUILD_UPDATE" then
+            self:invalidateLocalPlayerFullNameCache()
+            self._cachedGuild = nil
         elseif event == "CHAT_MSG_ADDON" then
             local prefix, msg, ch, sender = ...
             self:onAddonMessage(prefix, msg, ch, sender)
@@ -1142,5 +1166,6 @@ end
 function LocationService:clearPeers()
     self._peers = {}
     self._cachedGuild = nil
+    self:invalidateLocalPlayerFullNameCache()
     self:notifyListeners("PEER_LIST_CHANGED")
 end
