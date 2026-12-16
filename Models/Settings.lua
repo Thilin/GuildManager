@@ -31,10 +31,14 @@ local DEFAULTS = {
     notifyBirthdaysOnLogin = true,    -- Notificar no chat local sobre aniversários de hoje ao conectar
     notifyUpcomingEvents = true,      -- Notificar no chat local sobre eventos agendados para hoje
     confirmEventDelete = true,        -- Solicitar confirmação ao excluir eventos da agenda
+    calendarOnlyAddonUsers = false,   -- Exibir no calendário informações apenas de membros que possuem o addon (padrão false)
     birthdayLookaheadDays = 30,       -- Dias de antecedência para listar próximos aniversariantes (7, 14, 30, 60)
     defaultEventTime = "20:00",       -- Horário padrão sugerido ao criar eventos
     enableJoinDatePromotions = false, -- Flag para promoção por Data de Entrada na guilda
     rankPromotionDays = {},           -- Tabela com dias necessários por cargo { [rankName] = dias }
+
+    -- Rewards
+    rewardsOnlyAddonUsers = false,    -- Exibir na tela de Rewards apenas membros que possuem o addon (padrão false)
 
     -- Mapa Mundial & Rastreamento
     showWorldMapButton = true,        -- Exibir botão do GuildManager no Mapa Mundial
@@ -126,6 +130,8 @@ function GMSettings:isConfirmGroupDelete() return self._confirmGroupDelete ~= fa
 function GMSettings:isNotifyBirthdaysOnLogin() return self._notifyBirthdaysOnLogin ~= false end
 function GMSettings:isNotifyUpcomingEvents() return self._notifyUpcomingEvents ~= false end
 function GMSettings:isConfirmEventDelete() return self._confirmEventDelete ~= false end
+function GMSettings:isCalendarOnlyAddonUsers() return self._calendarOnlyAddonUsers == true end
+function GMSettings:isRewardsOnlyAddonUsers() return self._rewardsOnlyAddonUsers == true end
 function GMSettings:getBirthdayLookaheadDays() return tonumber(self._birthdayLookaheadDays) or 30 end
 function GMSettings:getDefaultEventTime() return self._defaultEventTime or "20:00" end
 function GMSettings:isJoinDatePromotionsEnabled() return self._enableJoinDatePromotions == true end
@@ -182,6 +188,8 @@ function GMSettings:setConfirmGroupDelete(val) self._confirmGroupDelete = (val =
 function GMSettings:setNotifyBirthdaysOnLogin(val) self._notifyBirthdaysOnLogin = (val == true) end
 function GMSettings:setNotifyUpcomingEvents(val) self._notifyUpcomingEvents = (val == true) end
 function GMSettings:setConfirmEventDelete(val) self._confirmEventDelete = (val == true) end
+function GMSettings:setCalendarOnlyAddonUsers(val) self._calendarOnlyAddonUsers = (val == true) end
+function GMSettings:setRewardsOnlyAddonUsers(val) self._rewardsOnlyAddonUsers = (val == true) end
 function GMSettings:setBirthdayLookaheadDays(val) self._birthdayLookaheadDays = tonumber(val) or 30 end
 function GMSettings:setDefaultEventTime(val) self._defaultEventTime = tostring(val or "20:00") end
 function GMSettings:setJoinDatePromotionsEnabled(val) self._enableJoinDatePromotions = (val == true) end

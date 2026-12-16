@@ -40,6 +40,7 @@ Services/SyncService.lua
 Services/ProfessionService.lua
 Services/RewardService.lua
 Services/DungeonService.lua
+Services/GuildBankService.lua
 Services/ActivityService.lua
 
 Views/NavigationHelper.lua
@@ -57,6 +58,7 @@ Views/IntroView.lua
 Views/SyncConflictView.lua
 Views/ChangelogView.lua
 Views/RewardView.lua
+Views/GuildBankView.lua
 Views/ActivityView.lua
 
 Controllers/MemberController.lua
@@ -70,6 +72,7 @@ Controllers/ChatMentionController.lua
 Controllers/ProfessionController.lua
 Controllers/IntroController.lua
 Controllers/RewardController.lua
+Controllers/GuildBankController.lua
 Controllers/ActivityController.lua
 
 Core.lua

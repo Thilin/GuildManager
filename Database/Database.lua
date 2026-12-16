@@ -93,6 +93,10 @@ function Database:init()
         _G.GM_DB.dungeonRuns = {}
     end
 
+    if type(_G.GM_DB.guildBank) ~= "table" then
+        _G.GM_DB.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }
+    end
+
     _G.GM_DB.version = self._version
 
     -- Tenta inicializar com a guilda atual do jogador se já estiver disponível
@@ -118,6 +122,7 @@ function Database:init()
         rewardsHistory = {},
         addonUsers = {},
         dungeonRuns = {},
+        guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
         rosterInitialized = false,
     }
     return self._activeDb
@@ -602,6 +607,42 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     end
     targetDb.dungeonRuns = mergedDgRuns
 
+    -- 2.3 Merge da foto do Banco da Guilda (mantém a foto mais recente geral e por aba)
+    local gbOld = type(olderDb.guildBank) == "table" and olderDb.guildBank or nil
+    local gbNew = type(newerDb.guildBank) == "table" and newerDb.guildBank or nil
+    if gbOld or gbNew then
+        local oldTs = tonumber(gbOld and gbOld.updatedAt) or 0
+        local newTs = tonumber(gbNew and gbNew.updatedAt) or 0
+        local baseGb = (newTs >= oldTs) and (gbNew or gbOld) or (gbOld or gbNew)
+        local otherGb = (baseGb == gbNew) and gbOld or gbNew
+        local mergedGb = {
+            updatedAt = tonumber(baseGb.updatedAt) or 0,
+            takenBy = baseGb.takenBy or "",
+            takenByClass = baseGb.takenByClass or "",
+            money = tonumber(baseGb.money) or 0,
+            numTabs = math.max(tonumber(baseGb.numTabs) or 0, tonumber(otherGb and otherGb.numTabs) or 0),
+            tabs = {},
+            moneyLog = (type(baseGb.moneyLog) == "table") and baseGb.moneyLog or {},
+            moneyLogUpdatedAt = tonumber(baseGb.moneyLogUpdatedAt) or 0,
+        }
+        if otherGb and (tonumber(otherGb.moneyLogUpdatedAt) or 0) > mergedGb.moneyLogUpdatedAt and type(otherGb.moneyLog) == "table" then
+            mergedGb.moneyLog = otherGb.moneyLog
+            mergedGb.moneyLogUpdatedAt = tonumber(otherGb.moneyLogUpdatedAt) or 0
+        end
+        for tabIdx = 1, 8 do
+            local tBase = type(baseGb.tabs) == "table" and baseGb.tabs[tabIdx] or nil
+            local tOther = otherGb and type(otherGb.tabs) == "table" and otherGb.tabs[tabIdx] or nil
+            if tBase and tOther then
+                mergedGb.tabs[tabIdx] = ((tonumber(tBase.updatedAt) or 0) >= (tonumber(tOther.updatedAt) or 0)) and tBase or tOther
+            elseif tBase or tOther then
+                mergedGb.tabs[tabIdx] = tBase or tOther
+            end
+        end
+        targetDb.guildBank = mergedGb
+    else
+        targetDb.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }
+    end
+
     -- 3. Merge de logs históricos + novos, removendo duplicatas e falsos JOINED gerados pelo split
     local mergedLogs = {}
     local seenLogs = {}
@@ -772,6 +813,7 @@ function Database:getGuildData(guildKey)
             rewardsHistory = {},
             addonUsers = {},
             dungeonRuns = {},
+            guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
             rosterInitialized = false,
         }
     else
@@ -790,6 +832,7 @@ function Database:getGuildData(guildKey)
         if type(g.rewardsHistory) ~= "table" then g.rewardsHistory = {} end
         if type(g.addonUsers) ~= "table" then g.addonUsers = {} end
         if type(g.dungeonRuns) ~= "table" then g.dungeonRuns = {} end
+        if type(g.guildBank) ~= "table" then g.guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} } end
     end
 
     return _G.GM_DB.guilds[guildKey]
@@ -854,6 +897,7 @@ function Database:getActiveDatabase()
         rewardsHistory = {},
         addonUsers = {},
         dungeonRuns = {},
+        guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
         rosterInitialized = false,
     }
 end

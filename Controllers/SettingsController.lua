@@ -117,6 +117,17 @@ function SettingsController:setupCallbacks()
             _G.GM.chatMentionController:disableChatFading(formData.disableChatFading ~= false)
         end
 
+        -- Atualiza imediatamente Agenda (Calendário) e Rewards se filtros de usuários do addon mudarem
+        if _G.GM and _G.GM.eventService and _G.GM.eventService.invalidateCache then
+            _G.GM.eventService:invalidateCache()
+        end
+        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refresh then
+            _G.GM.agendaController:refresh()
+        end
+        if _G.GM and _G.GM.rewardController and _G.GM.rewardView and _G.GM.rewardView:isShown() and _G.GM.rewardController.refresh then
+            _G.GM.rewardController:refresh()
+        end
+
         -- Notifica no chat do jogador
         local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
         local savedMsg = curL["SETTINGS_STATUS_SAVED"] or "Settings saved and applied successfully!"
@@ -159,6 +170,16 @@ function SettingsController:setupCallbacks()
         local settings = service:getSettings()
         local stats = service:getGuildStats()
         view:renderSettings(settings, stats)
+
+        if _G.GM and _G.GM.eventService and _G.GM.eventService.invalidateCache then
+            _G.GM.eventService:invalidateCache()
+        end
+        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refresh then
+            _G.GM.agendaController:refresh()
+        end
+        if _G.GM and _G.GM.rewardController and _G.GM.rewardView and _G.GM.rewardView:isShown() and _G.GM.rewardController.refresh then
+            _G.GM.rewardController:refresh()
+        end
 
         if self._minimapButton and self._minimapButton._button then
             self._minimapButton._button:Show()

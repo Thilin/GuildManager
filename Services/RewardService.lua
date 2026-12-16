@@ -641,11 +641,14 @@ function RewardService:getDashboardData()
     local rawMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
     local numGains = #gainItems
     local numExpenses = #expenseItems
+    local onlyAddonUsers = (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("rewardsOnlyAddonUsers") == true)
+    local actSvc = onlyAddonUsers and (_G.GM and _G.GM.activityService) or nil
 
     for i = 1, #rawMembers do
         local m = rawMembers[i]
         -- Carrega exclusivamente personagens ativos na guilda e que sejam principais (Main)
-        if m and (not m.isInGuild or m:isInGuild()) and (not m.isMain or m:isMain() ~= false) then
+        local passesAddon = (not onlyAddonUsers) or (not (actSvc and actSvc.memberHasAddon)) or actSvc:memberHasAddon(m, true)
+        if m and (not m.isInGuild or m:isInGuild()) and (not m.isMain or m:isMain() ~= false) and passesAddon then
             local mName = m:getName() or ""
             local rewardsMap = (m.getRewards and m:getRewards()) or nil
             local hasRewards = (type(rewardsMap) == "table" and next(rewardsMap) ~= nil)

@@ -144,6 +144,22 @@ local NAV_TABS = {
         end,
     },
     {
+        id = "guildbank",
+        name = "GuildBank",
+        icon = "Interface\\Icons\\INV_Box_02",
+        fallbackIcon = "Interface\\Icons\\INV_Misc_Coin_02",
+        texCoord = { 0.08, 0.92, 0.08, 0.92 },
+        tooltipKey = "TAB_GUILDBANK_TOOLTIP",
+        tooltipDescKey = "TAB_GUILDBANK_TOOLTIP_DESC",
+        fallbackTitle = "Banco da Guilda",
+        fallbackDesc = "Foto atualizada dos itens, saldo e históricos de depósito do Banco da Guilda.",
+        getController = function() return (_G.GM and _G.GM.guildBankController) or _G.guildBankController end,
+        getViewFrame = function()
+            local v = (_G.GM and _G.GM.guildBankView) or _G.guildBankView
+            return (v and v.getFrame and v:getFrame()) or (v and v._frame)
+        end,
+    },
+    {
         id = "rewards",
         name = "Rewards",
         icon = "Interface\\Icons\\INV_Misc_Coin_02",

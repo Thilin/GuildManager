@@ -2084,6 +2084,250 @@ function SyncService:onAddonMessage(prefix, message, channel, sender)
         end
 
     -- =========================================================================
+    -- SINCRONIZAÇÃO P2P DO BANCO DA GUILDA (GB_REQ / GB_HDR / GB_TAB / GB_SLOTS / GB_ILOG / GB_MLOG)
+    -- =========================================================================
+    elseif tag == "GB_REQ" then
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        local reqTs = tonumber(arg1) or 0
+        if not (_G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot) then return end
+        local localGb = _G.GM.guildBankService:getSnapshot()
+        if not localGb or (tonumber(localGb.updatedAt) or 0) <= 0 or (tonumber(localGb.updatedAt) or 0) <= reqTs then
+            return
+        end
+
+        if not self._gbP2PResponseScheduled then
+            self._gbP2PResponseScheduled = true
+            local jitter = 1.2 + (math.random(0, 32) / 10.0)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, function()
+                    self._gbP2PResponseScheduled = false
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
+                    local nowM = (GetTime and GetTime()) or 0
+                    local snap = _G.GM and _G.GM.guildBankService and _G.GM.guildBankService:getSnapshot()
+                    if not snap or (tonumber(snap.updatedAt) or 0) <= reqTs then return end
+                    -- Suprime se outro membro já iniciou broadcast dessa mesma foto (ou mais nova) nos últimos 45s
+                    if (self._lastSeenGbHdrMono or 0) > 0 and (nowM - self._lastSeenGbHdrMono) < 45.0
+                        and (self._lastSeenGbHdrTs or 0) >= (tonumber(snap.updatedAt) or 0) then
+                        return
+                    end
+                    pcall(function() self:broadcastGuildBankSnapshot(snap) end)
+                end)
+            else
+                self._gbP2PResponseScheduled = false
+                pcall(function() self:broadcastGuildBankSnapshot(localGb) end)
+            end
+        end
+
+    elseif tag == "GB_HDR" then
+        local snapTs = tonumber(arg1) or 0
+        local money = tonumber(arg2) or 0
+        local numTabs = tonumber(arg3) or 0
+        local takenBy = arg4 or senderClean
+        local takenByClass = arg5 or ""
+        if snapTs <= 0 then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        if snapTs >= (self._lastSeenGbHdrTs or 0) then
+            self._lastSeenGbHdrTs = snapTs
+            self._lastSeenGbHdrMono = nowMono
+        end
+
+        if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.applySyncedHeader then
+            _G.GM.guildBankService:applySyncedHeader(snapTs, money, numTabs, takenBy, takenByClass)
+        end
+
+    elseif tag == "GB_TAB" then
+        local tabIdx = tonumber(arg1) or 0
+        local tabTs = tonumber(arg2) or 0
+        local icon = arg3 or ""
+        local tabName = arg4 or ""
+        local takenBy = arg5 or senderClean
+        if tabIdx < 1 or tabIdx > 8 then return end
+
+        if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.applySyncedTabMeta then
+            _G.GM.guildBankService:applySyncedTabMeta(tabIdx, tabTs, icon, tabName, takenBy)
+        end
+
+    elseif tag == "GB_SLOTS" then
+        local tabIdx = tonumber(arg1) or 0
+        local tabTs = tonumber(arg2) or 0
+        local chunkIdx = tonumber(arg3) or 0
+        local totalChunks = tonumber(arg4) or 0
+        local data = arg5 or ""
+        if tabIdx < 1 or tabIdx > 8 or tabTs <= 0 or chunkIdx < 1 or totalChunks < 1 or totalChunks > 30 then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._incomingGbSlots = self._incomingGbSlots or {}
+        if not self._lastGbChunkPrune or (nowMono - self._lastGbChunkPrune) > 60 then
+            self._lastGbChunkPrune = nowMono
+            for k, buf in pairs(self._incomingGbSlots) do
+                if (nowMono - (buf.createdAt or 0)) > 60 then self._incomingGbSlots[k] = nil end
+            end
+            if self._incomingGbItemLogs then
+                for k, buf in pairs(self._incomingGbItemLogs) do
+                    if (nowMono - (buf.createdAt or 0)) > 60 then self._incomingGbItemLogs[k] = nil end
+                end
+            end
+            if self._incomingGbMoneyLogs then
+                for k, buf in pairs(self._incomingGbMoneyLogs) do
+                    if (nowMono - (buf.createdAt or 0)) > 60 then self._incomingGbMoneyLogs[k] = nil end
+                end
+            end
+        end
+
+        local bufKey = senderClean .. ":" .. tostring(tabIdx) .. ":" .. tostring(tabTs)
+        local buf = self._incomingGbSlots[bufKey]
+        if not buf then
+            buf = { chunks = {}, received = 0, total = totalChunks, createdAt = nowMono }
+            self._incomingGbSlots[bufKey] = buf
+        end
+        if not buf.chunks[chunkIdx] then
+            buf.chunks[chunkIdx] = data
+            buf.received = buf.received + 1
+        end
+
+        if buf.received >= buf.total then
+            self._incomingGbSlots[bufKey] = nil
+            local slots = {}
+            local buildStr = _G.GuildBankService and _G.GuildBankService.buildItemString
+            for c = 1, buf.total do
+                local chunkStr = buf.chunks[c]
+                if chunkStr and chunkStr ~= "" and chunkStr ~= "EMPTY" then
+                    for token in string.gmatch(chunkStr, "[^,]+") do
+                        local sStr, idStr, cntStr, enchStr, sufStr = strsplit(":", token)
+                        local sNum = tonumber(sStr)
+                        local idNum = tonumber(idStr)
+                        local cntNum = tonumber(cntStr) or 1
+                        local enchNum = tonumber(enchStr) or 0
+                        local sufNum = tonumber(sufStr) or 0
+                        if sNum and sNum >= 1 and sNum <= 98 and idNum and idNum > 0 and cntNum > 0 then
+                            local itemStr = buildStr and buildStr(idNum, enchNum, sufNum) or ("item:" .. tostring(idNum))
+                            slots[sNum] = {
+                                itemId = idNum,
+                                count = cntNum,
+                                enchant = enchNum,
+                                suffix = sufNum,
+                                link = itemStr,
+                            }
+                        end
+                    end
+                end
+            end
+            if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.applySyncedTabSlots then
+                _G.GM.guildBankService:applySyncedTabSlots(tabIdx, tabTs, slots, senderClean)
+            end
+        end
+
+    elseif tag == "GB_ILOG" then
+        local tabIdx = tonumber(arg1) or 0
+        local logTs = tonumber(arg2) or 0
+        local chunkIdx = tonumber(arg3) or 0
+        local totalChunks = tonumber(arg4) or 0
+        local data = arg5 or ""
+        if tabIdx < 1 or tabIdx > 8 or logTs <= 0 or chunkIdx < 1 or totalChunks < 1 or totalChunks > 30 then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._incomingGbItemLogs = self._incomingGbItemLogs or {}
+        local bufKey = senderClean .. ":" .. tostring(tabIdx) .. ":" .. tostring(logTs)
+        local buf = self._incomingGbItemLogs[bufKey]
+        if not buf then
+            buf = { chunks = {}, received = 0, total = totalChunks, createdAt = nowMono }
+            self._incomingGbItemLogs[bufKey] = buf
+        end
+        if not buf.chunks[chunkIdx] then
+            buf.chunks[chunkIdx] = data
+            buf.received = buf.received + 1
+        end
+
+        if buf.received >= buf.total then
+            self._incomingGbItemLogs[bufKey] = nil
+            local entries = {}
+            local buildStr = _G.GuildBankService and _G.GuildBankService.buildItemString
+            for c = 1, buf.total do
+                local chunkStr = buf.chunks[c]
+                if chunkStr and chunkStr ~= "" and chunkStr ~= "EMPTY" then
+                    for rowStr in string.gmatch(chunkStr, "[^|]+") do
+                        local tType, pName, idStr, cntStr, t1, t2, yr, mo, dy, hr, enchStr, sufStr = strsplit(";", rowStr)
+                        if tType and tType ~= "" then
+                            local idNum = tonumber(idStr) or 0
+                            local enchNum = tonumber(enchStr) or 0
+                            local sufNum = tonumber(sufStr) or 0
+                            entries[#entries + 1] = {
+                                type = tType,
+                                name = pName or "",
+                                itemId = idNum,
+                                enchant = enchNum,
+                                suffix = sufNum,
+                                link = (idNum > 0 and buildStr) and buildStr(idNum, enchNum, sufNum) or "",
+                                count = tonumber(cntStr) or 1,
+                                tab1 = tonumber(t1) or 0,
+                                tab2 = tonumber(t2) or 0,
+                                year = tonumber(yr) or 0,
+                                month = tonumber(mo) or 0,
+                                day = tonumber(dy) or 0,
+                                hour = tonumber(hr) or 0,
+                            }
+                        end
+                    end
+                end
+            end
+            if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.applySyncedTabItemLog then
+                _G.GM.guildBankService:applySyncedTabItemLog(tabIdx, logTs, entries)
+            end
+        end
+
+    elseif tag == "GB_MLOG" then
+        local logTs = tonumber(arg1) or 0
+        local chunkIdx = tonumber(arg2) or 0
+        local totalChunks = tonumber(arg3) or 0
+        local data = arg4 or ""
+        if logTs <= 0 or chunkIdx < 1 or totalChunks < 1 or totalChunks > 30 then return end
+
+        local nowMono = (GetTime and GetTime()) or 0
+        self._incomingGbMoneyLogs = self._incomingGbMoneyLogs or {}
+        local bufKey = senderClean .. ":" .. tostring(logTs)
+        local buf = self._incomingGbMoneyLogs[bufKey]
+        if not buf then
+            buf = { chunks = {}, received = 0, total = totalChunks, createdAt = nowMono }
+            self._incomingGbMoneyLogs[bufKey] = buf
+        end
+        if not buf.chunks[chunkIdx] then
+            buf.chunks[chunkIdx] = data
+            buf.received = buf.received + 1
+        end
+
+        if buf.received >= buf.total then
+            self._incomingGbMoneyLogs[bufKey] = nil
+            local entries = {}
+            for c = 1, buf.total do
+                local chunkStr = buf.chunks[c]
+                if chunkStr and chunkStr ~= "" and chunkStr ~= "EMPTY" then
+                    for rowStr in string.gmatch(chunkStr, "[^|]+") do
+                        local tType, pName, amtStr, yr, mo, dy, hr = strsplit(";", rowStr)
+                        if tType and tType ~= "" then
+                            entries[#entries + 1] = {
+                                type = tType,
+                                name = pName or "",
+                                amount = tonumber(amtStr) or 0,
+                                year = tonumber(yr) or 0,
+                                month = tonumber(mo) or 0,
+                                day = tonumber(dy) or 0,
+                                hour = tonumber(hr) or 0,
+                            }
+                        end
+                    end
+                end
+            end
+            if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.applySyncedMoneyLog then
+                _G.GM.guildBankService:applySyncedMoneyLog(logTs, entries)
+            end
+        end
+
+    -- =========================================================================
     -- SOLICITAÇÃO LEVE DE GRUPOS (GRP_REQ: qualquer membro online pode responder P2P com jitter + supressão)
     -- =========================================================================
     elseif tag == "GRP_REQ" then
@@ -2973,6 +3217,199 @@ function SyncService:broadcastKnownDungeonRunsP2P(queued, suppressWindow)
     end
 end
 
+--- Solicita aos membros online a foto mais recente do Banco da Guilda (P2P).
+---@param queued boolean|nil
+function SyncService:requestGuildBankSync(queued)
+    if not (IsInGuild and IsInGuild()) then return end
+    local myTs = 0
+    if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
+        local snap = _G.GM.guildBankService:getSnapshot()
+        myTs = tonumber(snap and snap.updatedAt) or 0
+    end
+    local payload = string.format("GB_REQ~%d", myTs)
+    if queued then
+        self:enqueuePacket(payload, "GUILD")
+    else
+        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+    end
+end
+
+--- Transmite a foto completa do Banco da Guilda (saldo, abas, itens exatos, histórico de itens e de dinheiro)
+--- em chunks compactos (<= 245 bytes) usando streaming compassado via ChatThrottleLib BULK (zero perda de pacotes).
+---@param snapshot table
+---@param onlyTabIndices table|nil
+function SyncService:broadcastGuildBankSnapshot(snapshot, onlyTabIndices)
+    if type(snapshot) ~= "table" or not (IsInGuild and IsInGuild()) then return end
+    local snapTs = tonumber(snapshot.updatedAt) or 0
+    if snapTs <= 0 then return end
+
+    local packets = {}
+    local safeTakenBy = truncateUtf8Bytes(sanitizeAddonText(snapshot.takenBy or ""), 36)
+    local safeTakenCls = truncateUtf8Bytes(sanitizeAddonText(snapshot.takenByClass or ""), 16)
+    local numTabs = math.min(8, math.max(0, tonumber(snapshot.numTabs) or 0))
+    local money = math.max(0, math.floor(tonumber(snapshot.money) or 0))
+
+    -- 1. Cabeçalho + saldo
+    packets[#packets + 1] = string.format("GB_HDR~%d~%d~%d~%s~%s", snapTs, money, numTabs, safeTakenBy, safeTakenCls)
+
+    -- Define quais abas transmitir
+    local tabList = {}
+    if type(onlyTabIndices) == "table" and #onlyTabIndices > 0 then
+        for _, idx in ipairs(onlyTabIndices) do
+            tabList[#tabList + 1] = idx
+        end
+    else
+        for idx = 1, numTabs do
+            tabList[#tabList + 1] = idx
+        end
+    end
+
+    local function packDelimitedChunks(items, delim, maxBytes)
+        if #items == 0 then
+            return { "EMPTY" }
+        end
+        local chunks = {}
+        local cur = {}
+        local curLen = 0
+        for i = 1, #items do
+            local token = items[i]
+            local addLen = #token + (curLen > 0 and #delim or 0)
+            if curLen > 0 and (curLen + addLen) > maxBytes then
+                chunks[#chunks + 1] = table.concat(cur, delim)
+                cur = { token }
+                curLen = #token
+            else
+                cur[#cur + 1] = token
+                curLen = curLen + addLen
+            end
+        end
+        if #cur > 0 then
+            chunks[#chunks + 1] = table.concat(cur, delim)
+        end
+        return chunks
+    end
+
+    -- 2. Abas (metadados + slots exatos + histórico de itens por aba)
+    for _, tabIdx in ipairs(tabList) do
+        local tabData = type(snapshot.tabs) == "table" and snapshot.tabs[tabIdx] or nil
+        if type(tabData) == "table" and (tonumber(tabData.updatedAt) or 0) > 0 then
+            local tabTs = tonumber(tabData.updatedAt) or snapTs
+            local iconStr = truncateUtf8Bytes(sanitizeAddonText(tostring(tabData.icon or 134400)), 52)
+            local tabName = truncateUtf8Bytes(sanitizeAddonText(tabData.name or ("Tab " .. tostring(tabIdx))), 36)
+            local tabBy = truncateUtf8Bytes(sanitizeAddonText(tabData.takenBy or safeTakenBy), 36)
+            packets[#packets + 1] = string.format("GB_TAB~%d~%d~%s~%s~%s", tabIdx, tabTs, iconStr, tabName, tabBy)
+
+            -- 2.1 Slots exatos ordenados de 1 a 98
+            local slotTokens = {}
+            local slots = type(tabData.slots) == "table" and tabData.slots or {}
+            for s = 1, 98 do
+                local st = slots[s]
+                if type(st) == "table" and (tonumber(st.itemId) or 0) > 0 and (tonumber(st.count) or 0) > 0 then
+                    local ench = tonumber(st.enchant) or 0
+                    local suf = tonumber(st.suffix) or 0
+                    if ench ~= 0 or suf ~= 0 then
+                        slotTokens[#slotTokens + 1] = string.format("%d:%d:%d:%d:%d", s, st.itemId, st.count, ench, suf)
+                    else
+                        slotTokens[#slotTokens + 1] = string.format("%d:%d:%d", s, st.itemId, st.count)
+                    end
+                end
+            end
+
+            local slotPrefixBudget = 32
+            local slotChunks = packDelimitedChunks(slotTokens, ",", 244 - slotPrefixBudget)
+            for cIdx = 1, #slotChunks do
+                packets[#packets + 1] = string.format("GB_SLOTS~%d~%d~%d~%d~%s", tabIdx, tabTs, cIdx, #slotChunks, slotChunks[cIdx])
+            end
+
+            -- 2.2 Histórico de itens da aba (até 25 registros)
+            local iLogTs = tonumber(tabData.itemLogUpdatedAt) or 0
+            if iLogTs > 0 and type(tabData.itemLog) == "table" then
+                local logTokens = {}
+                local maxLog = math.min(#tabData.itemLog, 25)
+                for i = 1, maxLog do
+                    local lg = tabData.itemLog[i]
+                    if type(lg) == "table" and lg.type and lg.type ~= "" then
+                        local tType = sanitizeAddonText(lg.type):gsub("[;|]", "")
+                        local pName = truncateUtf8Bytes(sanitizeAddonText(lg.name or ""):gsub("[;|]", " "), 30)
+                        local ench = tonumber(lg.enchant) or 0
+                        local suf = tonumber(lg.suffix) or 0
+                        if ench ~= 0 or suf ~= 0 then
+                            logTokens[#logTokens + 1] = string.format("%s;%s;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d",
+                                tType, pName, tonumber(lg.itemId) or 0, tonumber(lg.count) or 1,
+                                tonumber(lg.tab1) or 0, tonumber(lg.tab2) or 0,
+                                tonumber(lg.year) or 0, tonumber(lg.month) or 0, tonumber(lg.day) or 0, tonumber(lg.hour) or 0,
+                                ench, suf)
+                        else
+                            logTokens[#logTokens + 1] = string.format("%s;%s;%d;%d;%d;%d;%d;%d;%d;%d",
+                                tType, pName, tonumber(lg.itemId) or 0, tonumber(lg.count) or 1,
+                                tonumber(lg.tab1) or 0, tonumber(lg.tab2) or 0,
+                                tonumber(lg.year) or 0, tonumber(lg.month) or 0, tonumber(lg.day) or 0, tonumber(lg.hour) or 0)
+                        end
+                    end
+                end
+                local logChunks = packDelimitedChunks(logTokens, "|", 210)
+                for cIdx = 1, #logChunks do
+                    packets[#packets + 1] = string.format("GB_ILOG~%d~%d~%d~%d~%s", tabIdx, iLogTs, cIdx, #logChunks, logChunks[cIdx])
+                end
+            end
+        end
+    end
+
+    -- 3. Histórico de dinheiro (até 25 registros)
+    local mLogTs = tonumber(snapshot.moneyLogUpdatedAt) or 0
+    if mLogTs > 0 and type(snapshot.moneyLog) == "table" then
+        local mTokens = {}
+        local maxM = math.min(#snapshot.moneyLog, 25)
+        for i = 1, maxM do
+            local lg = snapshot.moneyLog[i]
+            if type(lg) == "table" and lg.type and lg.type ~= "" then
+                local tType = sanitizeAddonText(lg.type):gsub("[;|]", "")
+                local pName = truncateUtf8Bytes(sanitizeAddonText(lg.name or ""):gsub("[;|]", " "), 30)
+                mTokens[#mTokens + 1] = string.format("%s;%s;%d;%d;%d;%d;%d",
+                    tType, pName, tonumber(lg.amount) or 0,
+                    tonumber(lg.year) or 0, tonumber(lg.month) or 0, tonumber(lg.day) or 0, tonumber(lg.hour) or 0)
+            end
+        end
+        local mChunks = packDelimitedChunks(mTokens, "|", 214)
+        for cIdx = 1, #mChunks do
+            packets[#packets + 1] = string.format("GB_MLOG~%d~%d~%d~%s", mLogTs, cIdx, #mChunks, mChunks[cIdx])
+        end
+    end
+
+    -- Atualiza supressão local para evitar ecos redundantes
+    local nowMono = (GetTime and GetTime()) or 0
+    if snapTs >= (self._lastSeenGbHdrTs or 0) then
+        self._lastSeenGbHdrTs = snapTs
+        self._lastSeenGbHdrMono = nowMono
+    end
+
+    -- Streaming compassado dedicado (0.35s por pacote via ChatThrottleLib BULK, cancela stream anterior se houver)
+    self._gbStreamToken = (self._gbStreamToken or 0) + 1
+    local streamTok = self._gbStreamToken
+    local pIdx = 1
+
+    local function sendNextPacket()
+        if self._gbStreamToken ~= streamTok then return end
+        if not (IsInGuild and IsInGuild()) then return end
+        local pkt = packets[pIdx]
+        if not pkt then return end
+        pIdx = pIdx + 1
+
+        local prio = (pIdx == 2) and "NORMAL" or "BULK"
+        safeSendAddonMessage(SYNC_PREFIX, pkt, "GUILD", nil, prio)
+
+        if packets[pIdx] then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.35, sendNextPacket)
+            else
+                sendNextPacket()
+            end
+        end
+    end
+
+    sendNextPacket()
+end
+
 --- Transmite o catálogo conhecido de Rewards (itens ativos, tombstones e histórico recente) com supressão anti-duplicata.
 ---@param queued boolean|nil
 ---@param suppressWindow number|nil
@@ -3815,6 +4252,12 @@ function SyncService:forceSyncAll()
         self:broadcastKnownGroupsP2P(true, 0)
         self:broadcastAllLFGCards()
         self:broadcastKnownDungeonRunsP2P(true, 0)
+        if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
+            local gbSnap = _G.GM.guildBankService:getSnapshot()
+            if gbSnap and (tonumber(gbSnap.updatedAt) or 0) > 0 then
+                self:broadcastGuildBankSnapshot(gbSnap)
+            end
+        end
     end)
 
     -- Envia uma solicitação para os colegas também transmitirem o que eles possuem
@@ -3973,6 +4416,7 @@ function SyncService:initHooks()
                 pcall(function() self:requestLFGSync(true) end)
                 pcall(function() self:requestRewardsSync(true) end)
                 pcall(function() self:requestDungeonRunsSync(true) end)
+                pcall(function() self:requestGuildBankSync(true) end)
 
                 -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
                 C_Timer.After(4.0, function()

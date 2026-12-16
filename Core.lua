@@ -122,6 +122,10 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
 
         local dungeonService = DungeonService:new(dbTable, memberService, guildRosterService, syncService)
 
+        local guildBankService = GuildBankService:new(dbTable, memberService, guildRosterService, syncService)
+        local guildBankView = GuildBankView:new()
+        local guildBankController = GuildBankController:new(guildBankService, guildBankView, memberService)
+
         local activityService = ActivityService:new(dbTable, memberService, logService, guildRosterService, locationService, syncService, dungeonService)
         local activityView = ActivityView:new()
         local activityController = ActivityController:new(activityService, activityView, guildRosterService)
@@ -172,6 +176,9 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         GM.rewardView = rewardView
         GM.rewardController = rewardController
         GM.dungeonService = dungeonService
+        GM.guildBankService = guildBankService
+        GM.guildBankView = guildBankView
+        GM.guildBankController = guildBankController
         GM.activityService = activityService
         GM.activityView = activityView
         GM.activityController = activityController
@@ -194,6 +201,8 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         professionController:initHooks()
         rewardController:initHooks()
         dungeonService:initHooks()
+        guildBankService:initHooks()
+        guildBankController:initHooks()
         activityController:initHooks()
         introController:initHooks()
 
@@ -224,6 +233,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
                 if minimapButton and minimapButton.updateLocale then minimapButton:updateLocale() end
                 if professionView and professionView.updateLocale then professionView:updateLocale() end
                 if rewardView and rewardView.updateLocale then rewardView:updateLocale() end
+                if guildBankView and guildBankView.updateLocale then guildBankView:updateLocale() end
                 if activityView and activityView.updateLocale then activityView:updateLocale() end
                 if introView and introView.updateLocale then introView:updateLocale() end
                 if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
@@ -245,6 +255,7 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
         if minimapButton and minimapButton.updateLocale then minimapButton:updateLocale() end
         if professionView and professionView.updateLocale then professionView:updateLocale() end
         if rewardView and rewardView.updateLocale then rewardView:updateLocale() end
+        if guildBankView and guildBankView.updateLocale then guildBankView:updateLocale() end
         if activityView and activityView.updateLocale then activityView:updateLocale() end
         if introView and introView.updateLocale then introView:updateLocale() end
         if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
@@ -368,7 +379,7 @@ function GM.switchActiveGuild(guildName, realmName, force)
 
         local targetDb = guildDb
         if not targetDb then
-            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {} }
+            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {}, guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} } }
         end
 
         if GM.memberRepository and GM.memberRepository.setDatabase then
@@ -403,6 +414,12 @@ function GM.switchActiveGuild(guildName, realmName, force)
         end
         if GM.dungeonService and GM.dungeonService.setDatabase then
             GM.dungeonService:setDatabase(targetDb)
+        end
+        if GM.guildBankService and GM.guildBankService.setDatabase then
+            GM.guildBankService:setDatabase(targetDb)
+        end
+        if GM.guildBankController and GM.guildBankView and GM.guildBankView:isShown() then
+            GM.guildBankController:refresh()
         end
         if GM.activityService and GM.activityService.setDatabase then
             GM.activityService:setDatabase(targetDb)

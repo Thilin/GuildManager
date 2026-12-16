@@ -166,9 +166,10 @@ function EventService:ensureCacheValid()
     local repoRev = (_G.GM and _G.GM.memberRepository and _G.GM.memberRepository.getRevision and _G.GM.memberRepository:getRevision()) or 0
     local settingsService = _G.GM and _G.GM.settingsService
     local promoEnabled = (settingsService and settingsService:get("enableJoinDatePromotions") == true) and "1" or "0"
+    local onlyAddon = (settingsService and settingsService:get("calendarOnlyAddonUsers") == true) and "1" or "0"
     local lookahead = (settingsService and settingsService:get("birthdayLookaheadDays")) or 30
     local curLoc = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale()) or "enUS"
-    local stateKey = string.format("%d:%s:%s:%s", repoRev, promoEnabled, tostring(lookahead), curLoc)
+    local stateKey = string.format("%d:%s:%s:%s:%s", repoRev, promoEnabled, onlyAddon, tostring(lookahead), curLoc)
 
     if self._cacheStateKey ~= stateKey or (now > 0 and now >= self._cacheExpiresAt) then
         self._monthBirthdaysCache = {}
@@ -193,6 +194,30 @@ function EventService:getActiveMembers()
         return self._memberService:getAllMembers() or {}
     end
     return {}
+end
+
+--- Retorna a lista de membros elegíveis para exibição no Calendário,
+--- aplicando o filtro opcional "apenas membros com o addon" quando ativado nas configurações.
+---@return Member[]
+function EventService:getCalendarMembers()
+    local members = self:getActiveMembers()
+    local settingsService = _G.GM and _G.GM.settingsService
+    local onlyAddon = (settingsService and settingsService:get("calendarOnlyAddonUsers") == true)
+    if not onlyAddon then
+        return members
+    end
+    local actSvc = _G.GM and _G.GM.activityService
+    if not (actSvc and actSvc.memberHasAddon) then
+        return members
+    end
+    local filtered = {}
+    for i = 1, #members do
+        local m = members[i]
+        if m and actSvc:memberHasAddon(m, true) then
+            filtered[#filtered + 1] = m
+        end
+    end
+    return filtered
 end
 
 --- Normaliza e formata uma data (aceita "DD/MM/AAAA", "YYYY-MM-DD", "DD/MM" ou "MM/dd").
@@ -555,7 +580,7 @@ function EventService:getUpcomingBirthdays(maxDays)
         return self._upcomingBirthdaysCache[cacheKey]
     end
 
-    local allMembers = self:getActiveMembers()
+    local allMembers = self:getCalendarMembers()
     local curYear, curMonth, curDay, todayMidnight = getTodayInfo()
 
     for _, m in ipairs(allMembers) do
@@ -852,7 +877,7 @@ function EventService:getUpcomingPromotions(lookaheadDays)
 
     local curYear, curMonth, curDay, todayMidnight = getTodayInfo()
 
-    local members = self:getActiveMembers()
+    local members = self:getCalendarMembers()
     for _, m in ipairs(members) do
         local inGuild = true
         if type(m.isInGuild) == "function" then
@@ -994,7 +1019,7 @@ function EventService:getBirthdaysForMonth(year, month)
         return self._monthBirthdaysCache[cacheKey]
     end
 
-    local allMembers = self:getActiveMembers()
+    local allMembers = self:getCalendarMembers()
     for _, m in ipairs(allMembers) do
         local inGuild = true
         if type(m.isInGuild) == "function" then
@@ -1067,7 +1092,7 @@ function EventService:getPromotionsForMonth(year, month)
     local curDateStr = string.format("%02d/%02d/%04d", curDay, curMonth, curYear)
     local curDateKey = string.format("%04d-%02d-%02d", curYear, curMonth, curDay)
 
-    local allMembers = self:getActiveMembers()
+    local allMembers = self:getCalendarMembers()
     for _, m in ipairs(allMembers) do
         local inGuild = true
         if type(m.isInGuild) == "function" then

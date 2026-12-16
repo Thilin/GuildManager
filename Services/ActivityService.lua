@@ -390,6 +390,96 @@ function ActivityService:_isLocalPlayer(memberName, memberGuid)
     return myName ~= "" and cleanCharName(memberName):lower() == cleanCharName(myName):lower()
 end
 
+--- Verifica se um personagem específico (sem expandir família) está registrado/ativo com o addon.
+---@param rawName string
+---@param guid string|nil
+---@return boolean
+function ActivityService:_singleCharHasAddon(rawName, guid)
+    local clean = cleanCharName(rawName or "")
+    if clean == "" and (not guid or guid == "") then return false end
+    if self:_isLocalPlayer(clean, guid) then
+        return true
+    end
+    local low = clean:lower()
+    if low ~= "" and (self._sessionActiveMono[low] or 0) > 0 then
+        return true
+    end
+    if clean ~= "" and self._locationService and self._locationService.getPeer then
+        local peer = self._locationService:getPeer(clean)
+        if peer and not peer.isTest then
+            return true
+        end
+    end
+    local entry = self:_findAddonUserEntry(low, guid)
+    if type(entry) == "table" and entry.status ~= "DISABLED" then
+        return true
+    end
+    return false
+end
+
+--- Verifica se um membro da guilda (ou, opcionalmente, qualquer personagem vinculado da família Main+Alt) possui o addon ativo.
+---@param memberOrName Member|string
+---@param includeFamily boolean|nil @padrão true
+---@return boolean
+function ActivityService:memberHasAddon(memberOrName, includeFamily)
+    if not memberOrName then return false end
+    local checkFamily = (includeFamily ~= false)
+    local memberObj = nil
+    local rawName = ""
+    local guid = ""
+
+    if type(memberOrName) == "table" then
+        memberObj = memberOrName
+        rawName = (memberObj.getName and memberObj:getName()) or ""
+        guid = (memberObj.getGuid and memberObj:getGuid()) or ""
+    elseif type(memberOrName) == "string" then
+        rawName = memberOrName
+        if self._memberService and self._memberService.getMember then
+            memberObj = self._memberService:getMember(rawName)
+            if memberObj and memberObj.getGuid then
+                guid = memberObj:getGuid() or ""
+            end
+        end
+    end
+
+    if self:_singleCharHasAddon(rawName, guid) then
+        return true
+    end
+
+    if checkFamily and memberObj then
+        -- Verifica alts diretamente vinculados
+        local alts = memberObj.getAlts and memberObj:getAlts()
+        if type(alts) == "table" then
+            for _, altName in ipairs(alts) do
+                if type(altName) == "string" and altName ~= "" then
+                    local altMem = self._memberService and self._memberService.getMember and self._memberService:getMember(altName)
+                    local altGuid = (altMem and altMem.getGuid and altMem:getGuid()) or ""
+                    if self:_singleCharHasAddon(altName, altGuid) then
+                        return true
+                    end
+                end
+            end
+        end
+        -- Verifica também a família completa via RewardService (caso seja um Alt cujo Main usa o addon)
+        if _G.GM and _G.GM.rewardService and _G.GM.rewardService.getFamilyMembers then
+            local fam = _G.GM.rewardService:getFamilyMembers(memberObj)
+            if type(fam) == "table" then
+                for _, fm in ipairs(fam) do
+                    if fm and fm ~= memberObj then
+                        local fName = (fm.getName and fm:getName()) or ""
+                        local fGuid = (fm.getGuid and fm:getGuid()) or ""
+                        if self:_singleCharHasAddon(fName, fGuid) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return false
+end
+
 --- Envia ping leve direcionado (PING_USER) e opcionalmente POS_REQ throttled para verificar se o membro usa o addon.
 ---@param memberName string
 function ActivityService:_sendVerificationPing(memberName)

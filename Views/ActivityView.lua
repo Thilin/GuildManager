@@ -55,6 +55,9 @@ local ADDON_ROW_HEIGHT = 29
 local DUNGEON_VISIBLE_ROWS = 12
 local DUNGEON_ROW_HEIGHT = 29
 
+local GK_VISIBLE_ROWS = 12
+local GK_ROW_HEIGHT = 29
+
 local function getCurL()
     return (_G.GM and _G.GM.L) or _G.L or L
 end
@@ -182,6 +185,16 @@ function ActivityView:new()
     instance._dgSortField = "totalKills"
     instance._dgSortAsc = false
 
+    -- Estado da aba opcional PvP (Grudgekeeper)
+    instance._gkData = nil
+    instance._gkFilteredRows = {}
+    instance._gkRows = {}
+    instance._gkOffset = 0
+    instance._gkSearchText = ""
+    instance._gkMode = "ALL" -- "ALL" | "WEEK"
+    instance._gkSortField = "points"
+    instance._gkSortAsc = false
+
     instance._onRefreshCallback = nil
     instance._onVerifyAddonCallback = nil
     instance._onMemberClickCallback = nil
@@ -198,6 +211,7 @@ function ActivityView:isShown() return self._frame and self._frame:IsShown() or 
 function ActivityView:getActiveSubTab() return self._activeSubTab or "RECRUITMENT" end
 function ActivityView:getSelectedPeriodDays() return self._recPeriodDays or 0 end
 function ActivityView:getSelectedDungeonPeriodDays() return self._dgPeriodDays or 0 end
+function ActivityView:getSelectedGrudgekeeperMode() return self._gkMode or "ALL" end
 
 -- =========================================================================
 -- CONSTRUÇÃO DA SUB-ABA: RECRUTAMENTO (APENAS MEMBROS COM >= 1 RECRUTAMENTO)
@@ -957,9 +971,22 @@ function ActivityView:createUI()
     end)
     self._subTabDungeonBtn = subTabDungeonBtn
 
+    local subTabGkBtn = CreateFrame("Button", nil, topBar, template)
+    subTabGkBtn:SetSize(185, 25)
+    subTabGkBtn:SetPoint("LEFT", subTabDungeonBtn, "RIGHT", 8, 0)
+    if subTabGkBtn.SetBackdrop then subTabGkBtn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+    subTabGkBtn.text = subTabGkBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    subTabGkBtn.text:SetPoint("CENTER", subTabGkBtn, "CENTER", 0, 0)
+    subTabGkBtn:SetScript("OnClick", function()
+        self:switchSubTab("GRUDGEKEEPER")
+    end)
+    subTabGkBtn:Hide()
+    self._subTabGkBtn = subTabGkBtn
+
     self:createRecruitmentUI(frame)
     self:createAddonUsageUI(frame)
     self:createDungeonsUI(frame)
+    self:createGrudgekeeperUI(frame)
 
     if _G.GM and _G.GM.createNavigationSideTabs then
         self._sideTabs = _G.GM.createNavigationSideTabs(frame, "activity", self)
@@ -973,14 +1000,19 @@ end
 -- SUB-ABAS, FILTROS E RENDERIZAÇÃO
 -- =========================================================================
 
----@param subTab string @"RECRUITMENT"|"ADDON_USAGE"|"DUNGEONS"
+---@param subTab string @"RECRUITMENT"|"ADDON_USAGE"|"DUNGEONS"|"GRUDGEKEEPER"
 ---@param skipRefresh boolean|nil
 function ActivityView:switchSubTab(subTab, skipRefresh)
+    local gkAvailable = _G.GM and _G.GM.activityService and _G.GM.activityService.isGrudgekeeperAvailable
+        and _G.GM.activityService:isGrudgekeeperAvailable() or false
+
     local target = "RECRUITMENT"
     if subTab == "ADDON_USAGE" then
         target = "ADDON_USAGE"
     elseif subTab == "DUNGEONS" then
         target = "DUNGEONS"
+    elseif subTab == "GRUDGEKEEPER" and gkAvailable then
+        target = "GRUDGEKEEPER"
     end
     self._activeSubTab = target
 
@@ -993,6 +1025,9 @@ function ActivityView:switchSubTab(subTab, skipRefresh)
     if self._dungeonsContainer then
         if target == "DUNGEONS" then self._dungeonsContainer:Show() else self._dungeonsContainer:Hide() end
     end
+    if self._grudgekeeperContainer then
+        if target == "GRUDGEKEEPER" then self._grudgekeeperContainer:Show() else self._grudgekeeperContainer:Hide() end
+    end
 
     self:updateSubTabButtonsVisual()
     if not skipRefresh then
@@ -1003,6 +1038,8 @@ function ActivityView:switchSubTab(subTab, skipRefresh)
             self:applyRecruitmentFilters()
         elseif target == "ADDON_USAGE" then
             self:applyAddonUsageFilters()
+        elseif target == "GRUDGEKEEPER" then
+            self:applyGrudgekeeperFilters()
         else
             self:applyDungeonFilters()
         end
@@ -1014,6 +1051,17 @@ function ActivityView:updateSubTabButtonsVisual()
     stylePillButton(self._subTabRecBtn, curL["ACTIVITY_SUBTAB_RECRUITMENT"] or "Recrutamento", self._activeSubTab == "RECRUITMENT")
     stylePillButton(self._subTabAddonBtn, curL["ACTIVITY_SUBTAB_ADDON_USAGE"] or "Uso do Addon", self._activeSubTab == "ADDON_USAGE")
     stylePillButton(self._subTabDungeonBtn, curL["ACTIVITY_SUBTAB_DUNGEONS"] or "Masmorras", self._activeSubTab == "DUNGEONS")
+
+    local gkAvailable = _G.GM and _G.GM.activityService and _G.GM.activityService.isGrudgekeeperAvailable
+        and _G.GM.activityService:isGrudgekeeperAvailable() or false
+    if self._subTabGkBtn then
+        if gkAvailable then
+            stylePillButton(self._subTabGkBtn, curL["ACTIVITY_SUBTAB_GRUDGEKEEPER"] or "PvP (Grudgekeeper)", self._activeSubTab == "GRUDGEKEEPER")
+            self._subTabGkBtn:Show()
+        else
+            self._subTabGkBtn:Hide()
+        end
+    end
 end
 
 -- --- Recrutamento ---
@@ -1449,10 +1497,15 @@ function ActivityView:updateLocale(skipRender)
     if self._dgRefreshBtn then self._dgRefreshBtn:SetText(curL["BTN_REFRESH"] or "Atualizar") end
     if self._dgFooterRight then self._dgFooterRight:SetText(curL["ACTIVITY_DG_FOOTER_NOTE"] or "Contabiliza chefes finais abatidos em grupos com 3+ membros da guilda • Sincronizado P2P.") end
 
+    if self._gkSearchPlaceholder then self._gkSearchPlaceholder:SetText(curL["ACTIVITY_GK_SEARCH_PH"] or "Buscar por jogador, título ou cargo...") end
+    if self._gkRefreshBtn then self._gkRefreshBtn:SetText(curL["BTN_REFRESH"] or "Atualizar") end
+    if self._gkFooterRight then self._gkFooterRight:SetText(curL["ACTIVITY_GK_FOOTER_NOTE"] or "Módulo extra opcional • Dados lidos automaticamente do addon Grudgekeeper.") end
+
     self:updateSubTabButtonsVisual()
     self:updateRecruitmentFilterVisuals()
     self:updateAddonFilterVisuals()
     self:updateDungeonFilterVisuals()
+    self:updateGrudgekeeperFilterVisuals()
     if not skipRender then
         if self._activeSubTab == "ADDON_USAGE" then
             self:renderAddonKpiCards()
@@ -1460,6 +1513,9 @@ function ActivityView:updateLocale(skipRender)
         elseif self._activeSubTab == "DUNGEONS" then
             self:renderDungeonKpiCards()
             self:applyDungeonFilters()
+        elseif self._activeSubTab == "GRUDGEKEEPER" then
+            self:renderGrudgekeeperKpiCards()
+            self:applyGrudgekeeperFilters()
         else
             self:renderKpiCards()
             self:applyRecruitmentFilters()
@@ -1484,6 +1540,8 @@ function ActivityView:show()
         self:applyAddonUsageFilters()
     elseif self._activeSubTab == "DUNGEONS" then
         self:applyDungeonFilters()
+    elseif self._activeSubTab == "GRUDGEKEEPER" then
+        self:applyGrudgekeeperFilters()
     else
         self:applyRecruitmentFilters()
     end
@@ -2018,6 +2076,589 @@ function ActivityView:renderDungeonRows()
             row.killsTxt:SetText("|cffffd200" .. tostring(d.totalKills or 0) .. "|r")
             row.lastDgTxt:SetText((d.lastDungeonName and d.lastDungeonName ~= "") and ("|cffcccccc" .. d.lastDungeonName .. "|r") or "|cff555555-|r")
             row.lastDateTxt:SetText((d.lastKillDate and d.lastKillDate ~= "") and ("|cffaaaaaa" .. d.lastKillDate .. "|r") or "|cff555555-|r")
+            row:Show()
+        else
+            row.rowData = nil
+            row:Hide()
+        end
+    end
+end
+
+-- =========================================================================
+-- MÓDULO EXTRA OPCIONAL: SUB-ABA PVP (GRUDGEKEEPER)
+-- =========================================================================
+
+local function formatCopperCompact(copper)
+    local c = tonumber(copper) or 0
+    if c <= 0 then return "0c" end
+    local g = math.floor(c / 10000)
+    local s = math.floor((c % 10000) / 100)
+    local cp = c % 100
+    local parts = {}
+    if g > 0 then parts[#parts + 1] = "|cffffd700" .. g .. "g|r" end
+    if s > 0 then parts[#parts + 1] = "|cffc7c7cf" .. s .. "s|r" end
+    if cp > 0 or #parts == 0 then parts[#parts + 1] = "|cffeda55f" .. cp .. "c|r" end
+    return table.concat(parts, " ")
+end
+
+function ActivityView:createGrudgekeeperUI(parent)
+    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+    local container = CreateFrame("Frame", nil, parent)
+    container:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, -90)
+    container:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -16, 12)
+    container:Hide()
+    self._grudgekeeperContainer = container
+
+    -- 1. Faixa de 4 Cards KPI (altura 64px)
+    local kpiBar = CreateFrame("Frame", nil, container)
+    kpiBar:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
+    kpiBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", 0, 0)
+    kpiBar:SetHeight(64)
+
+    self._gkKpiPointsCard = createKpiCardHelper(kpiBar, 0, 278, 0.92, 0.28, 0.22)
+    self._gkKpiKillsCard = createKpiCardHelper(kpiBar, 290, 278, 0.18, 0.80, 0.44)
+    self._gkKpiPlayersCard = createKpiCardHelper(kpiBar, 580, 278, 0.25, 0.72, 0.95)
+    self._gkKpiTopCard = createKpiCardHelper(kpiBar, 870, 278, 0.95, 0.72, 0.22)
+
+    -- 2. Barra de Filtros (Esta Semana | Todo o Período + busca + atualizar)
+    local filterBar = CreateFrame("Frame", nil, container)
+    filterBar:SetPoint("TOPLEFT", kpiBar, "BOTTOMLEFT", 0, -6)
+    filterBar:SetPoint("TOPRIGHT", kpiBar, "BOTTOMRIGHT", 0, -6)
+    filterBar:SetHeight(26)
+
+    local function createFilterPill(anchor, relPoint, xOff, width, onClick)
+        local btn = CreateFrame("Button", nil, filterBar, template)
+        btn:SetSize(width, 24)
+        btn:SetPoint("LEFT", anchor, relPoint, xOff, 0)
+        if btn.SetBackdrop then btn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
+        btn.text = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        btn.text:SetPoint("CENTER", btn, "CENTER", 0, 0)
+        btn:SetScript("OnClick", onClick)
+        return btn
+    end
+
+    self._gkModeBtnAll = createFilterPill(filterBar, "LEFT", 0, 130, function()
+        self:setGrudgekeeperMode("ALL")
+    end)
+    self._gkModeBtnWeek = createFilterPill(self._gkModeBtnAll, "RIGHT", 6, 130, function()
+        self:setGrudgekeeperMode("WEEK")
+    end)
+
+    local refreshBtn = CreateFrame("Button", nil, filterBar, "UIPanelButtonTemplate")
+    refreshBtn:SetSize(96, 24)
+    refreshBtn:SetPoint("RIGHT", filterBar, "RIGHT", 0, 0)
+    refreshBtn:SetScript("OnClick", function()
+        if self._onRefreshCallback then
+            self._onRefreshCallback()
+        end
+    end)
+    self._gkRefreshBtn = refreshBtn
+
+    local searchEB = CreateFrame("EditBox", nil, filterBar, template)
+    searchEB:SetSize(250, 24)
+    searchEB:SetPoint("RIGHT", refreshBtn, "LEFT", -8, 0)
+    styleEditBox(searchEB)
+    local searchPh = searchEB:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    searchPh:SetPoint("LEFT", searchEB, "LEFT", 8, 0)
+    self._gkSearchPlaceholder = searchPh
+
+    searchEB:SetScript("OnTextChanged", function(eb)
+        local txt = eb:GetText() or ""
+        if txt == "" then searchPh:Show() else searchPh:Hide() end
+        self._gkSearchText = txt:lower():match("^%s*(.-)%s*$") or ""
+        self._gkOffset = 0
+        self._gkSearchToken = (self._gkSearchToken or 0) + 1
+        local tok = self._gkSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                if self._gkSearchToken == tok and self:isShown() and self._activeSubTab == "GRUDGEKEEPER" then
+                    self:applyGrudgekeeperFilters()
+                end
+            end)
+        else
+            self:applyGrudgekeeperFilters()
+        end
+    end)
+    self._gkSearchEB = searchEB
+
+    -- 3. Tabela principal do Leaderboard PvP
+    local tableBox = CreateFrame("Frame", nil, container, template)
+    tableBox:SetPoint("TOPLEFT", filterBar, "BOTTOMLEFT", 0, -6)
+    tableBox:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 24)
+    if tableBox.SetBackdrop then
+        tableBox:SetBackdrop(CONTAINER_BACKDROP)
+        tableBox:SetBackdropColor(PALETTE.INSET_BG[1], PALETTE.INSET_BG[2], PALETTE.INSET_BG[3], PALETTE.INSET_BG[4])
+        tableBox:SetBackdropBorderColor(PALETTE.INSET_BORDER[1], PALETTE.INSET_BORDER[2], PALETTE.INSET_BORDER[3], PALETTE.INSET_BORDER[4])
+    end
+
+    local colHeader = CreateFrame("Frame", nil, tableBox)
+    colHeader:SetPoint("TOPLEFT", tableBox, "TOPLEFT", 8, -8)
+    colHeader:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -28, -8)
+    colHeader:SetHeight(24)
+
+    local colHeaderBg = colHeader:CreateTexture(nil, "BACKGROUND")
+    colHeaderBg:SetAllPoints(colHeader)
+    colHeaderBg:SetColorTexture(0.18, 0.06, 0.04, 0.92)
+
+    local function createSortableHeader(x, width, align, sortField)
+        local btn = CreateFrame("Button", nil, colHeader)
+        btn:SetPoint("TOPLEFT", colHeader, "TOPLEFT", x, 0)
+        btn:SetSize(width, 24)
+        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        txt:SetPoint("LEFT", btn, "LEFT", 4, 0)
+        txt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+        txt:SetJustifyH(align or "LEFT")
+        btn.text = txt
+        btn.sortField = sortField
+        btn:SetScript("OnClick", function(b)
+            if not b.sortField then return end
+            if self._gkSortField == b.sortField then
+                self._gkSortAsc = not self._gkSortAsc
+            else
+                self._gkSortField = b.sortField
+                self._gkSortAsc = (b.sortField == "name")
+            end
+            self._gkOffset = 0
+            self:applyGrudgekeeperFilters()
+        end)
+        return btn
+    end
+
+    self._gkHdrPos = createSortableHeader(4, 42, "CENTER", nil)
+    self._gkHdrMember = createSortableHeader(50, 235, "LEFT", "name")
+    self._gkHdrTitle = createSortableHeader(290, 145, "LEFT", "allTimePoints")
+    self._gkHdrKills = createSortableHeader(440, 75, "CENTER", "kills")
+    self._gkHdrDeaths = createSortableHeader(520, 75, "CENTER", "deaths")
+    self._gkHdrAssists = createSortableHeader(600, 75, "CENTER", "assists")
+    self._gkHdrStreak = createSortableHeader(680, 120, "CENTER", "bestStreak")
+    self._gkHdrPoints = createSortableHeader(810, 290, "LEFT", "points")
+
+    -- ScrollBar vertical (OnValueChanged SEMPRE antes de SetMinMaxValues/SetValue!)
+    tableBox.SetVerticalScroll = tableBox.SetVerticalScroll or function() end
+    local scrollBar = CreateFrame("Slider", "GM_ActivityGkScrollBar", tableBox, "UIPanelScrollBarTemplate")
+    scrollBar:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -6, -48)
+    scrollBar:SetPoint("BOTTOMRIGHT", tableBox, "BOTTOMRIGHT", -6, 22)
+    scrollBar:SetScript("OnValueChanged", function(_, val)
+        local newOff = math.floor((val or 0) + 0.5)
+        if newOff ~= self._gkOffset then
+            self._gkOffset = newOff
+            self:renderGrudgekeeperRows()
+        end
+    end)
+    scrollBar:SetMinMaxValues(0, 0)
+    scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
+    scrollBar:SetValue(0)
+
+    local upBtn = _G["GM_ActivityGkScrollBarScrollUpButton"]
+    if upBtn then
+        upBtn:SetScript("OnClick", function()
+            scrollBar:SetValue(math.max(0, self._gkOffset - 1))
+        end)
+    end
+    local downBtn = _G["GM_ActivityGkScrollBarScrollDownButton"]
+    if downBtn then
+        downBtn:SetScript("OnClick", function()
+            local _, maxVal = scrollBar:GetMinMaxValues()
+            scrollBar:SetValue(math.min(maxVal or 0, self._gkOffset + 1))
+        end)
+    end
+    self._gkScrollBar = scrollBar
+
+    tableBox:EnableMouseWheel(true)
+    tableBox:SetScript("OnMouseWheel", function(_, delta)
+        local _, maxVal = scrollBar:GetMinMaxValues()
+        local target = math.max(0, math.min(maxVal or 0, self._gkOffset - (delta * 3)))
+        scrollBar:SetValue(target)
+    end)
+
+    -- Pool fixo de 12 linhas (zero frame leak)
+    self._gkRows = {}
+    for i = 1, GK_VISIBLE_ROWS do
+        local row = CreateFrame("Button", nil, tableBox)
+        row:SetPoint("TOPLEFT", colHeader, "BOTTOMLEFT", 0, -4 - ((i - 1) * GK_ROW_HEIGHT))
+        row:SetPoint("TOPRIGHT", colHeader, "BOTTOMRIGHT", 0, -4 - ((i - 1) * GK_ROW_HEIGHT))
+        row:SetHeight(GK_ROW_HEIGHT)
+
+        local bg = row:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints(row)
+        local baseColor = (i % 2 == 0) and PALETTE.ROW_EVEN or PALETTE.ROW_ODD
+        bg:SetColorTexture(baseColor[1], baseColor[2], baseColor[3], baseColor[4])
+        row.bg = bg
+        row.baseColor = baseColor
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints(row)
+        hl:SetColorTexture(0.95, 0.35, 0.25, 0.16)
+
+        local posTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        posTxt:SetPoint("LEFT", row, "LEFT", 4, 0)
+        posTxt:SetWidth(42)
+        posTxt:SetJustifyH("CENTER")
+        row.posTxt = posTxt
+
+        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        nameTxt:SetPoint("LEFT", row, "LEFT", 50, 0)
+        nameTxt:SetWidth(235)
+        nameTxt:SetJustifyH("LEFT")
+        nameTxt:SetWordWrap(false)
+        row.nameTxt = nameTxt
+
+        local titleTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        titleTxt:SetPoint("LEFT", row, "LEFT", 290, 0)
+        titleTxt:SetWidth(145)
+        titleTxt:SetJustifyH("LEFT")
+        titleTxt:SetWordWrap(false)
+        row.titleTxt = titleTxt
+
+        local killsTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        killsTxt:SetPoint("LEFT", row, "LEFT", 440, 0)
+        killsTxt:SetWidth(75)
+        killsTxt:SetJustifyH("CENTER")
+        row.killsTxt = killsTxt
+
+        local deathsTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        deathsTxt:SetPoint("LEFT", row, "LEFT", 520, 0)
+        deathsTxt:SetWidth(75)
+        deathsTxt:SetJustifyH("CENTER")
+        row.deathsTxt = deathsTxt
+
+        local assistsTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        assistsTxt:SetPoint("LEFT", row, "LEFT", 600, 0)
+        assistsTxt:SetWidth(75)
+        assistsTxt:SetJustifyH("CENTER")
+        row.assistsTxt = assistsTxt
+
+        local streakTxt = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        streakTxt:SetPoint("LEFT", row, "LEFT", 680, 0)
+        streakTxt:SetWidth(120)
+        streakTxt:SetJustifyH("CENTER")
+        row.streakTxt = streakTxt
+
+        local barBg = row:CreateTexture(nil, "ARTWORK")
+        barBg:SetPoint("LEFT", row, "LEFT", 814, 0)
+        barBg:SetSize(185, 13)
+        barBg:SetColorTexture(0.08, 0.04, 0.03, 0.88)
+        row.barBg = barBg
+
+        local barFill = row:CreateTexture(nil, "OVERLAY")
+        barFill:SetPoint("LEFT", barBg, "LEFT", 0, 0)
+        barFill:SetSize(1, 13)
+        barFill:SetColorTexture(0.85, 0.25, 0.20, 0.88)
+        row.barFill = barFill
+
+        local ptsTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        ptsTxt:SetPoint("LEFT", barBg, "RIGHT", 8, 0)
+        ptsTxt:SetWidth(80)
+        ptsTxt:SetJustifyH("LEFT")
+        row.ptsTxt = ptsTxt
+
+        row:SetScript("OnEnter", function(selfBtn)
+            local d = selfBtn.rowData
+            if not d or not GameTooltip then return end
+            local curL = getCurL()
+            GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            GameTooltip:ClearLines()
+            GameTooltip:AddLine(colorizeMemberName(d.name, d.class), 1, 1, 1)
+            local metaParts = {}
+            if d.title and d.title ~= "" then metaParts[#metaParts + 1] = d.title end
+            if (d.level or 0) > 0 then metaParts[#metaParts + 1] = "Nv " .. tostring(d.level) end
+            if d.rankName and d.rankName ~= "" then metaParts[#metaParts + 1] = d.rankName end
+            if #metaParts > 0 then
+                GameTooltip:AddLine(table.concat(metaParts, " • "), 0.85, 0.72, 0.45)
+            end
+
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_ALLTIME"] or "Total Geral:",
+                string.format("%d pts (%dK / %dD / %dA)", d.allTimePoints or 0, d.allTimeKills or 0, d.allTimeDeaths or 0, d.allTimeAssists or 0),
+                0.85, 0.85, 0.85, 1.0, 0.82, 0.15)
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_WEEK"] or "Esta Semana:",
+                string.format("%d pts (%dK / %dD / %dA)", d.weekPoints or 0, d.weekKills or 0, d.weekDeaths or 0, d.weekAssists or 0),
+                0.85, 0.85, 0.85, 0.30, 0.90, 0.55)
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_KD"] or "Proporção K/D:",
+                string.format("%.2f", d.kdRatio or 0),
+                0.85, 0.85, 0.85, 0.35, 0.82, 1.0)
+
+            if d.nextThreshold and d.nextTitle then
+                local remain = math.max(0, d.nextThreshold - (d.allTimePoints or 0))
+                local nextFmt = curL["ACTIVITY_GK_TT_NEXT_TITLE_FMT"] or "%d pt(s) para %s"
+                GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_NEXT_TITLE"] or "Próximo Título:",
+                    string.format(nextFmt, remain, d.nextTitle),
+                    0.85, 0.85, 0.85, 0.95, 0.65, 0.25)
+            end
+
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(curL["ACTIVITY_GK_TT_HIGHLIGHTS"] or "Destaques (Grudgekeeper):", 1.0, 0.82, 0.0)
+            GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_STREAK"] or "Kill Streak (atual / recorde):",
+                string.format("%d / %d", d.streak or 0, d.bestStreak or 0),
+                0.85, 0.85, 0.85, 1.0, 0.55, 0.20)
+            if (d.ordersDone or 0) > 0 then
+                GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_ORDERS"] or "Ordens de Abate cumpridas:", tostring(d.ordersDone), 0.85, 0.85, 0.85, 0.30, 0.90, 0.55)
+            end
+            if (d.bountyWon or 0) > 0 then
+                GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_BOUNTY"] or "Recompensas ganhas:", formatCopperCompact(d.bountyWon), 0.85, 0.85, 0.85, 1, 1, 1)
+            end
+            if d.nemesis and d.nemesis ~= "" then
+                GameTooltip:AddDoubleLine(curL["ACTIVITY_GK_TT_NEMESIS"] or "Nêmesis:",
+                    string.format("%s (%dx)", d.nemesis, d.nemesisTimes or 1),
+                    0.85, 0.85, 0.85, 1.0, 0.30, 0.30)
+            end
+
+            if d.member then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(curL["ACTIVITY_TT_CLICK_PROFILE"] or "Clique para abrir o perfil do membro.", 0.55, 0.78, 1.0)
+            end
+            GameTooltip:Show()
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        row:SetScript("OnClick", function(selfBtn)
+            local d = selfBtn.rowData
+            if d and self._onMemberClickCallback then
+                self._onMemberClickCallback(d.member or d.name)
+            end
+        end)
+
+        row:Hide()
+        self._gkRows[i] = row
+    end
+
+    local emptyTxt = tableBox:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    emptyTxt:SetPoint("CENTER", tableBox, "CENTER", 0, -10)
+    emptyTxt:Hide()
+    self._gkEmptyText = emptyTxt
+
+    local footerLeft = container:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    footerLeft:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", 4, 2)
+    self._gkFooterLeft = footerLeft
+
+    local footerRight = container:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    footerRight:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -4, 2)
+    self._gkFooterRight = footerRight
+end
+
+function ActivityView:setGrudgekeeperMode(mode)
+    local target = (mode == "WEEK") and "WEEK" or "ALL"
+    if target == self._gkMode then return end
+    self._gkMode = target
+    self._gkOffset = 0
+    self:updateGrudgekeeperFilterVisuals()
+    if self._onRefreshCallback then
+        self._onRefreshCallback()
+    end
+end
+
+function ActivityView:updateGrudgekeeperFilterVisuals()
+    local curL = getCurL()
+    stylePillButton(self._gkModeBtnAll, curL["ACTIVITY_GK_MODE_ALL"] or "Todo o Período", self._gkMode == "ALL")
+    stylePillButton(self._gkModeBtnWeek, curL["ACTIVITY_GK_MODE_WEEK"] or "Esta Semana", self._gkMode == "WEEK")
+end
+
+function ActivityView:setGrudgekeeperData(data)
+    self._gkData = data or {
+        available = false,
+        mode = self._gkMode or "ALL",
+        rows = {},
+        playersCount = 0,
+        totalPoints = 0,
+        totalKills = 0,
+        totalDeaths = 0,
+        totalAssists = 0,
+        maxPoints = 0,
+        topPlayer = nil,
+    }
+    self:renderGrudgekeeperKpiCards()
+    self:applyGrudgekeeperFilters()
+end
+
+function ActivityView:renderGrudgekeeperKpiCards()
+    local d = self._gkData or {}
+    local curL = getCurL()
+    local isWeek = (d.mode == "WEEK")
+
+    if self._gkKpiPointsCard then
+        self._gkKpiPointsCard.label:SetText(curL["ACTIVITY_GK_KPI_POINTS"] or "PONTOS PVP (GRUDGEKEEPER)")
+        self._gkKpiPointsCard.value:SetText("|cffff6644" .. tostring(d.totalPoints or 0) .. "|r")
+        local sub = isWeek and (curL["ACTIVITY_GK_KPI_SUB_WEEK"] or "pontuação acumulada nesta semana")
+            or (curL["ACTIVITY_GK_KPI_SUB_ALL"] or "pontuação total acumulada na guilda")
+        self._gkKpiPointsCard.sub:SetText("|cff999999" .. sub .. "|r")
+    end
+
+    if self._gkKpiKillsCard then
+        self._gkKpiKillsCard.label:SetText(curL["ACTIVITY_GK_KPI_KILLS"] or "ABATES / ASSISTÊNCIAS")
+        self._gkKpiKillsCard.value:SetText(string.format("|cff2ecc71%d|r |cff888888/ %dA|r", d.totalKills or 0, d.totalAssists or 0))
+        local subFmt = curL["ACTIVITY_GK_KPI_KILLS_SUB_FMT"] or "%d mortes registradas no período"
+        self._gkKpiKillsCard.sub:SetText("|cff999999" .. string.format(subFmt, d.totalDeaths or 0) .. "|r")
+    end
+
+    if self._gkKpiPlayersCard then
+        self._gkKpiPlayersCard.label:SetText(curL["ACTIVITY_GK_KPI_PLAYERS"] or "JOGADORES NO RANKING")
+        self._gkKpiPlayersCard.value:SetText("|cff33ccff" .. tostring(d.playersCount or 0) .. "|r")
+        self._gkKpiPlayersCard.sub:SetText("|cff999999" .. (curL["ACTIVITY_GK_KPI_PLAYERS_SUB"] or "membros no placar do Grudgekeeper") .. "|r")
+    end
+
+    if self._gkKpiTopCard then
+        self._gkKpiTopCard.label:SetText(curL["ACTIVITY_GK_KPI_TOP"] or "LÍDER PVP (#1)")
+        if d.topPlayer then
+            self._gkKpiTopCard.value:SetText(colorizeMemberName(d.topPlayer.name, d.topPlayer.class))
+            local subFmt = curL["ACTIVITY_GK_KPI_TOP_SUB_FMT"] or "%d pts • %s"
+            self._gkKpiTopCard.sub:SetText("|cffcccccc" .. string.format(subFmt, d.topPlayer.points or 0, d.topPlayer.title or "") .. "|r")
+        else
+            self._gkKpiTopCard.value:SetText("|cff666666-|r")
+            self._gkKpiTopCard.sub:SetText("|cff888888" .. (curL["ACTIVITY_GK_KPI_NONE"] or "Sem pontuação registrada") .. "|r")
+        end
+    end
+end
+
+function ActivityView:applyGrudgekeeperFilters()
+    local rows = (self._gkData and self._gkData.rows) or {}
+    local filtered = {}
+    local q = self._gkSearchText or ""
+
+    for i = 1, #rows do
+        local r = rows[i]
+        local ok = true
+        if q ~= "" then
+            local nameMatch = r.nameLower and r.nameLower:find(q, 1, true)
+            local titleMatch = r.title and r.title:lower():find(q, 1, true)
+            local rankMatch = r.rankName and r.rankName:lower():find(q, 1, true)
+            if not nameMatch and not titleMatch and not rankMatch then
+                ok = false
+            end
+        end
+        if ok then
+            filtered[#filtered + 1] = r
+        end
+    end
+
+    local field = self._gkSortField or "points"
+    local asc = self._gkSortAsc == true
+
+    table.sort(filtered, function(a, b)
+        if field == "name" then
+            if a.nameLower ~= b.nameLower then
+                return asc and (a.nameLower < b.nameLower) or (a.nameLower > b.nameLower)
+            end
+        elseif field == "allTimePoints" then
+            if (a.allTimePoints or 0) ~= (b.allTimePoints or 0) then
+                return asc and ((a.allTimePoints or 0) < (b.allTimePoints or 0)) or ((a.allTimePoints or 0) > (b.allTimePoints or 0))
+            end
+        elseif field == "kills" then
+            if (a.kills or 0) ~= (b.kills or 0) then
+                return asc and ((a.kills or 0) < (b.kills or 0)) or ((a.kills or 0) > (b.kills or 0))
+            end
+        elseif field == "deaths" then
+            if (a.deaths or 0) ~= (b.deaths or 0) then
+                return asc and ((a.deaths or 0) < (b.deaths or 0)) or ((a.deaths or 0) > (b.deaths or 0))
+            end
+        elseif field == "assists" then
+            if (a.assists or 0) ~= (b.assists or 0) then
+                return asc and ((a.assists or 0) < (b.assists or 0)) or ((a.assists or 0) > (b.assists or 0))
+            end
+        elseif field == "bestStreak" then
+            if (a.bestStreak or 0) ~= (b.bestStreak or 0) then
+                return asc and ((a.bestStreak or 0) < (b.bestStreak or 0)) or ((a.bestStreak or 0) > (b.bestStreak or 0))
+            end
+        else
+            if (a.points or 0) ~= (b.points or 0) then
+                return asc and ((a.points or 0) < (b.points or 0)) or ((a.points or 0) > (b.points or 0))
+            end
+        end
+        if (a.points or 0) ~= (b.points or 0) then return (a.points or 0) > (b.points or 0) end
+        if (a.kills or 0) ~= (b.kills or 0) then return (a.kills or 0) > (b.kills or 0) end
+        return a.nameLower < b.nameLower
+    end)
+
+    self._gkFilteredRows = filtered
+    local maxOffset = math.max(0, #filtered - GK_VISIBLE_ROWS)
+    if self._gkOffset > maxOffset then
+        self._gkOffset = maxOffset
+    end
+    if self._gkScrollBar then
+        self._gkScrollBar:SetMinMaxValues(0, maxOffset)
+        self._gkScrollBar:SetValue(self._gkOffset)
+    end
+
+    local curL = getCurL()
+    local function sortSuffix(f)
+        if self._gkSortField ~= f then return "" end
+        return self._gkSortAsc and " ▲" or " ▼"
+    end
+    if self._gkHdrPos then self._gkHdrPos.text:SetText("#") end
+    if self._gkHdrMember then self._gkHdrMember.text:SetText((curL["ACTIVITY_COL_MEMBER"] or "JOGADOR") .. sortSuffix("name")) end
+    if self._gkHdrTitle then self._gkHdrTitle.text:SetText((curL["ACTIVITY_GK_COL_TITLE"] or "TÍTULO PVP") .. sortSuffix("allTimePoints")) end
+    if self._gkHdrKills then self._gkHdrKills.text:SetText((curL["ACTIVITY_GK_COL_K"] or "K") .. sortSuffix("kills")) end
+    if self._gkHdrDeaths then self._gkHdrDeaths.text:SetText((curL["ACTIVITY_GK_COL_D"] or "D") .. sortSuffix("deaths")) end
+    if self._gkHdrAssists then self._gkHdrAssists.text:SetText((curL["ACTIVITY_GK_COL_A"] or "A") .. sortSuffix("assists")) end
+    if self._gkHdrStreak then self._gkHdrStreak.text:SetText((curL["ACTIVITY_GK_COL_STREAK"] or "MELHOR STREAK") .. sortSuffix("bestStreak")) end
+    if self._gkHdrPoints then self._gkHdrPoints.text:SetText("|cffffd200" .. (curL["ACTIVITY_GK_COL_POINTS"] or "PONTOS") .. sortSuffix("points") .. "|r") end
+
+    if self._gkFooterLeft then
+        local fmt = curL["ACTIVITY_GK_FOOTER_FMT"] or "Exibindo %d de %d jogador(es) do placar Grudgekeeper"
+        self._gkFooterLeft:SetText("|cffcccccc" .. string.format(fmt, #filtered, #rows) .. "|r")
+    end
+
+    self:renderGrudgekeeperRows()
+end
+
+function ActivityView:renderGrudgekeeperRows()
+    local curL = getCurL()
+    local filtered = self._gkFilteredRows or {}
+    local maxPts = (self._gkData and self._gkData.maxPoints) or 0
+    if maxPts < 1 then maxPts = 1 end
+
+    if #filtered == 0 then
+        if self._gkEmptyText then
+            self._gkEmptyText:SetText(curL["ACTIVITY_GK_EMPTY"] or "Nenhum dado PvP encontrado no Grudgekeeper para este filtro.")
+            self._gkEmptyText:Show()
+        end
+    else
+        if self._gkEmptyText then self._gkEmptyText:Hide() end
+    end
+
+    for i = 1, GK_VISIBLE_ROWS do
+        local row = self._gkRows[i]
+        local d = filtered[self._gkOffset + i]
+        if d then
+            row.rowData = d
+            local rankPos = d.rankPosition or (self._gkOffset + i)
+            if rankPos == 1 then
+                row.posTxt:SetText("|cffffd7001º|r")
+            elseif rankPos == 2 then
+                row.posTxt:SetText("|cffd9d9d92º|r")
+            elseif rankPos == 3 then
+                row.posTxt:SetText("|cffcd7f323º|r")
+            else
+                row.posTxt:SetText("|cff999999" .. tostring(rankPos) .. "º|r")
+            end
+
+            local onlineDot = d.isOnline and "|cff2ecc71●|r " or "|cff555555●|r "
+            row.nameTxt:SetText(onlineDot .. colorizeMemberName(d.name, d.class))
+            row.titleTxt:SetText("|cffd4a857" .. (d.title or "-") .. "|r")
+            row.killsTxt:SetText("|cff2ecc71" .. tostring(d.kills or 0) .. "|r")
+            row.deathsTxt:SetText("|cffe74c3c" .. tostring(d.deaths or 0) .. "|r")
+            row.assistsTxt:SetText("|cff33ccff" .. tostring(d.assists or 0) .. "|r")
+
+            if (d.bestStreak or 0) > 0 then
+                row.streakTxt:SetText("|cffffaa33" .. tostring(d.bestStreak) .. "|r")
+            else
+                row.streakTxt:SetText("|cff555555-|r")
+            end
+
+            local ratio = math.min(1, math.max(0.04, (d.points or 0) / maxPts))
+            row.barFill:SetWidth(math.max(4, math.floor(185 * ratio)))
+            if rankPos == 1 then
+                row.barFill:SetColorTexture(0.95, 0.72, 0.18, 0.92)
+            elseif rankPos == 2 then
+                row.barFill:SetColorTexture(0.85, 0.30, 0.22, 0.88)
+            elseif rankPos == 3 then
+                row.barFill:SetColorTexture(0.78, 0.45, 0.20, 0.88)
+            else
+                row.barFill:SetColorTexture(0.72, 0.20, 0.18, 0.82)
+            end
+
+            row.ptsTxt:SetText("|cffffd200" .. tostring(d.points or 0) .. "|r")
             row:Show()
         else
             row.rowData = nil

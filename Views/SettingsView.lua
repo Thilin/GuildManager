@@ -658,7 +658,7 @@ function SettingsView:createSettingsColumns()
 
     local rChild = CreateFrame("Frame", nil, rScroll)
     rChild:SetWidth(colWidth - 30)
-    rChild:SetHeight(1080)
+    rChild:SetHeight(1170)
     rScroll:SetScrollChild(rChild)
 
     -- --- SEÇÃO 5: AGENDA & EVENTOS DA GUILDA ---
@@ -685,8 +685,12 @@ function SettingsView:createSettingsColumns()
     cbConfirmEvent:SetPoint("TOPLEFT", cbEventLogin, "BOTTOMLEFT", 0, -2)
     self._widgets.confirmEventDelete = cbConfirmEvent
 
+    local cbCalendarOnlyAddon = createCheckbox(rChild, L["SETTINGS_CALENDAR_ONLY_ADDON"], L["SETTINGS_CALENDAR_ONLY_ADDON_TIP_TITLE"], L["SETTINGS_CALENDAR_ONLY_ADDON_TIP_DESC"])
+    cbCalendarOnlyAddon:SetPoint("TOPLEFT", cbConfirmEvent, "BOTTOMLEFT", 0, -2)
+    self._widgets.calendarOnlyAddonUsers = cbCalendarOnlyAddon
+
     local bdayLookaheadLabel = rChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bdayLookaheadLabel:SetPoint("TOPLEFT", cbConfirmEvent, "BOTTOMLEFT", 4, -6)
+    bdayLookaheadLabel:SetPoint("TOPLEFT", cbCalendarOnlyAddon, "BOTTOMLEFT", 4, -6)
     bdayLookaheadLabel:SetText(L["SETTINGS_BDAY_LOOKAHEAD_LABEL"])
     self._widgets.bdayLookaheadLabel = bdayLookaheadLabel
 
@@ -769,9 +773,25 @@ function SettingsView:createSettingsColumns()
     cbAutoRole:SetPoint("TOPLEFT", cbConfirmGroup, "BOTTOMLEFT", 0, -2)
     self._widgets.autoAssignGroupRole = cbAutoRole
 
+    -- --- SEÇÃO REWARDS ---
+    local sRewardsHeader = rChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    sRewardsHeader:SetPoint("TOPLEFT", cbAutoRole, "BOTTOMLEFT", 2, -12)
+    sRewardsHeader:SetText(L["SETTINGS_SREWARDS_HEADER"])
+    self._widgets.sRewardsHeader = sRewardsHeader
+
+    local sRewardsSep = rChild:CreateTexture(nil, "ARTWORK")
+    sRewardsSep:SetPoint("TOPLEFT", sRewardsHeader, "BOTTOMLEFT", 0, -3)
+    sRewardsSep:SetPoint("RIGHT", rChild, "RIGHT", -4, 0)
+    sRewardsSep:SetHeight(1)
+    sRewardsSep:SetColorTexture(PALETTE.SEPARATOR[1], PALETTE.SEPARATOR[2], PALETTE.SEPARATOR[3], 0.6)
+
+    local cbRewardsOnlyAddon = createCheckbox(rChild, L["SETTINGS_REWARDS_ONLY_ADDON"], L["SETTINGS_REWARDS_ONLY_ADDON_TIP_TITLE"], L["SETTINGS_REWARDS_ONLY_ADDON_TIP_DESC"])
+    cbRewardsOnlyAddon:SetPoint("TOPLEFT", sRewardsSep, "BOTTOMLEFT", 0, -4)
+    self._widgets.rewardsOnlyAddonUsers = cbRewardsOnlyAddon
+
     -- --- SEÇÃO 7: AUDITORIA & ROSTER DE MEMBROS ---
     local s7Header = rChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    s7Header:SetPoint("TOPLEFT", cbAutoRole, "BOTTOMLEFT", 2, -12)
+    s7Header:SetPoint("TOPLEFT", cbRewardsOnlyAddon, "BOTTOMLEFT", 2, -12)
     s7Header:SetText(L["SETTINGS_S7_HEADER"])
     self._widgets.s7Header = s7Header
 
@@ -1197,6 +1217,9 @@ function SettingsView:updateLocale()
     if self._widgets.confirmEventDelete then
         self._widgets.confirmEventDelete:updateTexts(curL["SETTINGS_CONFIRM_EVENT_DELETE"], curL["SETTINGS_CONFIRM_EVENT_TIP_TITLE"], curL["SETTINGS_CONFIRM_EVENT_TIP_DESC"])
     end
+    if self._widgets.calendarOnlyAddonUsers then
+        self._widgets.calendarOnlyAddonUsers:updateTexts(curL["SETTINGS_CALENDAR_ONLY_ADDON"], curL["SETTINGS_CALENDAR_ONLY_ADDON_TIP_TITLE"], curL["SETTINGS_CALENDAR_ONLY_ADDON_TIP_DESC"])
+    end
     if self._widgets.bdayLookaheadLabel then self._widgets.bdayLookaheadLabel:SetText(curL["SETTINGS_BDAY_LOOKAHEAD_LABEL"]) end
     if self._widgets.lookaheadButtons then
         for days, btn in pairs(self._widgets.lookaheadButtons) do
@@ -1231,6 +1254,12 @@ function SettingsView:updateLocale()
     end
     if self._widgets.autoAssignGroupRole then
         self._widgets.autoAssignGroupRole:updateTexts(curL["SETTINGS_AUTO_ROLE"], curL["SETTINGS_AUTO_ROLE_TIP_TITLE"], curL["SETTINGS_AUTO_ROLE_TIP_DESC"])
+    end
+    if self._widgets.sRewardsHeader then
+        self._widgets.sRewardsHeader:SetText(curL["SETTINGS_SREWARDS_HEADER"])
+    end
+    if self._widgets.rewardsOnlyAddonUsers then
+        self._widgets.rewardsOnlyAddonUsers:updateTexts(curL["SETTINGS_REWARDS_ONLY_ADDON"], curL["SETTINGS_REWARDS_ONLY_ADDON_TIP_TITLE"], curL["SETTINGS_REWARDS_ONLY_ADDON_TIP_DESC"])
     end
 
     -- Seção 7
@@ -1394,6 +1423,9 @@ function SettingsView:renderSettings(settings, stats)
     self._widgets.notifyBirthdaysOnLogin:SetChecked(settings:isNotifyBirthdaysOnLogin())
     self._widgets.notifyUpcomingEvents:SetChecked(settings:isNotifyUpcomingEvents())
     self._widgets.confirmEventDelete:SetChecked(settings:isConfirmEventDelete())
+    if self._widgets.calendarOnlyAddonUsers then
+        self._widgets.calendarOnlyAddonUsers:SetChecked(settings:isCalendarOnlyAddonUsers())
+    end
     self._widgets.selectedBirthdayLookaheadDays = settings:getBirthdayLookaheadDays()
     self:updateLookaheadButtons(self._widgets.lookaheadButtons, self._widgets.selectedBirthdayLookaheadDays)
     self._widgets.defaultEventTime:SetText(settings:getDefaultEventTime() or "20:00")
@@ -1405,6 +1437,11 @@ function SettingsView:renderSettings(settings, stats)
     -- Grupos
     self._widgets.confirmGroupDelete:SetChecked(settings:isConfirmGroupDelete())
     self._widgets.autoAssignGroupRole:SetChecked(settings:isAutoAssignGroupRole())
+
+    -- Rewards
+    if self._widgets.rewardsOnlyAddonUsers then
+        self._widgets.rewardsOnlyAddonUsers:SetChecked(settings:isRewardsOnlyAddonUsers())
+    end
 
     -- Auditoria & Roster
     self._widgets.autoScanRoster:SetChecked(settings:isAutoScanRoster())
@@ -1609,12 +1646,14 @@ function SettingsView:gatherFormData()
         notifyBirthdaysOnLogin = w.notifyBirthdaysOnLogin:GetChecked() == true,
         notifyUpcomingEvents = w.notifyUpcomingEvents:GetChecked() == true,
         confirmEventDelete = w.confirmEventDelete:GetChecked() == true,
+        calendarOnlyAddonUsers = (w.calendarOnlyAddonUsers and w.calendarOnlyAddonUsers:GetChecked() == true) or false,
         birthdayLookaheadDays = tonumber(w.selectedBirthdayLookaheadDays) or 30,
         defaultEventTime = (w.defaultEventTime:GetText() and w.defaultEventTime:GetText() ~= "") and w.defaultEventTime:GetText() or "20:00",
         enableJoinDatePromotions = w.enableJoinDatePromotions and (w.enableJoinDatePromotions:GetChecked() == true) or false,
         rankPromotionDays = self:gatherRankPromotionDays(),
         confirmGroupDelete = w.confirmGroupDelete:GetChecked() == true,
         autoAssignGroupRole = w.autoAssignGroupRole:GetChecked() == true,
+        rewardsOnlyAddonUsers = (w.rewardsOnlyAddonUsers and w.rewardsOnlyAddonUsers:GetChecked() == true) or false,
         autoScanRoster = w.autoScanRoster:GetChecked() == true,
         showOfflineMembers = w.showOfflineMembers:GetChecked() == true,
         notifyNewRecruit = w.notifyNewRecruit:GetChecked() == true,
