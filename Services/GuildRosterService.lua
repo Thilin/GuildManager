@@ -90,50 +90,85 @@ function GuildRosterService:scanRoster(force)
     self._officerCacheValue = nil
     self._officerCacheTime = nil
 
+    -- Pré-passagem O(N): constrói índice firstName -> fullName (ou false se ambíguo) antes de processar membros,
+    -- eliminando varreduras aninhadas O(N^2) em GetGuildRosterInfo durante o 1º scanRoster().
+    local rosterFirstNameMap = {}
+    if GetGuildRosterInfo then
+        for i = 1, numMembers do
+            local rName = GetGuildRosterInfo(i)
+            if rName and rName ~= "" then
+                local rClean = rName:match("^[^-]+") or rName
+                rClean = rClean:match("^%s*(.-)%s*$") or rClean
+                if rClean:find("%s") then
+                    local first = (rClean:match("^(%S+)") or rClean):lower()
+                    if first ~= "" then
+                        if rosterFirstNameMap[first] == nil then
+                            rosterFirstNameMap[first] = rClean
+                        elseif rosterFirstNameMap[first] ~= rClean then
+                            rosterFirstNameMap[first] = false
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local activeMemberList = {}
     local activeRosterNames = {}
     local activeRosterGuids = {}
     local processedCount = 0
     local guildLeaderName = nil
 
-    for i = 1, numMembers do
-        local member, rawCleanName, rawGuid = self:getAndProcessMember(i)
-        if member then
-            table.insert(activeMemberList, member)
-            local cleanName = member:getName() or rawCleanName or ""
-            local guid = member:getGuid() or rawGuid or ""
-            if tonumber(member:getRankIndex()) == 0 and cleanName ~= "" then
-                guildLeaderName = cleanName
-            end
+    self._isScanningRoster = true
+    self._scanFirstNameMap = rosterFirstNameMap
 
-            if cleanName ~= "" then
-                activeRosterNames[cleanName] = true
-                activeRosterNames[cleanName:lower()] = true
-
-                local baseName = cleanName:match("^[^-]+") or cleanName
-                baseName = baseName:match("^%s*(.-)%s*$") or baseName
-                if baseName ~= "" then
-                    activeRosterNames[baseName] = true
-                    activeRosterNames[baseName:lower()] = true
+    local okLoop, loopErr = pcall(function()
+        for i = 1, numMembers do
+            local member, rawCleanName, rawGuid = self:getAndProcessMember(i, rosterFirstNameMap)
+            if member then
+                table.insert(activeMemberList, member)
+                local cleanName = member:getName() or rawCleanName or ""
+                local guid = member:getGuid() or rawGuid or ""
+                if tonumber(member:getRankIndex()) == 0 and cleanName ~= "" then
+                    guildLeaderName = cleanName
                 end
-            end
 
-            if rawCleanName and rawCleanName ~= "" then
-                activeRosterNames[rawCleanName] = true
-                activeRosterNames[rawCleanName:lower()] = true
-                local rawBase = rawCleanName:match("^[^-]+") or rawCleanName
-                rawBase = rawBase:match("^%s*(.-)%s*$") or rawBase
-                if rawBase ~= "" then
-                    activeRosterNames[rawBase] = true
-                    activeRosterNames[rawBase:lower()] = true
+                if cleanName ~= "" then
+                    activeRosterNames[cleanName] = true
+                    activeRosterNames[cleanName:lower()] = true
+
+                    local baseName = cleanName:match("^[^-]+") or cleanName
+                    baseName = baseName:match("^%s*(.-)%s*$") or baseName
+                    if baseName ~= "" then
+                        activeRosterNames[baseName] = true
+                        activeRosterNames[baseName:lower()] = true
+                    end
                 end
-            end
 
-            if guid and guid ~= "" then
-                activeRosterGuids[guid] = true
+                if rawCleanName and rawCleanName ~= "" then
+                    activeRosterNames[rawCleanName] = true
+                    activeRosterNames[rawCleanName:lower()] = true
+                    local rawBase = rawCleanName:match("^[^-]+") or rawCleanName
+                    rawBase = rawBase:match("^%s*(.-)%s*$") or rawBase
+                    if rawBase ~= "" then
+                        activeRosterNames[rawBase] = true
+                        activeRosterNames[rawBase:lower()] = true
+                    end
+                end
+
+                if guid and guid ~= "" then
+                    activeRosterGuids[guid] = true
+                end
+                processedCount = processedCount + 1
             end
-            processedCount = processedCount + 1
         end
+    end)
+
+    self._isScanningRoster = false
+    self._scanFirstNameMap = nil
+
+    if not okLoop and loopErr and geterrorhandler then
+        geterrorhandler()(loopErr)
     end
 
     -- Reconcilia membros que saíram da guilda desde a última varredura
@@ -192,8 +227,9 @@ end
 --- Obtém os dados de um membro específico pelo índice do roster da guilda,
 --- processa através do MemberService e retorna a entidade Member pronta e salva.
 ---@param index number @Índice do membro no GetGuildRosterInfo
+---@param rosterFirstNameMap table|nil @Mapa pré-computado O(1) firstName -> fullName
 ---@return Member|nil
-function GuildRosterService:getAndProcessMember(index)
+function GuildRosterService:getAndProcessMember(index, rosterFirstNameMap)
     if not index or index <= 0 or not GetGuildRosterInfo then
         return nil
     end
@@ -219,7 +255,7 @@ function GuildRosterService:getAndProcessMember(index)
     cleanName = cleanName:match("^[^-]+") or cleanName
     cleanName = cleanName:match("^%s*(.-)%s*$") or cleanName
 
-    -- Se o roster retornar apenas o primeiro nome (sem sobrenome), tenta completar o sobrenome
+    -- Se o roster retornar apenas o primeiro nome (sem sobrenome), tenta completar o sobrenome em O(1)
     -- SOMENTE quando o primeiro nome coincidir (evitando sobrescrever um nome recém-alterado pelo jogador).
     if not cleanName:find("%s") then
         local cleanLower = cleanName:lower()
@@ -232,8 +268,14 @@ function GuildRosterService:getAndProcessMember(index)
                 end
             end
         end
+        if not cleanName:find("%s") and type(rosterFirstNameMap) == "table" then
+            local mappedFull = rosterFirstNameMap[cleanLower]
+            if type(mappedFull) == "string" and mappedFull:find("%s") then
+                cleanName = mappedFull
+            end
+        end
         if not cleanName:find("%s") and guid and UnitGUID and guid == UnitGUID("player") and self._memberService and self._memberService.resolvePlayerFullName then
-            local myFull = self._memberService:resolvePlayerFullName()
+            local myFull = self._memberService:resolvePlayerFullName(true)
             if myFull and myFull ~= "" and myFull:find("%s") then
                 local myFirst = (myFull:match("^(%S+)") or ""):lower()
                 if myFirst == cleanLower then

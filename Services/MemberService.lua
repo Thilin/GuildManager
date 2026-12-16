@@ -305,8 +305,22 @@ function MemberService:resolveFullName(name)
         end
     end
 
-    -- Se o roster ativo já foi varrido nesta sessão, evita varredura O(N) repetitiva na API da Blizzard
-    if _G.GM and _G.GM.guildRosterService and _G.GM.guildRosterService._activeMemberList then
+    -- Se o roster ativo já foi varrido nesta sessão ou está em meio ao scanRoster(),
+    -- usa o mapa O(1) do scan se disponível e NUNCA executa varredura O(N) em GetGuildRosterInfo
+    local rosterSvc = _G.GM and _G.GM.guildRosterService
+    if rosterSvc then
+        if rosterSvc._scanFirstNameMap then
+            local mapped = rosterSvc._scanFirstNameMap[cleanLower]
+            if type(mapped) == "string" and mapped ~= "" then
+                return mapped
+            end
+        end
+        if rosterSvc._isScanningRoster or rosterSvc._activeMemberList then
+            return clean
+        end
+    end
+
+    if InCombatLockdown and InCombatLockdown() then
         return clean
     end
 
@@ -398,7 +412,7 @@ function MemberService:resolvePlayerFullName(noRosterScan)
             return m:getName()
         end
         if not noRosterScan and not (InCombatLockdown and InCombatLockdown())
-            and not (_G.GM and _G.GM.guildRosterService and _G.GM.guildRosterService._activeMemberList) then
+            and not (_G.GM and _G.GM.guildRosterService and (_G.GM.guildRosterService._activeMemberList or _G.GM.guildRosterService._isScanningRoster)) then
             if GetNumGuildMembers and GetGuildRosterInfo then
                 local num = GetNumGuildMembers() or 0
                 for i = 1, num do
