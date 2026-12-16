@@ -62,14 +62,15 @@ function ProfessionRepository:_getMemberList()
     return deduped
 end
 
---- Resolve o nome completo (nome e sobrenome) do membro caso ainda não possua espaço
+--- Resolve o nome completo (nome e sobrenome) do membro em O(1), estritamente somente-leitura
+--- (nunca varre GetGuildRosterInfo e nunca muta member:setName() na instância cacheada).
 ---@private
 ---@param member Member
 ---@return string
 function ProfessionRepository:_resolveMemberName(member)
     if not member or not member.getName then return "" end
     local name = member:getName() or ""
-    if name:find("%s") then return name end
+    if name == "" or name:find("%s") then return name end
 
     local myGUID = UnitGUID and UnitGUID("player")
     local myName = UnitName and UnitName("player")
@@ -80,23 +81,14 @@ function ProfessionRepository:_resolveMemberName(member)
 
     if isLocalPlayer then
         if self._memberSource and self._memberSource.resolvePlayerFullName then
-            local full = self._memberSource:resolvePlayerFullName()
+            local full = self._memberSource:resolvePlayerFullName(true)
             if full and full ~= "" and full:find("%s") then
-                member:setName(full)
-                return full
-            end
-        end
-        if _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-            local full = _G.GM.memberController:resolvePlayerFullName()
-            if full and full ~= "" and full:find("%s") then
-                member:setName(full)
                 return full
             end
         end
         if _G.GM and _G.GM.memberService and _G.GM.memberService.resolvePlayerFullName then
-            local full = _G.GM.memberService:resolvePlayerFullName()
+            local full = _G.GM.memberService:resolvePlayerFullName(true)
             if full and full ~= "" and full:find("%s") then
-                member:setName(full)
                 return full
             end
         end
@@ -105,37 +97,13 @@ function ProfessionRepository:_resolveMemberName(member)
     if self._memberSource and self._memberSource.resolveFullName then
         local full = self._memberSource:resolveFullName(name)
         if full and full ~= "" and full:find("%s") then
-            member:setName(full)
             return full
         end
     end
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
         local full = _G.GM.memberService:resolveFullName(name)
         if full and full ~= "" and full:find("%s") then
-            member:setName(full)
             return full
-        end
-    end
-
-    if GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        local nLower = name:lower()
-        for i = 1, num do
-            local gName, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, guid = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gClean
-                if gClean:find("%s") then
-                    if isLocalPlayer and myGUID and guid and guid == myGUID then
-                        member:setName(gClean)
-                        return gClean
-                    end
-                    local first = gClean:match("^(%S+)") or gClean
-                    if first:lower() == nLower then
-                        member:setName(gClean)
-                        return gClean
-                    end
-                end
-            end
         end
     end
 
@@ -159,7 +127,7 @@ function ProfessionRepository:getMembersWithProfession(profKey)
         end
 
         if member and inG and member.hasProfession and member:hasProfession(profKey) then
-            self:_resolveMemberName(member)
+            local resolvedName = self:_resolveMemberName(member)
             local prof = member:getProfession(profKey)
             local recipeCount = 0
             if prof and type(prof.recipes) == "table" then
@@ -180,6 +148,7 @@ function ProfessionRepository:getMembersWithProfession(profKey)
             end
             table.insert(result, {
                 member = member,
+                displayName = resolvedName,
                 rank = prof and prof.rank or 0,
                 maxRank = prof and prof.maxRank or 300,
                 recipeCount = recipeCount,
@@ -191,7 +160,7 @@ function ProfessionRepository:getMembersWithProfession(profKey)
         if a.rank ~= b.rank then
             return a.rank > b.rank
         end
-        return (a.member:getName() or "") < (b.member:getName() or "")
+        return (a.displayName or "") < (b.displayName or "")
     end)
 
     return result
@@ -223,10 +192,11 @@ function ProfessionRepository:getCraftersForRecipe(profKey, recipeId)
         end
 
         if member and inG and member.knowsRecipe and member:knowsRecipe(profKey, recipeDef or recipeId) then
-            self:_resolveMemberName(member)
+            local resolvedName = self:_resolveMemberName(member)
             local prof = member:getProfession(profKey)
             table.insert(result, {
                 member = member,
+                displayName = resolvedName,
                 rank = prof and prof.rank or 0,
                 maxRank = prof and prof.maxRank or 300,
                 isOnline = member:isOnline() == true,
@@ -241,19 +211,120 @@ function ProfessionRepository:getCraftersForRecipe(profKey, recipeId)
         if a.rank ~= b.rank then
             return a.rank > b.rank
         end
-        return (a.member:getName() or "") < (b.member:getName() or "")
+        return (a.displayName or "") < (b.displayName or "")
     end)
 
     return result
 end
 
---- Retorna a quantidade de artesãos na guilda para uma receita
+--- Constrói em uma única passada O(N) sobre os membros da profissão um mapa [recipeKey] -> quantidade de artesãos.
+--- Elimina a necessidade de chamar countCraftersForRecipe() para cada receita em O(R * N^2).
 ---@param profKey string
----@param recipeId number|string
+---@return table<any, number>
+function ProfessionRepository:getRecipeCrafterCountMap(profKey)
+    local counts = {}
+    if not profKey then return counts end
+
+    local localName = UnitName and UnitName("player")
+    local members = self:_getMemberList()
+    local getById = ProfessionData and ProfessionData.getRecipeById
+    local normText = ProfessionData and ProfessionData.normalizeText
+
+    for i = 1, #members do
+        local member = members[i]
+        if member and member.getProfession then
+            local inG = (member.isInGuild == nil or member:isInGuild() == true)
+            if not inG and localName and member.getName then
+                local mn = member:getName() or ""
+                if mn == localName or mn:match("^(%S+)") == localName then
+                    inG = true
+                end
+            end
+
+            if inG then
+                local prof = member:getProfession(profKey)
+                if prof and (prof.rank or 0) > 0 and type(prof.recipes) == "table" then
+                    local seenForMember = {}
+                    local function markKey(k)
+                        if k == nil or k == "" or seenForMember[k] then return end
+                        seenForMember[k] = true
+                        counts[k] = (counts[k] or 0) + 1
+                    end
+
+                    for rKey, val in pairs(prof.recipes) do
+                        if val == true then
+                            markKey(rKey)
+                            local num = tonumber(rKey)
+                            if num then
+                                markKey(num)
+                                markKey(tostring(num))
+                            end
+                            local rDef = getById and getById(rKey, profKey) or nil
+                            if rDef then
+                                if rDef.id then
+                                    markKey(rDef.id)
+                                    markKey(tostring(rDef.id))
+                                end
+                                if rDef.itemId then
+                                    markKey(rDef.itemId)
+                                    markKey(tostring(rDef.itemId))
+                                end
+                                if rDef.name and rDef.name ~= "" then
+                                    markKey(rDef.name)
+                                    if normText then markKey("N:" .. normText(rDef.name)) end
+                                end
+                                if rDef.namePT and rDef.namePT ~= "" then
+                                    markKey(rDef.namePT)
+                                    if normText then markKey("N:" .. normText(rDef.namePT)) end
+                                end
+                            elseif type(rKey) == "string" and normText then
+                                markKey("N:" .. normText(rKey))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return counts
+end
+
+--- Retorna a quantidade de artesãos na guilda para uma receita (sem alocar nem ordenar lista).
+---@param profKey string
+---@param recipeId number|string|table
 ---@return number
 function ProfessionRepository:countCraftersForRecipe(profKey, recipeId)
-    local crafters = self:getCraftersForRecipe(profKey, recipeId)
-    return #crafters
+    if not profKey or not recipeId then return 0 end
+
+    local recipeDef = nil
+    if type(recipeId) == "table" then
+        recipeDef = recipeId
+        recipeId = recipeDef.id
+    elseif ProfessionData and ProfessionData.getRecipeById then
+        recipeDef = ProfessionData.getRecipeById(recipeId, profKey)
+    end
+
+    local localName = UnitName and UnitName("player")
+    local members = self:_getMemberList()
+    local target = recipeDef or recipeId
+    local count = 0
+    for i = 1, #members do
+        local member = members[i]
+        if member and member.knowsRecipe then
+            local inG = (member.isInGuild == nil or member:isInGuild() == true)
+            if not inG and localName and member.getName then
+                local mn = member:getName() or ""
+                if mn == localName or mn:match("^(%S+)") == localName then
+                    inG = true
+                end
+            end
+            if inG and member:knowsRecipe(profKey, target) then
+                count = count + 1
+            end
+        end
+    end
+    return count
 end
 
 --- Retorna todas as receitas disponíveis para a profissão (catálogo + receitas aprendidas por membros) com deduplicação estrita

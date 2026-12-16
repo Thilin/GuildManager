@@ -248,15 +248,19 @@ function ProfessionView:isShown()
     return self._frame and self._frame:IsShown()
 end
 
---- Exibe a janela
+--- Exibe a janela (executa exatamente 1 refresh via OnShow, evitando refresh triplo)
 function ProfessionView:show()
     if not self._frame then self:createUI() end
     if _G.GM and _G.GM.restoreWindowPosition then
         _G.GM.restoreWindowPosition(self._frame)
     end
-    self._frame:Show()
-    self:updateLocale()
-    self:refresh()
+    local wasShown = self._frame:IsShown()
+    self:updateLocale(true)
+    if wasShown then
+        self:refresh()
+    else
+        self._frame:Show()
+    end
 end
 
 --- Oculta a janela
@@ -283,7 +287,8 @@ function ProfessionView:setOnCancelOrderCallback(cb) self._onCancelOrderCallback
 function ProfessionView:setOnScanProfessionsCallback(cb) self._onScanProfessionsCallback = cb end
 
 --- Atualiza textos e traduções em tempo real
-function ProfessionView:updateLocale()
+---@param skipRefresh boolean|nil
+function ProfessionView:updateLocale(skipRefresh)
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     if self._titleText then self._titleText:SetText(curL["PROF_VIEW_TITLE"] or "PEDIDOS DE PROFISSÃO & ARTESÃOS DA GUILDA") end
     if self._subtitleText then self._subtitleText:SetText(curL["PROF_VIEW_SUBTITLE"] or "Consulte todas as receitas do jogo, veja quem fabrica na guilda e faça seus pedidos") end
@@ -394,11 +399,15 @@ function ProfessionView:updateLocale()
     if self._modalConfirmTxt then self._modalConfirmTxt:SetText(curL["ORDER_MODAL_CONFIRM"] or "Confirmar Pedido") end
     if self._modalCancelTxt then self._modalCancelTxt:SetText(curL["CANCEL"] or "Cancelar") end
 
-    if ProfessionData and ProfessionData.clearItemCache then
-        ProfessionData.clearItemCache()
+    local curLang = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale()) or nil
+    if curLang and curLang ~= self._lastLocaleLang then
+        self._lastLocaleLang = curLang
+        if ProfessionData and ProfessionData.clearItemCache then
+            ProfessionData.clearItemCache()
+        end
     end
 
-    if self:isShown() then
+    if not skipRefresh and self:isShown() then
         self:refresh()
     end
 end
@@ -2073,37 +2082,21 @@ function ProfessionView:createOrdersContainer()
     end
 end
 
---- Obtém o nome completo (nome e sobrenome) do jogador local
+--- Obtém o nome completo (nome e sobrenome) do jogador local em O(1) (sem varrer GetGuildRosterInfo)
 ---@return string
 function ProfessionView:getLocalPlayerFullName()
-    if _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-        local full = _G.GM.memberController:resolvePlayerFullName()
-        if full and full ~= "" and full:find("%s") then return full end
+    if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalPlayerFullName then
+        local full = _G.GM.locationService:getLocalPlayerFullName()
+        if full and full ~= "" then return full end
     end
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolvePlayerFullName then
-        local full = _G.GM.memberService:resolvePlayerFullName()
-        if full and full ~= "" and full:find("%s") then return full end
+        local full = _G.GM.memberService:resolvePlayerFullName(true)
+        if full and full ~= "" then return full end
     end
     local myName = UnitName and UnitName("player") or ""
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName and myName ~= "" then
         local full = _G.GM.memberService:resolveFullName(myName)
-        if full and full ~= "" and full:find("%s") then return full end
-    end
-    if GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        local myBaseLower = myName:lower()
-        for i = 1, num do
-            local gName = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gClean
-                if gClean:find("%s") then
-                    local first = gClean:match("^(%S+)") or gClean
-                    if myBaseLower ~= "" and first:lower() == myBaseLower then
-                        return gClean
-                    end
-                end
-            end
-        end
+        if full and full ~= "" then return full end
     end
     return myName
 end
@@ -2146,61 +2139,15 @@ function ProfessionView:getMemberDisplayName(member)
     if isMe then
         local myFull = self:getLocalPlayerFullName()
         if myFull and myFull ~= "" and myFull:find("%s") then
-            if mObj and mObj.setName then mObj:setName(myFull) end
             return myFull
         end
     end
 
-    -- 2. Tenta resolver via MemberService:resolveFullName
+    -- 2. Resolve em O(1) via MemberService:resolveFullName (somente-leitura, sem varrer roster nem mutar Member)
     if _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName and name ~= "" then
         local resolved = _G.GM.memberService:resolveFullName(name)
         if resolved and resolved ~= "" and resolved:find("%s") then
-            if mObj and mObj.setName then mObj:setName(resolved) end
             return resolved
-        end
-    end
-
-    -- 3. Tenta buscar no repositório de membros por primeiro nome
-    local allMembers = nil
-    if _G.GM and _G.GM.memberService and _G.GM.memberService.getAllMembers then
-        allMembers = _G.GM.memberService:getAllMembers()
-    elseif _G.GM and _G.GM.memberRepository and _G.GM.memberRepository.findAll then
-        allMembers = _G.GM.memberRepository:findAll()
-    end
-    if allMembers and name ~= "" then
-        local nLower = name:lower()
-        for _, m in ipairs(allMembers) do
-            local mName = m:getName() or ""
-            if mName:find("%s") then
-                local first = mName:match("^(%S+)") or mName
-                if first:lower() == nLower then
-                    if mObj and mObj.setName then mObj:setName(mName) end
-                    return mName
-                end
-            end
-        end
-    end
-
-    -- 4. Tenta buscar no Roster nativo da Blizzard
-    if GetNumGuildMembers and GetGuildRosterInfo and name ~= "" then
-        local num = GetNumGuildMembers() or 0
-        local nLower = name:lower()
-        for i = 1, num do
-            local gName, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, guid = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gClean
-                if gClean:find("%s") then
-                    if mObj and mObj.getGuid and guid and guid ~= "" and guid == mObj:getGuid() then
-                        if mObj.setName then mObj:setName(gClean) end
-                        return gClean
-                    end
-                    local first = gClean:match("^(%S+)") or gClean
-                    if first:lower() == nLower then
-                        if mObj and mObj.setName then mObj:setName(gClean) end
-                        return gClean
-                    end
-                end
-            end
         end
     end
 
@@ -2407,8 +2354,14 @@ function ProfessionView:getCrafterCandidates(query, recipe)
         end
     end
 
-    -- Se query for vazia, retorna os artesãos ordenados
+    -- Se query for vazia, pré-computa displayName fora do table.sort e retorna os artesãos ordenados
     if qLower == "" then
+        for i = 1, #results do
+            local cand = results[i]
+            local disp = self:getMemberDisplayName(cand.member)
+            cand.displayName = disp
+            cand.displayNameLower = disp:lower()
+        end
         table.sort(results, function(a, b)
             if a.knowsRecipe ~= b.knowsRecipe then
                 return a.knowsRecipe == true
@@ -2419,18 +2372,20 @@ function ProfessionView:getCrafterCandidates(query, recipe)
             if a.rank ~= b.rank then
                 return a.rank > b.rank
             end
-            return (a.member:getName() or "") < (b.member:getName() or "")
+            return (a.displayNameLower or "") < (b.displayNameLower or "")
         end)
         return results
     end
 
-    -- Pontuação de correspondência por Nome e Sobrenome
+    -- Pontuação de correspondência por Nome e Sobrenome (pré-computa displayName fora do table.sort)
     local scored = {}
     for _, cand in ipairs(results) do
         local m = cand.member
         local fullName = self:getMemberDisplayName(m)
         local cleanFull = (fullName:match("^[^-]+") or fullName):match("^%s*(.-)%s*$") or fullName
         local fLower = cleanFull:lower()
+        cand.displayName = cleanFull
+        cand.displayNameLower = fLower
 
         local firstWord = cleanFull:match("^(%S+)") or cleanFull
         local firstLower = firstWord:lower()
@@ -2469,7 +2424,7 @@ function ProfessionView:getCrafterCandidates(query, recipe)
                 score = score + 20
             end
 
-            table.insert(scored, { candidate = cand, score = score })
+            table.insert(scored, { candidate = cand, score = score, sortName = fLower })
         end
     end
 
@@ -2477,9 +2432,7 @@ function ProfessionView:getCrafterCandidates(query, recipe)
         if a.score ~= b.score then
             return a.score > b.score
         end
-        local aName = self:getMemberDisplayName(a.candidate.member)
-        local bName = self:getMemberDisplayName(b.candidate.member)
-        return aName < bName
+        return (a.sortName or "") < (b.sortName or "")
     end)
 
     local sorted = {}
@@ -2502,6 +2455,9 @@ function ProfessionView:resolveCrafterName(query, recipe)
     local candidates = self:getCrafterCandidates(qClean, recipe or self._modalTargetRecipe)
     if candidates and #candidates > 0 then
         local best = candidates[1]
+        if best.displayName and best.displayName ~= "" then
+            return best.displayName
+        end
         local m = best.member
         if m then
             return self:getMemberDisplayName(m)
@@ -2521,7 +2477,8 @@ end
 --- Atualiza a legenda de validação do artesão no modal
 ---@param text string|nil
 ---@param recipe table|nil
-function ProfessionView:updateCrafterFeedback(text, recipe)
+---@param precomputedCandidates table[]|nil
+function ProfessionView:updateCrafterFeedback(text, recipe, precomputedCandidates)
     if not self._modalCrafterFeedback then return end
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local clean = (text:match("^[^-]+") or text or ""):match("^%s*(.-)%s*$") or ""
@@ -2530,13 +2487,13 @@ function ProfessionView:updateCrafterFeedback(text, recipe)
         return
     end
 
-    local candidates = self:getCrafterCandidates(clean, recipe or self._modalTargetRecipe)
+    local candidates = precomputedCandidates or self:getCrafterCandidates(clean, recipe or self._modalTargetRecipe)
     if candidates and #candidates > 0 then
         local best = candidates[1]
         local m = best.member
         local cTok = m and m.getClass and m:getClass() or ""
         local cColor = CLASS_COLORS[cTok] and CLASS_COLORS[cTok].hex or "|cffffd200"
-        local nameStr = self:getMemberDisplayName(m or clean)
+        local nameStr = (best.displayName and best.displayName ~= "") and best.displayName or self:getMemberDisplayName(m or clean)
         local profStr = ""
         if best.knowsRecipe then
             profStr = string.format(curL["PROF_CRAFTER_KNOWS_FMT"] or " |cff00ff00✓ Conhece a receita (%d/%d)|r", best.rank or 0, best.maxRank or 300)
@@ -2551,7 +2508,8 @@ end
 
 --- Atualiza as sugestões suspensas do autocompletar de artesãos
 ---@param text string|nil
-function ProfessionView:updateCrafterSuggestions(text)
+---@param precomputedCandidates table[]|nil
+function ProfessionView:updateCrafterSuggestions(text, precomputedCandidates)
     if not self._modalSuggestFrame then return end
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local clean = (text:match("^[^-]+") or text or ""):match("^%s*(.-)%s*$") or ""
@@ -2560,7 +2518,7 @@ function ProfessionView:updateCrafterSuggestions(text)
         return
     end
 
-    local candidates = self:getCrafterCandidates(clean, self._modalTargetRecipe)
+    local candidates = precomputedCandidates or self:getCrafterCandidates(clean, self._modalTargetRecipe)
     if not candidates or #candidates == 0 then
         self._modalSuggestFrame:Hide()
         return
@@ -2576,7 +2534,7 @@ function ProfessionView:updateCrafterSuggestions(text)
 
             local cTok = m and m.getClass and m:getClass() or ""
             local cColor = CLASS_COLORS[cTok] and CLASS_COLORS[cTok].hex or "|cffffffff"
-            local mName = self:getMemberDisplayName(m)
+            local mName = (cand.displayName and cand.displayName ~= "") and cand.displayName or self:getMemberDisplayName(m)
 
             row.nameTxt:SetText(string.format("%s%s|r", cColor, mName))
 
@@ -3422,12 +3380,14 @@ function ProfessionView:createOrderModal()
         self._modalSuggestRows[i] = sRow
     end
 
-    -- Eventos de digitação e navegação do EditBox do Artesão
+    -- Eventos de digitação e navegação do EditBox do Artesão (reutiliza candidates entre sugestões e feedback)
     cBox:SetScript("OnTextChanged", function(box, userInput)
         if userInput then
             local text = box:GetText() or ""
-            self:updateCrafterSuggestions(text)
-            self:updateCrafterFeedback(text, self._modalTargetRecipe)
+            local clean = (text:match("^[^-]+") or text):match("^%s*(.-)%s*$") or ""
+            local candidates = (clean ~= "") and self:getCrafterCandidates(clean, self._modalTargetRecipe) or nil
+            self:updateCrafterSuggestions(text, candidates)
+            self:updateCrafterFeedback(text, self._modalTargetRecipe, candidates)
         end
     end)
     cBox:SetScript("OnEnterPressed", function(box)

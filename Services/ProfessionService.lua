@@ -1064,7 +1064,8 @@ function ProfessionService:getCraftersForRecipe(profKey, recipeId)
     return self._professionRepository:getCraftersForRecipe(profKey, recipeId)
 end
 
---- Retorna a lista de receitas filtrada para exibição na UI
+--- Retorna a lista de receitas filtrada para exibição na UI em O(N + R).
+--- Filtros de texto/categoria executam antes da contagem de crafters, que usa mapa pré-computado em O(N).
 ---@param profKey string
 ---@param filterText string|nil @Termo de busca (nome do item ou receita)
 ---@param filterCategory string|nil @Categoria (ex: "Potions", "Armor") ou "ALL"
@@ -1075,8 +1076,19 @@ function ProfessionService:getRecipes(profKey, filterText, filterCategory, onlyG
     local result = {}
 
     local cleanSearch = filterText and filterText:lower():match("^%s*(.-)%s*$") or ""
+    local hasCatFilter = (filterCategory and filterCategory ~= "" and filterCategory ~= "ALL" and filterCategory ~= "TODAS")
+    local targetCat = hasCatFilter and filterCategory:upper() or nil
+    local normText = ProfessionData and ProfessionData.normalizeText
 
-    for _, recipe in ipairs(all) do
+    -- Pré-computa a contagem de artesãos por receita em uma única passada O(N) sobre membros da profissão
+    local crafterCounts = self._professionRepository.getRecipeCrafterCountMap
+        and self._professionRepository:getRecipeCrafterCountMap(profKey)
+        or {}
+
+    for i = 1, #all do
+        local recipe = all[i]
+
+        -- 1. Filtro de busca textual (antes da contagem)
         local matchesSearch = true
         if cleanSearch ~= "" then
             local nameEn = (recipe.name or ""):lower()
@@ -1086,27 +1098,31 @@ function ProfessionService:getRecipes(profKey, filterText, filterCategory, onlyG
             end
         end
 
+        -- 2. Filtro de categoria (antes da contagem)
         local matchesCat = true
-        if filterCategory and filterCategory ~= "" and filterCategory ~= "ALL" and filterCategory ~= "TODAS" then
+        if matchesSearch and hasCatFilter then
             local cat = (recipe.category or ""):upper()
             local catPt = (recipe.categoryPT or ""):upper()
-            local targetCat = filterCategory:upper()
             if cat ~= targetCat and catPt ~= targetCat then
                 matchesCat = false
             end
         end
 
-        local matchesCrafters = true
-        local crafterCount = self._professionRepository:countCraftersForRecipe(profKey, recipe.id)
-        if onlyGuildCrafters and crafterCount <= 0 then
-            matchesCrafters = false
-        end
+        -- 3. Lookup O(1) da quantidade de artesãos somente para receitas que passaram nos filtros
+        if matchesSearch and matchesCat then
+            local crafterCount = crafterCounts[recipe.id]
+                or (recipe.id and crafterCounts[tostring(recipe.id)])
+                or (recipe.itemId and (crafterCounts[recipe.itemId] or crafterCounts[tostring(recipe.itemId)]))
+                or (recipe.name and (crafterCounts[recipe.name] or (normText and crafterCounts["N:" .. normText(recipe.name)])))
+                or (recipe.namePT and (crafterCounts[recipe.namePT] or (normText and crafterCounts["N:" .. normText(recipe.namePT)])))
+                or 0
 
-        if matchesSearch and matchesCat and matchesCrafters then
-            table.insert(result, {
-                recipe = recipe,
-                crafterCount = crafterCount,
-            })
+            if not onlyGuildCrafters or crafterCount > 0 then
+                result[#result + 1] = {
+                    recipe = recipe,
+                    crafterCount = crafterCount,
+                }
+            end
         end
     end
 
