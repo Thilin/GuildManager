@@ -83,26 +83,6 @@ function RewardController:initHooks()
         end)
     end
 
-    if _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.addListener then
-        _G.GM.guildQuestService:addListener(function()
-            if self._rewardView and self._rewardView:isShown() then
-                if C_Timer and C_Timer.After then
-                    if not self._pendingGqRefresh then
-                        self._pendingGqRefresh = true
-                        C_Timer.After(0.20, function()
-                            self._pendingGqRefresh = false
-                            if self._rewardView and self._rewardView:isShown() then
-                                self:refresh()
-                            end
-                        end)
-                    end
-                else
-                    self:refresh()
-                end
-            end
-        end)
-    end
-
     SLASH_GUILDMANAGER_REWARDS1 = "/gmrewards"
     SLASH_GUILDMANAGER_REWARDS2 = "/gmrecompensas"
     SlashCmdList["GUILDMANAGER_REWARDS"] = function(msg)
@@ -114,7 +94,9 @@ function RewardController:initHooks()
         elseif arg == "hist" or arg == "history" or arg == "historico" then
             self:show("HISTORY")
         elseif arg == "quests" or arg == "quest" or arg == "gq" then
-            self:show("GROUP_QUESTS")
+            if _G.GM and _G.GM.activityController and _G.GM.activityController.show then
+                _G.GM.activityController:show("GROUP_QUESTS")
+            end
         else
             self:toggle()
         end
@@ -163,16 +145,12 @@ function RewardController:refresh()
     local activeTab = self._rewardView.getActiveSubTab and self._rewardView:getActiveSubTab() or "DASHBOARD"
     local dashData = nil
     local historyList = nil
-    local groupQuestsData = nil
     if activeTab == "DASHBOARD" and self._rewardService.getDashboardData then
         dashData = self._rewardService:getDashboardData()
     elseif activeTab == "HISTORY" and self._rewardService.getHistory then
         historyList = self._rewardService:getHistory()
-    elseif activeTab == "GROUP_QUESTS" and _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.getDashboardData then
-        local days = self._rewardView.getSelectedGroupQuestsPeriodDays and self._rewardView:getSelectedGroupQuestsPeriodDays() or 0
-        groupQuestsData = _G.GM.guildQuestService:getDashboardData(days)
     end
-    self._rewardView:setData(items, canManage, dashData, historyList, groupQuestsData)
+    self._rewardView:setData(items, canManage, dashData, historyList)
 end
 
 ---@param subTab string|nil @"DASHBOARD"|"CONFIG"|"HISTORY"

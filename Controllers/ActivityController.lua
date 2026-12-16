@@ -77,6 +77,29 @@ function ActivityController:initHooks()
         end)
     end
 
+    if _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.addListener then
+        _G.GM.guildQuestService:addListener(function()
+            if self._activityView and self._activityView:isShown()
+                and self._activityView.getActiveSubTab
+                and self._activityView:getActiveSubTab() == "GROUP_QUESTS" then
+                if C_Timer and C_Timer.After then
+                    if not self._pendingGqRefresh then
+                        self._pendingGqRefresh = true
+                        C_Timer.After(0.20, function()
+                            self._pendingGqRefresh = false
+                            if self._activityView and self._activityView:isShown()
+                                and self._activityView:getActiveSubTab() == "GROUP_QUESTS" then
+                                self:refresh()
+                            end
+                        end)
+                    end
+                else
+                    self:refresh()
+                end
+            end
+        end)
+    end
+
     if not self._eventFrame then
         local eventFrame = CreateFrame("Frame")
         eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -131,12 +154,16 @@ function ActivityController:initHooks()
     SLASH_GUILDMANAGER_ACTIVITY4 = "/gmaddonuso"
     SLASH_GUILDMANAGER_ACTIVITY5 = "/gmmasmorras"
     SLASH_GUILDMANAGER_ACTIVITY6 = "/gmdungeons"
+    SLASH_GUILDMANAGER_ACTIVITY7 = "/gmquests"
+    SLASH_GUILDMANAGER_ACTIVITY8 = "/gmgrupoquests"
     SlashCmdList["GUILDMANAGER_ACTIVITY"] = function(msg)
         local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
         if arg == "addon" or arg == "uso" or arg == "usage" then
             self:show("ADDON_USAGE")
         elseif arg == "masmorras" or arg == "masmorra" or arg == "dungeons" or arg == "dungeon" or arg == "dg" then
             self:show("DUNGEONS")
+        elseif arg == "quests" or arg == "quest" or arg == "gq" then
+            self:show("GROUP_QUESTS")
         elseif arg == "rec" or arg == "recrutamento" or arg == "recruitment" then
             self:show("RECRUITMENT")
         else
@@ -184,6 +211,16 @@ function ActivityController:refresh(periodDays)
         end
         local dgData = self._activityService:getDungeonDashboardData(days)
         self._activityView:setDungeonData(dgData)
+    elseif activeTab == "GROUP_QUESTS" then
+        local days = periodDays
+        if days == nil and self._activityView.getSelectedGroupQuestsPeriodDays then
+            days = self._activityView:getSelectedGroupQuestsPeriodDays()
+        end
+        local gqData = nil
+        if _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.getDashboardData then
+            gqData = _G.GM.guildQuestService:getDashboardData(days)
+        end
+        self._activityView:setGroupQuestsData(gqData)
     else
         local days = periodDays
         if days == nil and self._activityView.getSelectedPeriodDays then
@@ -194,7 +231,7 @@ function ActivityController:refresh(periodDays)
     end
 end
 
----@param subTab string|nil @"RECRUITMENT"|"ADDON_USAGE"
+---@param subTab string|nil @"RECRUITMENT"|"ADDON_USAGE"|"DUNGEONS"|"GROUP_QUESTS"|"GRUDGEKEEPER"
 function ActivityController:show(subTab)
     if not self._activityView then return end
     if not self:canAccessActivity() then

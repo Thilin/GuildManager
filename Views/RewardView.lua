@@ -140,17 +140,6 @@ function RewardView:new()
     instance._historyOffset = 0
     instance._historySearchText = ""
 
-    -- Estado da aba Quests em Grupo da Guilda
-    instance._groupQuestsContainer = nil
-    instance._gqData = nil
-    instance._gqFilteredRows = {}
-    instance._gqRows = {}
-    instance._gqOffset = 0
-    instance._gqSearchText = ""
-    instance._gqPeriodDays = 0 -- 0 = todos, 30 = 30 dias, 7 = 7 dias
-    instance._gqSortField = "totalQuests"
-    instance._gqSortAsc = false
-
     instance._onRefreshCallback = nil
     instance._onCreateItemCallback = nil
     instance._onUpdateItemCallback = nil
@@ -170,7 +159,6 @@ function RewardView:setOnMemberClickCallback(cb) self._onMemberClickCallback = c
 function RewardView:getFrame() return self._frame end
 function RewardView:isShown() return self._frame and self._frame:IsShown() or false end
 function RewardView:getActiveSubTab() return self._activeSubTab or "DASHBOARD" end
-function RewardView:getSelectedGroupQuestsPeriodDays() return self._gqPeriodDays or 0 end
 
 --- Estiliza EditBox no padrão visual do addon.
 local function styleEditBox(eb)
@@ -1169,17 +1157,6 @@ function RewardView:createUI()
     end)
     self._subTabHistBtn = subTabHistBtn
 
-    local subTabQuestsBtn = CreateFrame("Button", nil, topBar, template)
-    subTabQuestsBtn:SetSize(148, 25)
-    subTabQuestsBtn:SetPoint("LEFT", subTabHistBtn, "RIGHT", 6, 0)
-    if subTabQuestsBtn.SetBackdrop then subTabQuestsBtn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
-    subTabQuestsBtn.text = subTabQuestsBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    subTabQuestsBtn.text:SetPoint("CENTER", subTabQuestsBtn, "CENTER", 0, 0)
-    subTabQuestsBtn:SetScript("OnClick", function()
-        self:switchSubTab("GROUP_QUESTS")
-    end)
-    self._subTabQuestsBtn = subTabQuestsBtn
-
     -- Controles da sub-aba CONFIG (busca de itens + botão "+ Novo Ganho / Despesa")
     local addBtn = CreateFrame("Button", nil, topBar, "UIPanelButtonTemplate")
     addBtn:SetSize(185, 24)
@@ -1311,9 +1288,6 @@ function RewardView:createUI()
     -- Container da sub-aba HISTÓRICO
     self:createHistoryUI(frame)
 
-    -- Container da sub-aba QUESTS EM GRUPO
-    self:createGroupQuestsUI(frame)
-
     -- Abas laterais de navegação unificadas
     if _G.GM and _G.GM.createNavigationSideTabs then
         self._sideTabs = _G.GM.createNavigationSideTabs(frame, "rewards", self)
@@ -1329,7 +1303,7 @@ end
 -- ALTERNÂNCIA DE SUB-ABAS (DASHBOARD | CONFIGURAÇÃO)
 -- =========================================================================
 
----@param subTab string @"DASHBOARD"|"CONFIG"|"HISTORY"|"GROUP_QUESTS"
+---@param subTab string @"DASHBOARD"|"CONFIG"|"HISTORY"
 ---@param skipRefresh boolean|nil
 function RewardView:switchSubTab(subTab, skipRefresh)
     local target = "DASHBOARD"
@@ -1337,15 +1311,12 @@ function RewardView:switchSubTab(subTab, skipRefresh)
         target = "CONFIG"
     elseif subTab == "HISTORY" then
         target = "HISTORY"
-    elseif subTab == "GROUP_QUESTS" then
-        target = "GROUP_QUESTS"
     end
     self._activeSubTab = target
 
     local isDash = (target == "DASHBOARD")
     local isConfig = (target == "CONFIG")
     local isHist = (target == "HISTORY")
-    local isGq = (target == "GROUP_QUESTS")
 
     if self._dashboardContainer then
         if isDash then self._dashboardContainer:Show() else self._dashboardContainer:Hide() end
@@ -1355,9 +1326,6 @@ function RewardView:switchSubTab(subTab, skipRefresh)
     end
     if self._historyContainer then
         if isHist then self._historyContainer:Show() else self._historyContainer:Hide() end
-    end
-    if self._groupQuestsContainer then
-        if isGq then self._groupQuestsContainer:Show() else self._groupQuestsContainer:Hide() end
     end
 
     if self._dashSearchEB then
@@ -1378,14 +1346,12 @@ function RewardView:switchSubTab(subTab, skipRefresh)
 
     self:updateSubTabButtonsVisual()
     if not skipRefresh then
-        if (isDash or isHist or isGq) and self._onRefreshCallback and self:isShown() then
+        if (isDash or isHist) and self._onRefreshCallback and self:isShown() then
             self._onRefreshCallback()
         elseif isDash then
             self:applyDashboardFilters()
         elseif isHist then
             self:applyHistoryFilters()
-        elseif isGq then
-            self:applyGroupQuestsFilters()
         else
             self:applyFilters()
         end
@@ -1397,7 +1363,6 @@ function RewardView:updateSubTabButtonsVisual()
     local isDash = (self._activeSubTab == "DASHBOARD")
     local isConfig = (self._activeSubTab == "CONFIG")
     local isHist = (self._activeSubTab == "HISTORY")
-    local isGq = (self._activeSubTab == "GROUP_QUESTS")
 
     local function styleTab(btn, label, active)
         if not btn then return end
@@ -1416,7 +1381,6 @@ function RewardView:updateSubTabButtonsVisual()
     styleTab(self._subTabDashBtn, curL["REWARDS_SUBTAB_DASHBOARD"] or "Dashboard de Membros", isDash)
     styleTab(self._subTabConfigBtn, curL["REWARDS_SUBTAB_CONFIG"] or "Configuração de Rewards", isConfig)
     styleTab(self._subTabHistBtn, curL["REWARDS_SUBTAB_HISTORY"] or "Histórico", isHist)
-    styleTab(self._subTabQuestsBtn, curL["REWARDS_SUBTAB_GROUP_QUESTS"] or "Quests em Grupo", isGq)
 end
 
 -- =========================================================================
@@ -2072,7 +2036,7 @@ end
 -- ATUALIZAÇÃO DE DADOS, FILTROS DA CONFIGURAÇÃO E LOCALE
 -- =========================================================================
 
-function RewardView:setData(items, canManage, dashData, historyList, groupQuestsData)
+function RewardView:setData(items, canManage, dashData, historyList)
     self._items = items or {}
     self._canManage = (canManage == true)
     if dashData then
@@ -2081,17 +2045,11 @@ function RewardView:setData(items, canManage, dashData, historyList, groupQuests
     if historyList then
         self._historyList = historyList
     end
-    if groupQuestsData then
-        self._gqData = groupQuestsData
-    end
     self:updatePermissionVisual()
     if self._activeSubTab == "DASHBOARD" then
         self:applyDashboardFilters()
     elseif self._activeSubTab == "HISTORY" then
         self:applyHistoryFilters()
-    elseif self._activeSubTab == "GROUP_QUESTS" then
-        self:renderGroupQuestsKpis()
-        self:applyGroupQuestsFilters()
     else
         self:applyFilters()
     end
@@ -2289,19 +2247,12 @@ function RewardView:updateLocale(skipRender)
 
     self:updateSubTabButtonsVisual()
     self:updatePermissionVisual()
-    self:updateGroupQuestsFilterVisuals()
-    if self._gqSearchPlaceholder then self._gqSearchPlaceholder:SetText(curL["REWARDS_GQ_SEARCH_PH"] or "Buscar por membro ou quest...") end
-    if self._gqRefreshBtn then self._gqRefreshBtn:SetText(curL["BTN_REFRESH"] or "Atualizar") end
-    if self._gqFooterRight then self._gqFooterRight:SetText(curL["REWARDS_GQ_FOOTER_NOTE"] or "Contabiliza quests finalizadas em grupo com membros da guilda (e colegas com o addon que ajudaram) • Sincronizado P2P.") end
 
     if not skipRender then
         if self._activeSubTab == "DASHBOARD" then
             self:applyDashboardFilters()
         elseif self._activeSubTab == "HISTORY" then
             self:applyHistoryFilters()
-        elseif self._activeSubTab == "GROUP_QUESTS" then
-            self:renderGroupQuestsKpis()
-            self:applyGroupQuestsFilters()
         else
             self:applyFilters()
         end
@@ -2324,9 +2275,6 @@ function RewardView:show()
         self:applyDashboardFilters()
     elseif self._activeSubTab == "HISTORY" then
         self:applyHistoryFilters()
-    elseif self._activeSubTab == "GROUP_QUESTS" then
-        self:renderGroupQuestsKpis()
-        self:applyGroupQuestsFilters()
     else
         self:applyFilters()
     end
@@ -2336,544 +2284,6 @@ end
 function RewardView:hide()
     if self._frame then
         self._frame:Hide()
-    end
-end
-
--- =========================================================================
--- SUB-ABA: QUESTS EM GRUPO DA GUILDA
--- =========================================================================
-
-local GQ_VISIBLE_ROWS = 12
-local GQ_ROW_HEIGHT = 28
-
-local function createGqKpiCard(parent, xOffset, width, r, g, b)
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
-    local card = CreateFrame("Frame", nil, parent, template)
-    card:SetSize(width, 62)
-    card:SetPoint("TOPLEFT", parent, "TOPLEFT", xOffset, 0)
-    if card.SetBackdrop then
-        card:SetBackdrop(SUB_CONTAINER_BACKDROP)
-        card:SetBackdropColor(0.04, 0.025, 0.012, 0.92)
-        card:SetBackdropBorderColor(r * 0.85, g * 0.85, b * 0.85, 0.90)
-    end
-    local bar = card:CreateTexture(nil, "ARTWORK")
-    bar:SetPoint("TOPLEFT", card, "TOPLEFT", 3, -3)
-    bar:SetPoint("TOPRIGHT", card, "TOPRIGHT", -3, -3)
-    bar:SetHeight(3)
-    bar:SetColorTexture(r, g, b, 0.90)
-
-    local lbl = card:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    lbl:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -10)
-    lbl:SetPoint("TOPRIGHT", card, "TOPRIGHT", -10, -10)
-    lbl:SetJustifyH("LEFT")
-    card.label = lbl
-
-    local val = card:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    val:SetPoint("LEFT", card, "LEFT", 10, -2)
-    val:SetPoint("RIGHT", card, "RIGHT", -10, -2)
-    val:SetJustifyH("LEFT")
-    card.value = val
-
-    local sub = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    sub:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 10, 6)
-    sub:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -10, 6)
-    sub:SetJustifyH("LEFT")
-    sub:SetWordWrap(false)
-    card.sub = sub
-
-    return card
-end
-
-local function styleGqPill(btn, label, active)
-    if not btn then return end
-    if btn.text then
-        btn.text:SetText((active and "|cffffd200" or "|cffaaaaaa") .. (label or "") .. "|r")
-    end
-    if btn.SetBackdropBorderColor then
-        if active then
-            btn:SetBackdropBorderColor(PALETTE.FOCUS_BORDER[1], PALETTE.FOCUS_BORDER[2], PALETTE.FOCUS_BORDER[3], 1.0)
-            btn:SetBackdropColor(0.20, 0.13, 0.04, 0.95)
-        else
-            btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.75)
-            btn:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], 0.80)
-        end
-    end
-end
-
-function RewardView:createGroupQuestsUI(parent)
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
-    local container = CreateFrame("Frame", nil, parent)
-    container:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, -90)
-    container:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -16, 12)
-    container:Hide()
-    self._groupQuestsContainer = container
-
-    -- 1. 4 KPI Cards
-    local kpiBar = CreateFrame("Frame", nil, container)
-    kpiBar:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
-    kpiBar:SetPoint("TOPRIGHT", container, "TOPRIGHT", 0, 0)
-    kpiBar:SetHeight(62)
-
-    self._gqKpiQuestsCard = createGqKpiCard(kpiBar, 0, 278, 0.95, 0.72, 0.22)
-    self._gqKpiCreditsCard = createGqKpiCard(kpiBar, 290, 278, 0.18, 0.80, 0.44)
-    self._gqKpiPlayersCard = createGqKpiCard(kpiBar, 580, 278, 0.25, 0.72, 0.95)
-    self._gqKpiTopCard = createGqKpiCard(kpiBar, 870, 278, 0.85, 0.55, 0.95)
-
-    -- 2. Barra de filtros (período + busca + atualizar)
-    local filterBar = CreateFrame("Frame", nil, container)
-    filterBar:SetPoint("TOPLEFT", kpiBar, "BOTTOMLEFT", 0, -6)
-    filterBar:SetPoint("TOPRIGHT", kpiBar, "BOTTOMRIGHT", 0, -6)
-    filterBar:SetHeight(26)
-
-    local function createPill(anchor, relPoint, xOff, w, days)
-        local btn = CreateFrame("Button", nil, filterBar, template)
-        btn:SetSize(w, 24)
-        btn:SetPoint("LEFT", anchor, relPoint, xOff, 0)
-        if btn.SetBackdrop then btn:SetBackdrop(SUB_CONTAINER_BACKDROP) end
-        btn.text = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        btn.text:SetPoint("CENTER", btn, "CENTER", 0, 0)
-        btn:SetScript("OnClick", function()
-            if self._gqPeriodDays == days then return end
-            self._gqPeriodDays = days
-            self._gqOffset = 0
-            self:updateGroupQuestsFilterVisuals()
-            if self._onRefreshCallback then
-                self._onRefreshCallback()
-            end
-        end)
-        return btn
-    end
-
-    self._gqPeriodBtnAll = createPill(filterBar, "LEFT", 0, 114, 0)
-    self._gqPeriodBtn30 = createPill(self._gqPeriodBtnAll, "RIGHT", 6, 120, 30)
-    self._gqPeriodBtn7 = createPill(self._gqPeriodBtn30, "RIGHT", 6, 114, 7)
-
-    local refreshBtn = CreateFrame("Button", nil, filterBar, "UIPanelButtonTemplate")
-    refreshBtn:SetSize(96, 24)
-    refreshBtn:SetPoint("RIGHT", filterBar, "RIGHT", 0, 0)
-    refreshBtn:SetScript("OnClick", function()
-        if self._onRefreshCallback then
-            self._onRefreshCallback()
-        end
-    end)
-    self._gqRefreshBtn = refreshBtn
-
-    local searchEB = CreateFrame("EditBox", nil, filterBar, template)
-    searchEB:SetSize(250, 24)
-    searchEB:SetPoint("RIGHT", refreshBtn, "LEFT", -8, 0)
-    styleEditBox(searchEB)
-    local searchPh = searchEB:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    searchPh:SetPoint("LEFT", searchEB, "LEFT", 8, 0)
-    self._gqSearchPlaceholder = searchPh
-
-    searchEB:SetScript("OnTextChanged", function(eb)
-        local txt = eb:GetText() or ""
-        if txt == "" then searchPh:Show() else searchPh:Hide() end
-        self._gqSearchText = txt:lower():match("^%s*(.-)%s*$") or ""
-        self._gqOffset = 0
-        self._gqSearchToken = (self._gqSearchToken or 0) + 1
-        local tok = self._gqSearchToken
-        if C_Timer and C_Timer.After then
-            C_Timer.After(0.15, function()
-                if self._gqSearchToken == tok and self:isShown() and self._activeSubTab == "GROUP_QUESTS" then
-                    self:applyGroupQuestsFilters()
-                end
-            end)
-        else
-            self:applyGroupQuestsFilters()
-        end
-    end)
-    self._gqSearchEB = searchEB
-
-    -- 3. Tabela principal
-    local tableBox = CreateFrame("Frame", nil, container, template)
-    tableBox:SetPoint("TOPLEFT", filterBar, "BOTTOMLEFT", 0, -6)
-    tableBox:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 22)
-    if tableBox.SetBackdrop then
-        tableBox:SetBackdrop(CONTAINER_BACKDROP)
-        tableBox:SetBackdropColor(PALETTE.INSET_BG[1], PALETTE.INSET_BG[2], PALETTE.INSET_BG[3], PALETTE.INSET_BG[4])
-        tableBox:SetBackdropBorderColor(PALETTE.INSET_BORDER[1], PALETTE.INSET_BORDER[2], PALETTE.INSET_BORDER[3], PALETTE.INSET_BORDER[4])
-    end
-
-    local colHdr = CreateFrame("Frame", nil, tableBox)
-    colHdr:SetPoint("TOPLEFT", tableBox, "TOPLEFT", 8, -8)
-    colHdr:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -28, -8)
-    colHdr:SetHeight(24)
-    local colHdrBg = colHdr:CreateTexture(nil, "BACKGROUND")
-    colHdrBg:SetAllPoints(colHdr)
-    colHdrBg:SetColorTexture(0.14, 0.09, 0.03, 0.92)
-
-    local function createSortableHdr(x, width, align, sortField)
-        local btn = CreateFrame("Button", nil, colHdr)
-        btn:SetPoint("TOPLEFT", colHdr, "TOPLEFT", x, 0)
-        btn:SetSize(width, 24)
-        local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        txt:SetPoint("LEFT", btn, "LEFT", 4, 0)
-        txt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-        txt:SetJustifyH(align or "LEFT")
-        btn.text = txt
-        btn.sortField = sortField
-        btn:SetScript("OnClick", function(b)
-            if not b.sortField then return end
-            if self._gqSortField == b.sortField then
-                self._gqSortAsc = not self._gqSortAsc
-            else
-                self._gqSortField = b.sortField
-                self._gqSortAsc = (b.sortField == "name")
-            end
-            self._gqOffset = 0
-            self:applyGroupQuestsFilters()
-        end)
-        return btn
-    end
-
-    self._gqHdrPos = createSortableHdr(4, 40, "CENTER", nil)
-    self._gqHdrMember = createSortableHdr(48, 220, "LEFT", "name")
-    self._gqHdrTurnedIn = createSortableHdr(274, 90, "CENTER", "turnedInCount")
-    self._gqHdrHelped = createSortableHdr(368, 90, "CENTER", "helpedCount")
-    self._gqHdrTotal = createSortableHdr(464, 240, "LEFT", "totalQuests")
-    self._gqHdrLastQuest = createSortableHdr(712, 265, "LEFT", nil)
-    self._gqHdrLastDate = createSortableHdr(982, 120, "CENTER", "lastQuestAt")
-
-    -- ScrollBar vertical (OnValueChanged ANTES de SetMinMaxValues/SetValue!)
-    tableBox.SetVerticalScroll = tableBox.SetVerticalScroll or function() end
-    local scrollBar = CreateFrame("Slider", "GM_RewardGroupQuestsScrollBar", tableBox, "UIPanelScrollBarTemplate")
-    scrollBar:SetPoint("TOPRIGHT", tableBox, "TOPRIGHT", -6, -48)
-    scrollBar:SetPoint("BOTTOMRIGHT", tableBox, "BOTTOMRIGHT", -6, 22)
-    scrollBar:SetScript("OnValueChanged", function(_, val)
-        local newOff = math.floor((val or 0) + 0.5)
-        if newOff ~= self._gqOffset then
-            self._gqOffset = newOff
-            self:renderGroupQuestsRows()
-        end
-    end)
-    scrollBar:SetMinMaxValues(0, 0)
-    scrollBar:SetValueStep(1)
-    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
-    scrollBar:SetValue(0)
-
-    local upBtn = _G["GM_RewardGroupQuestsScrollBarScrollUpButton"]
-    if upBtn then upBtn:SetScript("OnClick", function() scrollBar:SetValue(math.max(0, self._gqOffset - 1)) end) end
-    local downBtn = _G["GM_RewardGroupQuestsScrollBarScrollDownButton"]
-    if downBtn then
-        downBtn:SetScript("OnClick", function()
-            local _, maxV = scrollBar:GetMinMaxValues()
-            scrollBar:SetValue(math.min(maxV or 0, self._gqOffset + 1))
-        end)
-    end
-    self._gqScrollBar = scrollBar
-
-    tableBox:EnableMouseWheel(true)
-    tableBox:SetScript("OnMouseWheel", function(_, delta)
-        local _, maxV = scrollBar:GetMinMaxValues()
-        scrollBar:SetValue(math.max(0, math.min(maxV or 0, self._gqOffset - (delta * 3))))
-    end)
-
-    -- Pool fixo de 12 linhas (zero frame leak)
-    self._gqRows = {}
-    for i = 1, GQ_VISIBLE_ROWS do
-        local row = CreateFrame("Button", nil, tableBox)
-        row:SetPoint("TOPLEFT", colHdr, "BOTTOMLEFT", 0, -4 - ((i - 1) * GQ_ROW_HEIGHT))
-        row:SetPoint("TOPRIGHT", colHdr, "BOTTOMRIGHT", 0, -4 - ((i - 1) * GQ_ROW_HEIGHT))
-        row:SetHeight(GQ_ROW_HEIGHT)
-
-        local bg = row:CreateTexture(nil, "BACKGROUND")
-        bg:SetAllPoints(row)
-        local bc = (i % 2 == 0) and PALETTE.ROW_EVEN or PALETTE.ROW_ODD
-        bg:SetColorTexture(bc[1], bc[2], bc[3], bc[4])
-
-        local hl = row:CreateTexture(nil, "HIGHLIGHT")
-        hl:SetAllPoints(row)
-        hl:SetColorTexture(1.0, 0.78, 0.25, 0.14)
-
-        local posTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        posTxt:SetPoint("LEFT", row, "LEFT", 4, 0)
-        posTxt:SetWidth(40)
-        posTxt:SetJustifyH("CENTER")
-        row.posTxt = posTxt
-
-        local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        nameTxt:SetPoint("LEFT", row, "LEFT", 48, 0)
-        nameTxt:SetWidth(220)
-        nameTxt:SetJustifyH("LEFT")
-        nameTxt:SetWordWrap(false)
-        row.nameTxt = nameTxt
-
-        local turnTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        turnTxt:SetPoint("LEFT", row, "LEFT", 274, 0)
-        turnTxt:SetWidth(90)
-        turnTxt:SetJustifyH("CENTER")
-        row.turnTxt = turnTxt
-
-        local helpTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        helpTxt:SetPoint("LEFT", row, "LEFT", 368, 0)
-        helpTxt:SetWidth(90)
-        helpTxt:SetJustifyH("CENTER")
-        row.helpTxt = helpTxt
-
-        local barBg = row:CreateTexture(nil, "ARTWORK")
-        barBg:SetPoint("LEFT", row, "LEFT", 468, 0)
-        barBg:SetSize(165, 13)
-        barBg:SetColorTexture(0.08, 0.06, 0.03, 0.88)
-        row.barBg = barBg
-
-        local barFill = row:CreateTexture(nil, "OVERLAY")
-        barFill:SetPoint("LEFT", barBg, "LEFT", 0, 0)
-        barFill:SetSize(1, 13)
-        barFill:SetColorTexture(0.20, 0.78, 0.50, 0.85)
-        row.barFill = barFill
-
-        local totalTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        totalTxt:SetPoint("LEFT", barBg, "RIGHT", 8, 0)
-        totalTxt:SetWidth(60)
-        totalTxt:SetJustifyH("LEFT")
-        row.totalTxt = totalTxt
-
-        local lastQTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        lastQTxt:SetPoint("LEFT", row, "LEFT", 712, 0)
-        lastQTxt:SetWidth(265)
-        lastQTxt:SetJustifyH("LEFT")
-        lastQTxt:SetWordWrap(false)
-        row.lastQTxt = lastQTxt
-
-        local lastDateTxt = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        lastDateTxt:SetPoint("LEFT", row, "LEFT", 982, 0)
-        lastDateTxt:SetWidth(120)
-        lastDateTxt:SetJustifyH("CENTER")
-        row.lastDateTxt = lastDateTxt
-
-        row:SetScript("OnEnter", function(r)
-            local d = r.rowData
-            if not d or not GameTooltip then return end
-            local curL = getCurL()
-            GameTooltip:SetOwner(r, "ANCHOR_RIGHT")
-            GameTooltip:ClearLines()
-            GameTooltip:AddLine(colorizeMemberName(d.name, d.class), 1, 1, 1)
-            if d.rankName and d.rankName ~= "" then
-                GameTooltip:AddLine(d.rankName, 0.72, 0.72, 0.72)
-            end
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddDoubleLine(curL["REWARDS_GQ_TT_TOTAL"] or "Total de quests em grupo:", tostring(d.totalQuests or 0), 0.85, 0.85, 0.85, 1.0, 0.82, 0.15)
-            GameTooltip:AddDoubleLine(curL["REWARDS_GQ_TT_TURNEDIN"] or "Entregues por este jogador:", tostring(d.turnedInCount or 0), 0.85, 0.85, 0.85, 0.25, 0.85, 0.55)
-            GameTooltip:AddDoubleLine(curL["REWARDS_GQ_TT_HELPED"] or "Ajudou colegas da guilda:", tostring(d.helpedCount or 0), 0.85, 0.85, 0.85, 0.30, 0.80, 1.0)
-
-            if d.recentQuests and #d.recentQuests > 0 then
-                GameTooltip:AddLine(" ")
-                GameTooltip:AddLine(curL["REWARDS_GQ_TT_RECENT"] or "Últimas quests em grupo:", 1.0, 0.82, 0.0)
-                local maxR = math.min(#d.recentQuests, 6)
-                for idx = 1, maxR do
-                    local rq = d.recentQuests[idx]
-                    local left = string.format("%s — %s", (rq.date ~= "" and rq.date or "?"), rq.title or "?")
-                    local right = rq.isHelper
-                        and string.format(curL["REWARDS_GQ_TT_HELPED_WHO_FMT"] or "Ajudou %s", rq.completedBy or "?")
-                        or (curL["REWARDS_GQ_TT_TURNED_LABEL"] or "Entregou")
-                    GameTooltip:AddDoubleLine(left, right, 0.85, 0.90, 0.85, rq.isHelper and 0.35 or 0.75, rq.isHelper and 0.82 or 0.90, rq.isHelper and 1.0 or 0.75)
-                end
-            end
-
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddLine(curL["REWARDS_DASH_CLICK_HINT"] or "Clique para abrir a aba de Recompensas deste membro.", 0.55, 0.78, 1.0)
-            GameTooltip:Show()
-        end)
-        row:SetScript("OnLeave", function()
-            if GameTooltip then GameTooltip:Hide() end
-        end)
-        row:SetScript("OnClick", function(r)
-            local d = r.rowData
-            if d and self._onMemberClickCallback then
-                self._onMemberClickCallback(d.member or d.name)
-            end
-        end)
-
-        row:Hide()
-        self._gqRows[i] = row
-    end
-
-    local emptyTxt = tableBox:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-    emptyTxt:SetPoint("CENTER", tableBox, "CENTER", 0, -10)
-    emptyTxt:Hide()
-    self._gqEmptyText = emptyTxt
-
-    local footerLeft = container:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    footerLeft:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", 4, 2)
-    self._gqFooterLeft = footerLeft
-
-    local footerRight = container:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    footerRight:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", -4, 2)
-    self._gqFooterRight = footerRight
-end
-
-function RewardView:updateGroupQuestsFilterVisuals()
-    local curL = getCurL()
-    styleGqPill(self._gqPeriodBtnAll, curL["ACTIVITY_PERIOD_ALL"] or "Todo o período", self._gqPeriodDays == 0)
-    styleGqPill(self._gqPeriodBtn30, curL["ACTIVITY_PERIOD_30D"] or "Últimos 30 dias", self._gqPeriodDays == 30)
-    styleGqPill(self._gqPeriodBtn7, curL["ACTIVITY_PERIOD_7D"] or "Últimos 7 dias", self._gqPeriodDays == 7)
-end
-
-function RewardView:renderGroupQuestsKpis()
-    local d = self._gqData or {}
-    local curL = getCurL()
-
-    if self._gqKpiQuestsCard then
-        self._gqKpiQuestsCard.label:SetText(curL["REWARDS_GQ_KPI_QUESTS"] or "QUESTS EM GRUPO")
-        self._gqKpiQuestsCard.value:SetText("|cffffd200" .. tostring(d.totalGroupQuests or 0) .. "|r")
-        self._gqKpiQuestsCard.sub:SetText("|cff999999" .. (curL["REWARDS_GQ_KPI_QUESTS_SUB"] or "entregas em grupo com a guilda") .. "|r")
-    end
-
-    if self._gqKpiCreditsCard then
-        self._gqKpiCreditsCard.label:SetText(curL["REWARDS_GQ_KPI_CREDITS"] or "TOTAL CONTABILIZADO")
-        self._gqKpiCreditsCard.value:SetText("|cff2ecc71" .. tostring(d.totalCredits or 0) .. "|r")
-        self._gqKpiCreditsCard.sub:SetText("|cff999999" .. (curL["REWARDS_GQ_KPI_CREDITS_SUB"] or "entregas + ajudas de membros com addon") .. "|r")
-    end
-
-    if self._gqKpiPlayersCard then
-        self._gqKpiPlayersCard.label:SetText(curL["REWARDS_GQ_KPI_PLAYERS"] or "MEMBROS PARTICIPANTES")
-        self._gqKpiPlayersCard.value:SetText("|cff33ccff" .. tostring(d.activePlayersCount or 0) .. "|r")
-        self._gqKpiPlayersCard.sub:SetText("|cff999999" .. (curL["REWARDS_GQ_KPI_PLAYERS_SUB"] or "jogadores com 1+ quest em grupo") .. "|r")
-    end
-
-    if self._gqKpiTopCard then
-        self._gqKpiTopCard.label:SetText(curL["REWARDS_GQ_KPI_TOP"] or "LÍDER EM QUESTS")
-        if d.topPlayer then
-            self._gqKpiTopCard.value:SetText(colorizeMemberName(d.topPlayer.name, d.topPlayer.class))
-            local fmt = curL["REWARDS_GQ_KPI_TOP_SUB_FMT"] or "%d quest(s) (%d ajudas)"
-            self._gqKpiTopCard.sub:SetText("|cffcccccc" .. string.format(fmt, d.topPlayer.totalQuests or 0, d.topPlayer.helpedCount or 0) .. "|r")
-        else
-            self._gqKpiTopCard.value:SetText("|cff666666-|r")
-            self._gqKpiTopCard.sub:SetText("|cff888888" .. (curL["REWARDS_GQ_KPI_NONE"] or "Nenhuma quest registrada ainda") .. "|r")
-        end
-    end
-end
-
-function RewardView:applyGroupQuestsFilters()
-    local rows = (self._gqData and self._gqData.rows) or {}
-    local filtered = {}
-    local q = self._gqSearchText or ""
-
-    for i = 1, #rows do
-        local r = rows[i]
-        local ok = true
-        if q ~= "" then
-            local nm = r.nameLower and r.nameLower:find(q, 1, true)
-            local lq = r.lastQuestTitle and r.lastQuestTitle:lower():find(q, 1, true)
-            ok = (nm ~= nil) or (lq ~= nil)
-        end
-        if ok then
-            filtered[#filtered + 1] = r
-        end
-    end
-
-    local field = self._gqSortField or "totalQuests"
-    local asc = self._gqSortAsc == true
-    table.sort(filtered, function(a, b)
-        if field == "name" then
-            if a.nameLower ~= b.nameLower then return asc and (a.nameLower < b.nameLower) or (a.nameLower > b.nameLower) end
-        elseif field == "turnedInCount" then
-            if (a.turnedInCount or 0) ~= (b.turnedInCount or 0) then
-                return asc and ((a.turnedInCount or 0) < (b.turnedInCount or 0)) or ((a.turnedInCount or 0) > (b.turnedInCount or 0))
-            end
-        elseif field == "helpedCount" then
-            if (a.helpedCount or 0) ~= (b.helpedCount or 0) then
-                return asc and ((a.helpedCount or 0) < (b.helpedCount or 0)) or ((a.helpedCount or 0) > (b.helpedCount or 0))
-            end
-        elseif field == "lastQuestAt" then
-            if (a.lastQuestAt or 0) ~= (b.lastQuestAt or 0) then
-                return asc and ((a.lastQuestAt or 0) < (b.lastQuestAt or 0)) or ((a.lastQuestAt or 0) > (b.lastQuestAt or 0))
-            end
-        else
-            if (a.totalQuests or 0) ~= (b.totalQuests or 0) then
-                return asc and ((a.totalQuests or 0) < (b.totalQuests or 0)) or ((a.totalQuests or 0) > (b.totalQuests or 0))
-            end
-        end
-        if (a.totalQuests or 0) ~= (b.totalQuests or 0) then return (a.totalQuests or 0) > (b.totalQuests or 0) end
-        return a.nameLower < b.nameLower
-    end)
-
-    self._gqFilteredRows = filtered
-    local maxOff = math.max(0, #filtered - GQ_VISIBLE_ROWS)
-    if self._gqOffset > maxOff then self._gqOffset = maxOff end
-    if self._gqScrollBar then
-        self._gqScrollBar:SetMinMaxValues(0, maxOff)
-        self._gqScrollBar:SetValue(self._gqOffset)
-    end
-
-    local curL = getCurL()
-    local function suf(f)
-        if self._gqSortField ~= f then return "" end
-        return self._gqSortAsc and " ▲" or " ▼"
-    end
-    if self._gqHdrPos then self._gqHdrPos.text:SetText("#") end
-    if self._gqHdrMember then self._gqHdrMember.text:SetText((curL["REWARDS_DASH_COL_MEMBER"] or "MEMBRO") .. suf("name")) end
-    if self._gqHdrTurnedIn then self._gqHdrTurnedIn.text:SetText((curL["REWARDS_GQ_COL_TURNEDIN"] or "ENTREGUES") .. suf("turnedInCount")) end
-    if self._gqHdrHelped then self._gqHdrHelped.text:SetText((curL["REWARDS_GQ_COL_HELPED"] or "AJUDAS") .. suf("helpedCount")) end
-    if self._gqHdrTotal then self._gqHdrTotal.text:SetText("|cffffd200" .. (curL["REWARDS_GQ_COL_TOTAL"] or "TOTAL QUESTS") .. suf("totalQuests") .. "|r") end
-    if self._gqHdrLastQuest then self._gqHdrLastQuest.text:SetText(curL["REWARDS_GQ_COL_LAST_QUEST"] or "ÚLTIMA QUEST") end
-    if self._gqHdrLastDate then self._gqHdrLastDate.text:SetText((curL["REWARDS_GQ_COL_DATE"] or "DATA") .. suf("lastQuestAt")) end
-
-    if self._gqFooterLeft then
-        local fmt = curL["REWARDS_GQ_FOOTER_FMT"] or "Exibindo %d de %d membro(s) com quests em grupo"
-        self._gqFooterLeft:SetText("|cffcccccc" .. string.format(fmt, #filtered, #rows) .. "|r")
-    end
-
-    self:renderGroupQuestsRows()
-end
-
-function RewardView:renderGroupQuestsRows()
-    local curL = getCurL()
-    local filtered = self._gqFilteredRows or {}
-    local maxQ = (self._gqData and self._gqData.maxQuests) or 0
-    if maxQ < 1 then maxQ = 1 end
-
-    if #filtered == 0 then
-        if self._gqEmptyText then
-            self._gqEmptyText:SetText(curL["REWARDS_GQ_EMPTY"] or "Nenhuma quest em grupo da guilda contabilizada neste período.")
-            self._gqEmptyText:Show()
-        end
-    else
-        if self._gqEmptyText then self._gqEmptyText:Hide() end
-    end
-
-    for i = 1, GQ_VISIBLE_ROWS do
-        local row = self._gqRows[i]
-        local d = filtered[self._gqOffset + i]
-        if d then
-            row.rowData = d
-            local rankPos = d.rankPosition or (self._gqOffset + i)
-            if rankPos == 1 then
-                row.posTxt:SetText("|cffffd7001º|r")
-            elseif rankPos == 2 then
-                row.posTxt:SetText("|cffd9d9d92º|r")
-            elseif rankPos == 3 then
-                row.posTxt:SetText("|cffcd7f323º|r")
-            else
-                row.posTxt:SetText("|cff999999" .. tostring(rankPos) .. "º|r")
-            end
-
-            local dot = d.isOnline and "|cff2ecc71●|r " or "|cff555555●|r "
-            row.nameTxt:SetText(dot .. colorizeMemberName(d.name, d.class))
-            row.turnTxt:SetText("|cff2ecc71" .. tostring(d.turnedInCount or 0) .. "|r")
-            row.helpTxt:SetText("|cff33ccff" .. tostring(d.helpedCount or 0) .. "|r")
-
-            local ratio = math.min(1, math.max(0.04, (d.totalQuests or 0) / maxQ))
-            row.barFill:SetWidth(math.max(4, math.floor(165 * ratio)))
-            if rankPos == 1 then
-                row.barFill:SetColorTexture(0.95, 0.72, 0.18, 0.90)
-            elseif rankPos == 2 then
-                row.barFill:SetColorTexture(0.30, 0.75, 0.95, 0.85)
-            elseif rankPos == 3 then
-                row.barFill:SetColorTexture(0.85, 0.50, 0.22, 0.85)
-            else
-                row.barFill:SetColorTexture(0.20, 0.78, 0.50, 0.80)
-            end
-
-            row.totalTxt:SetText("|cffffd200" .. tostring(d.totalQuests or 0) .. "|r")
-            row.lastQTxt:SetText((d.lastQuestTitle and d.lastQuestTitle ~= "") and ("|cffcccccc" .. d.lastQuestTitle .. "|r") or "|cff555555-|r")
-            row.lastDateTxt:SetText((d.lastQuestDate and d.lastQuestDate ~= "") and ("|cffaaaaaa" .. d.lastQuestDate .. "|r") or "|cff555555-|r")
-            row:Show()
-        else
-            row.rowData = nil
-            row:Hide()
-        end
     end
 end
 

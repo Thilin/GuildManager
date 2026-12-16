@@ -49,6 +49,106 @@ end
 
 --- Dados do Changelog por versão do addon (com suporte multilíngue ptBR e enUS).
 local CHANGELOG_DATA = {
+    ["1.4.0"] = {
+        ptBR = {
+            title = "Guild Manager Forever v1.4.0",
+            date = "16/12/2026",
+            dateFmt = "Data da atualização: %s",
+            sections = {
+                {
+                    category = "DASHBOARD DE ATIVIDADES DA GUILDA (OFICIAIS & LÍDER)",
+                    color = "|cffff9900",
+                    items = {
+                        "Nova tela de Atividades exclusiva para Oficiais e Líder, reunindo métricas de participação da guilda em abas dedicadas.",
+                        "Recrutamento: Ranking ordenado dos membros ativos que mais recrutaram (exibindo apenas quem possui recrutamentos), com filtros por período (Todo o período, 30 dias e 7 dias), taxa de retenção e busca.",
+                        "Uso do Addon: Registra todos os membros que utilizam o addon e verifica automaticamente quando logam; se um membro registrado entrar sem o addon, ele é marcado como DESATIVADO exibindo o último dia em que esteve ativo (com opção de verificação manual).",
+                        "Masmorras em Grupo da Guilda: Identifica automaticamente grupos com 3 ou mais membros da guilda ao entrar em uma masmorra (com aviso visual e no chat), contabiliza a morte do último chefe em todas as masmorras clássicas e exclusivas do WoW Forever para todos os membros presentes, gera ranking e sincroniza entre a guilda.",
+                    }
+                },
+                {
+                    category = "BANCO DA GUILDA (SNAPSHOT & HISTÓRICOS)",
+                    color = "|cffffd200",
+                    items = {
+                        "Nova aba Banco da Guilda disponível para todos os membros que usam o addon.",
+                        "Ao fechar a janela do Banco da Guilda, o addon gera automaticamente uma foto fiel de todos os itens por slot, saldo atual, histórico de itens por aba e histórico de movimentações de dinheiro, sincronizando tudo automaticamente com a guilda.",
+                    }
+                },
+                {
+                    category = "QUESTS EM GRUPO DA GUILDA (REWARDS)",
+                    color = "|cff33ccff",
+                    items = {
+                        "Nova aba Quests em Grupo em Rewards para acompanhar a colaboração em quests da guilda.",
+                    }
+                },
+                {
+                    category = "NOVAS CONFIGURAÇÕES",
+                    color = "|cffb266ff",
+                    items = {
+                        "Adicionadas duas novas opções nas Configurações (desativadas por padrão): exibir no Calendário apenas membros que possuem o addon e exibir em Rewards apenas membros que possuem o addon.",
+                    }
+                },
+                {
+                    category = "DESEMPENHO & OTIMIZAÇÕES DE FPS",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Eliminadas varreduras repetitivas do roster da guilda durante mensagens do addon para personagens sem sobrenome e otimizado o carregamento inicial da lista de membros em guildas grandes, reduzindo travamentos no login e /reload.",
+                        "Otimizado o Mapa-Múndi / GPS com cache de zonas por mapa, remoção de atualizações duplicadas ao trocar de mapa, debounce e pausa automática durante combate.",
+                    }
+                }
+            },
+            disclaimerTitle = "AVISO",
+            disclaimer = "Obrigado por reportar bugs e ajudar a melhorar o Guild Manager Forever!\n\nQualquer bug report ou sugestão, você pode me encontrar no Discord: |cffffd200thillin_|r",
+        },
+        enUS = {
+            title = "Guild Manager Forever v1.4.0",
+            date = "16/12/2026",
+            dateFmt = "Update date: %s",
+            sections = {
+                {
+                    category = "GUILD ACTIVITY DASHBOARD (OFFICERS & LEADER)",
+                    color = "|cffff9900",
+                    items = {
+                        "New Guild Activity screen exclusively for Officers and the Guild Leader, bringing guild participation metrics together in dedicated tabs.",
+                        "Recruitment: Ranked list of active members with the most recruitments (showing only members who have recruited), with period filters (All Time, 30 Days, 7 Days), retention stats, and search.",
+                        "Addon Usage: Tracks all members detected using the addon and automatically checks them on login; if a registered member logs in without the addon, they are flagged as DISABLED with the last active date (plus a manual online check button).",
+                        "Guild Group Dungeons: Automatically detects guild groups (3+ guild members) upon entering a dungeon (with on-screen banner and chat alert), tracks final boss kills across all Classic and WoW Forever dungeons for every guild member present, builds a leaderboard, and syncs across the guild.",
+                    }
+                },
+                {
+                    category = "GUILD BANK (SNAPSHOT & HISTORIES)",
+                    color = "|cffffd200",
+                    items = {
+                        "New Guild Bank tab available to all members using the addon.",
+                        "Automatically captures an exact snapshot of all bank items by slot, gold balance, per-tab item history, and money history when closing the Guild Bank, syncing the snapshot automatically to the entire guild.",
+                    }
+                },
+                {
+                    category = "GUILD GROUP QUESTS (REWARDS)",
+                    color = "|cff33ccff",
+                    items = {
+                        "New Group Quests tab in Rewards to track cooperative guild questing.",
+                    }
+                },
+                {
+                    category = "NEW SETTINGS",
+                    color = "|cffb266ff",
+                    items = {
+                        "Added two optional settings (disabled by default): show only addon users in the Calendar and show only addon users in Rewards.",
+                    }
+                },
+                {
+                    category = "PERFORMANCE & FPS OPTIMIZATIONS",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Eliminated repetitive guild roster scans during addon network messages for single-name characters and optimized the initial guild roster scan for large guilds, reducing login and /reload stutters.",
+                        "Optimized World Map / GPS with per-map zone caching, removal of duplicate map-change hooks, debouncing, and automatic combat pause.",
+                    }
+                }
+            },
+            disclaimerTitle = "NOTE",
+            disclaimer = "Thank you for reporting bugs and helping improve Guild Manager Forever!\n\nFor bug reports or suggestions, find me on Discord: |cffffd200thillin_|r",
+        }
+    },
     ["1.3.2"] = {
         ptBR = {
             title = "Guild Manager Forever v1.3.2",
@@ -529,9 +629,9 @@ local function getAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" or ver:find("@") then
-        ver = "1.3.2"
+        ver = "1.4.0"
     end
-    return ver:match("^%s*(.-)%s*$") or "1.3.2"
+    return ver:match("^%s*(.-)%s*$") or "1.4.0"
 end
 
 --- Construtor da View do Changelog.
@@ -726,9 +826,9 @@ end
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
-    local targetVersion = version or self._version or "1.3.2"
+    local targetVersion = version or self._version or "1.4.0"
     local locale = getCurrentLocale()
-    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
+    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.4.0"] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
 
     -- Remove widgets antigos do scrollChild

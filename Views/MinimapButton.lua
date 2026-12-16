@@ -25,7 +25,7 @@ local function getLocalAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" then
-        return "1.3.2"
+        return "1.4.0"
     end
     return tostring(ver):gsub("[:~%s]+", ""):gsub("^[vV]", "")
 end
