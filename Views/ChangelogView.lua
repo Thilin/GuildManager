@@ -49,6 +49,40 @@ end
 
 --- Dados do Changelog por versão do addon (com suporte multilíngue ptBR e enUS).
 local CHANGELOG_DATA = {
+    ["1.4.3"] = {
+        ptBR = {
+            title = "Guild Manager Forever v1.4.3",
+            date = "17/12/2026",
+            dateFmt = "Data da atualização: %s",
+            sections = {
+                {
+                    category = "MASMORRA & PERFORMANCE DE COMBATE",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Algumas correções foram aplicadas para minimizar o travamento ao iniciar a luta com um chefe em uma masmorra.",
+                    }
+                }
+            },
+            disclaimerTitle = "AVISO",
+            disclaimer = "Obrigado por reportar bugs e ajudar a melhorar o Guild Manager Forever!\n\nQualquer bug report ou sugestão, você pode me encontrar no Discord: |cffffd200thillin_|r",
+        },
+        enUS = {
+            title = "Guild Manager Forever v1.4.3",
+            date = "17/12/2026",
+            dateFmt = "Update date: %s",
+            sections = {
+                {
+                    category = "DUNGEON & COMBAT PERFORMANCE",
+                    color = "|cff2ecc71",
+                    items = {
+                        "Some fixes were applied to minimize freezing when starting a boss fight in a dungeon.",
+                    }
+                }
+            },
+            disclaimerTitle = "NOTE",
+            disclaimer = "Thank you for reporting bugs and helping improve Guild Manager Forever!\n\nFor bug reports or suggestions, find me on Discord: |cffffd200thillin_|r",
+        }
+    },
     ["1.4.0"] = {
         ptBR = {
             title = "Guild Manager Forever v1.4.0",
@@ -629,9 +663,9 @@ local function getAddonVersion()
         ver = GetAddOnMetadata(addonName or "GuildManagerForever", "Version")
     end
     if not ver or ver == "" or ver:find("@") then
-        ver = "1.4.0"
+        ver = "1.4.3"
     end
-    return ver:match("^%s*(.-)%s*$") or "1.4.0"
+    return ver:match("^%s*(.-)%s*$") or "1.4.3"
 end
 
 --- Construtor da View do Changelog.
@@ -826,9 +860,9 @@ end
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
-    local targetVersion = version or self._version or "1.4.0"
+    local targetVersion = version or self._version or "1.4.3"
     local locale = getCurrentLocale()
-    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.4.0"] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
+    local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.4.3"] or CHANGELOG_DATA["1.4.0"] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
 
     -- Remove widgets antigos do scrollChild
