@@ -105,19 +105,80 @@ function ActivityController:initHooks()
         eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
         eventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
         eventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+        eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
         eventFrame:SetScript("OnEvent", function(_, event)
             if event == "PLAYER_ENTERING_WORLD" then
-                if self._activityService and self._activityService.recordLocalPlayerActive then
+                local inInstance = (IsInInstance and IsInInstance()) or false
+                if inInstance then
+                    self._wasInInstance = true
+                    self._pendingInitialVerifyAfterCombat = true
+                    return
+                end
+                local exitedInstance = (self._wasInInstance == true)
+                self._wasInInstance = false
+                if not exitedInstance and self._activityService and self._activityService.recordLocalPlayerActive then
                     self._activityService:recordLocalPlayerActive()
                 end
                 if not self._initialVerifyScheduled and C_Timer and C_Timer.After then
                     self._initialVerifyScheduled = true
-                    C_Timer.After(24.0, function()
+                    C_Timer.After(35.0, function()
+                        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                            self._pendingInitialVerifyAfterCombat = true
+                            return
+                        end
                         if IsInGuild and IsInGuild() and self._activityService then
                             self._activityService:onGuildRosterUpdate()
                             self._activityService:verifyOnlineRegisteredMembers()
                         end
                     end)
+                elseif self._pendingInitialVerifyAfterCombat or (self._activityService and self._activityService._pendingVerifyAfterCombat) then
+                    self._pendingInitialVerifyAfterCombat = false
+                    if self._activityService then
+                        self._activityService._pendingVerifyAfterCombat = false
+                    end
+                    self._postInstanceActToken = (self._postInstanceActToken or 0) + 1
+                    local tok = self._postInstanceActToken
+                    if C_Timer and C_Timer.After then
+                        -- Folga ampla pós-instância: t = 35s (longe do loading e dos outros serviços)
+                        C_Timer.After(35.0, function()
+                            if self._postInstanceActToken ~= tok then return end
+                            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                                self._pendingInitialVerifyAfterCombat = true
+                                return
+                            end
+                            if IsInGuild and IsInGuild() and self._activityService then
+                                self._activityService:onGuildRosterUpdate()
+                                self._activityService:verifyOnlineRegisteredMembers()
+                            end
+                        end)
+                    end
+                end
+            elseif event == "PLAYER_REGEN_ENABLED" then
+                if IsInInstance and IsInInstance() then
+                    return
+                end
+                local needVerify = self._pendingInitialVerifyAfterCombat
+                    or (self._activityService and self._activityService._pendingVerifyAfterCombat)
+                if needVerify then
+                    self._pendingInitialVerifyAfterCombat = false
+                    if self._activityService then
+                        self._activityService._pendingVerifyAfterCombat = false
+                    end
+                    local runPostCombatVerify = function()
+                        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                            self._pendingInitialVerifyAfterCombat = true
+                            return
+                        end
+                        if IsInGuild and IsInGuild() and self._activityService then
+                            self._activityService:onGuildRosterUpdate()
+                            self._activityService:verifyOnlineRegisteredMembers()
+                        end
+                    end
+                    if C_Timer and C_Timer.After then
+                        C_Timer.After(6.0, runPostCombatVerify)
+                    else
+                        runPostCombatVerify()
+                    end
                 end
             elseif event == "GUILD_ROSTER_UPDATE" then
                 if self._activityService and self._activityService.onGuildRosterUpdate then

@@ -707,9 +707,10 @@ function WorldMapView:getOrCreateNamedPin(name, canvas)
     pin:SetScript("OnClick", function(p, btn)
         if not p.peerData then return end
         if btn == "RightButton" and p.peerData.mapID and WorldMapFrame and WorldMapFrame.SetMapID then
+            if InCombatLockdown and InCombatLockdown() then return end
             local currentMapID = GetCurrentWorldMapID()
             if p.peerData.mapID ~= currentMapID then
-                WorldMapFrame:SetMapID(p.peerData.mapID)
+                pcall(WorldMapFrame.SetMapID, WorldMapFrame, p.peerData.mapID)
                 return
             end
         end
@@ -727,6 +728,7 @@ end
 --- Atualiza a renderização contínua de todos os pinos de jogadores remotos no mapa oficial da Blizzard
 function WorldMapView:updateRealtimePins()
     if not self._pinsEnabled then return end
+    if InCombatLockdown and InCombatLockdown() then return end
     if not WorldMapFrame or not WorldMapFrame:IsShown() then return end
 
     if IsInGuild and not IsInGuild() then
@@ -948,6 +950,7 @@ function WorldMapView:initWorldMapUI()
         self._headerHooksInstalled = true
         if WorldMapFrame.HookScript then
             WorldMapFrame:HookScript("OnShow", function()
+                if InCombatLockdown and InCombatLockdown() then return end
                 if self._panel then
                     self:adjustPanelPosition()
                 end
@@ -1211,6 +1214,7 @@ end
 
 --- Posiciona o painel na posição padrão inicial ao lado do Mapa Mundial.
 function WorldMapView:adjustPanelPosition()
+    if InCombatLockdown and InCombatLockdown() then return end
     local panel = self._panel
     if not panel or not WorldMapFrame then return end
 
@@ -1245,6 +1249,7 @@ end
 
 --- Exibe o painel de membros da guilda na região.
 function WorldMapView:showPanel()
+    if InCombatLockdown and InCombatLockdown() then return end
     self:initWorldMapUI()
     if not self._panel then return end
 

@@ -377,6 +377,9 @@ function GuildBankService:_scheduleBackgroundQueries()
         if not self._isBankOpen or self._queryToken ~= tok or not self._liveSession then
             return
         end
+        if InCombatLockdown and InCombatLockdown() then
+            return
+        end
         local job = queue[idx]
         if not job then
             self._liveSession.activeQueryTab = nil

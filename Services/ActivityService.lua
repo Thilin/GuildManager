@@ -34,11 +34,31 @@ local function cleanCharName(name)
     return clean:match("^%s*(.-)%s*$") or ""
 end
 
+local cachedIsoDayBucket = -1
+local cachedIsoDayStr = ""
+
 local function formatIsoDate(ts)
     local t = tonumber(ts) or getCurrentTimestamp()
     if t > 0 then
-        if date then return date("%Y-%m-%d", t) end
-        if os and os.date then return os.date("%Y-%m-%d", t) end
+        local dayBucket = math.floor(t / 86400)
+        if dayBucket == cachedIsoDayBucket and cachedIsoDayStr ~= "" then
+            return cachedIsoDayStr
+        end
+        local res = ""
+        if date then
+            res = date("%Y-%m-%d", t) or ""
+        elseif os and os.date then
+            res = os.date("%Y-%m-%d", t) or ""
+        end
+        if res ~= "" then
+            -- Só cacheia se for o dia atual aproximado (evita sobrescrever cache ao formatar datas antigas)
+            local nowT = getCurrentTimestamp()
+            if nowT > 0 and math.floor(nowT / 86400) == dayBucket then
+                cachedIsoDayBucket = dayBucket
+                cachedIsoDayStr = res
+            end
+        end
+        return res
     end
     if date then return date("%Y-%m-%d") end
     if os and os.date then return os.date("%Y-%m-%d") end
@@ -101,9 +121,12 @@ function ActivityService:new(db, memberService, logService, guildRosterService, 
     instance._dungeonService = dungeonService
     instance._listeners = {}
     instance._sessionActiveMono = {}
+    instance._lastRecordMono = {}
+    instance._lastRecordVer = {}
     instance._lastOnlineMap = {}
     instance._hasInitialOnlineSnapshot = false
     instance._pendingVerify = {}
+    instance._pendingVerifyAfterCombat = false
     instance._lastPosReqMono = 0
     instance:setDatabase(db)
     if dungeonService and dungeonService.addListener then
@@ -124,6 +147,8 @@ function ActivityService:setDatabase(db)
     self._lastOnlineMap = {}
     self._hasInitialOnlineSnapshot = false
     self._pendingVerify = {}
+    self._lastRecordMono = {}
+    self._lastRecordVer = {}
 end
 
 function ActivityService:addListener(cb)
@@ -240,6 +265,22 @@ function ActivityService:recordAddonActive(memberName, version, classToken, guid
     if not memberName or memberName == "" then return end
     if IsInGuild and not IsInGuild() then return end
 
+    local rawKey = cleanCharName(memberName):lower()
+    if rawKey == "" then return end
+
+    local nowMono = getMonoTime()
+    local cleanVer = (type(version) == "string") and version:gsub("[:~%s]+", ""):gsub("^[vV]", "") or ""
+
+    -- Fast-path O(1): se este mesmo peer já foi registrado como ativo nos últimos 30s com a mesma versão (e sem verificação pendente),
+    -- atualiza apenas o heartbeat em memória e evita lookup/escrita repetida em GM_DB.
+    local lastRec = self._lastRecordMono and self._lastRecordMono[rawKey] or 0
+    if lastRec > 0 and (nowMono - lastRec) < 30.0
+        and not (self._pendingVerify and self._pendingVerify[rawKey])
+        and (cleanVer == "" or (self._lastRecordVer and self._lastRecordVer[rawKey] == cleanVer)) then
+        self._sessionActiveMono[rawKey] = nowMono
+        return
+    end
+
     local canonicalName, lowerKey, memberObj = self:_resolveCanonicalMember(memberName, guid)
     if lowerKey == "" then return end
 
@@ -253,8 +294,6 @@ function ActivityService:recordAddonActive(memberName, version, classToken, guid
     local entry, oldKey = self:_findAddonUserEntry(lowerKey, effectiveGuid)
     local nowTs = getCurrentTimestamp()
     local todayStr = formatIsoDate(nowTs)
-    local nowMono = getMonoTime()
-    local cleanVer = (type(version) == "string") and version:gsub("[:~%s]+", ""):gsub("^[vV]", "") or ""
 
     local changed = false
     if not entry then
@@ -315,10 +354,20 @@ function ActivityService:recordAddonActive(memberName, version, classToken, guid
     end
 
     self._sessionActiveMono[lowerKey] = nowMono
+    self._sessionActiveMono[rawKey] = nowMono
+    if self._lastRecordMono then
+        self._lastRecordMono[lowerKey] = nowMono
+        self._lastRecordMono[rawKey] = nowMono
+    end
+    if self._lastRecordVer and cleanVer ~= "" then
+        self._lastRecordVer[lowerKey] = cleanVer
+        self._lastRecordVer[rawKey] = cleanVer
+    end
     if oldKey and oldKey ~= lowerKey then
         self._sessionActiveMono[oldKey] = nowMono
     end
     self._pendingVerify[lowerKey] = nil
+    self._pendingVerify[rawKey] = nil
 
     if changed then
         self:notifyListeners("ADDON_USAGE_CHANGED", entry)
@@ -346,6 +395,9 @@ end
 ---@param memberGuid string|nil
 ---@return boolean
 function ActivityService:isMemberCurrentlyOnline(memberName, memberGuid)
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+        return false
+    end
     if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then
         return false
     end
@@ -533,6 +585,19 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
         if not pending or pending.token ~= token then
             return
         end
+        -- Nunca varre GetGuildRosterInfo em combate ou instância: adia a finalização até sair
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            if IsInInstance and IsInInstance() then
+                self._pendingVerify[lowerKey] = nil
+                self._pendingVerifyAfterCombat = true
+            elseif C_Timer and C_Timer.After then
+                C_Timer.After(8.0, finalizeCheck)
+            else
+                self._pendingVerify[lowerKey] = nil
+                self._pendingVerifyAfterCombat = true
+            end
+            return
+        end
         self._pendingVerify[lowerKey] = nil
 
         -- 1. Recebeu qualquer sinal de addon durante a janela?
@@ -572,13 +637,24 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
     end
 
     if C_Timer and C_Timer.After then
-        C_Timer.After(waitPing, function()
+        local function runPingStep()
             local pending = self._pendingVerify[lowerKey]
             if not pending or pending.token ~= token then return end
 
             local latestSig = self._sessionActiveMono[lowerKey] or 0
             if latestSig >= (startedMono - 5.0) then
                 self._pendingVerify[lowerKey] = nil
+                return
+            end
+
+            -- Nunca executa varredura de roster ou envio de ping em combate ou instância
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                if IsInInstance and IsInInstance() then
+                    self._pendingVerify[lowerKey] = nil
+                    self._pendingVerifyAfterCombat = true
+                else
+                    C_Timer.After(8.0, runPingStep)
+                end
                 return
             end
 
@@ -589,15 +665,18 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
 
             self:_sendVerificationPing(memberName)
             C_Timer.After(waitFinal, finalizeCheck)
-        end)
+        end
+        C_Timer.After(waitPing, runPingStep)
     else
-        self:_sendVerificationPing(memberName)
+        if not (InCombatLockdown and InCombatLockdown()) then
+            self:_sendVerificationPing(memberName)
+        end
     end
 end
 
 --- Varre o roster online da Blizzard para detectar quando membros registrados no addon acabaram de logar.
 function ActivityService:onGuildRosterUpdate()
-    if InCombatLockdown and InCombatLockdown() then return end
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
     if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then return end
 
     local num = GetNumGuildMembers() or 0
@@ -678,6 +757,10 @@ end
 --- Chamado automaticamente após o warmup de login e manualmente pelo botão "Verificar Online".
 ---@return number @Quantidade de verificações agendadas
 function ActivityService:verifyOnlineRegisteredMembers()
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+        self._pendingVerifyAfterCombat = true
+        return 0
+    end
     if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then
         return 0
     end

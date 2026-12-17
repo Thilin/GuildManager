@@ -11,6 +11,25 @@ local MAX_DUNGEON_RUNS = 2000
 local DEDUPE_WINDOW_SECONDS = 300 -- 5 minutos para deduplicar a mesma kill reportada por vários membros do grupo
 local MIN_GUILD_MEMBERS = 3       -- Jogador + pelo menos outros 2 membros da guilda
 
+local function compareEmpty(v)
+    return v == ""
+end
+
+local function isSecretValue(val)
+    if not val then
+        return false
+    end
+    local isSecret = _G.issecretvalue or issecretvalue
+    if isSecret then
+        return isSecret(val) == true
+    end
+    local ok = pcall(compareEmpty, val)
+    if not ok then
+        return true
+    end
+    return false
+end
+
 local function getCurL()
     return (_G.GM and _G.GM.L) or _G.L or {}
 end
@@ -728,19 +747,71 @@ function DungeonService:_showBanner(title, subtitle, isVictory)
     end
 end
 
---- Ativa ou desativa a escuta de combate/encontro apenas enquanto o jogador está em uma masmorra em grupo da guilda.
+--- Liga ou desliga COMBAT_LOG_EVENT_UNFILTERED sob demanda (apenas quando o chefe final é avistado/engajado).
+---@param shouldArm boolean
+function DungeonService:_setCombatLogArmed(shouldArm)
+    if not self._eventFrame then return end
+    if shouldArm then
+        if not self._combatLogArmed then
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "COMBAT_LOG_EVENT_UNFILTERED")
+            self._combatLogArmed = true
+        end
+    else
+        if self._combatLogArmed then
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "COMBAT_LOG_EVENT_UNFILTERED")
+            self._combatLogArmed = false
+        end
+    end
+end
+
+--- Verifica se a unidade (target/mouseover) corresponde a algum chefe final do catálogo.
+---@param unit string
+---@return boolean
+function DungeonService:_isUnitFinalBoss(unit)
+    if not UnitExists or not UnitExists(unit) then return false end
+    if UnitGUID then
+        local guid = UnitGUID(unit)
+        if guid and not isSecretValue(guid) then
+            local npcId = extractNpcIdFromGuid(guid)
+            if npcId and BOSS_BY_NPC_ID[npcId] then
+                return true
+            end
+        end
+    end
+    if UnitName then
+        local name = UnitName(unit)
+        if name and not isSecretValue(name) and type(name) == "string" and name ~= "" then
+            if BOSS_BY_NAME[normalizeBossName(name)] then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--- Ativa ou desativa a escuta leve de encontro apenas enquanto o jogador está em uma masmorra em grupo da guilda.
+--- COMBAT_LOG_EVENT_UNFILTERED permanece DESLIGADO durante trash e chefes intermediários, sendo armado apenas no chefe final.
 function DungeonService:_updateCombatListeners(shouldEnable)
     if not self._eventFrame then return end
     if shouldEnable then
         if not self._combatListening then
-            self._eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-            self._eventFrame:RegisterEvent("ENCOUNTER_END")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "BOSS_KILL")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "ENCOUNTER_START")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "ENCOUNTER_END")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "PLAYER_TARGET_CHANGED")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "UPDATE_MOUSEOVER_UNIT")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "PLAYER_REGEN_ENABLED")
             self._combatListening = true
         end
     else
+        self:_setCombatLogArmed(false)
         if self._combatListening then
-            self._eventFrame:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-            self._eventFrame:UnregisterEvent("ENCOUNTER_END")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "BOSS_KILL")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "ENCOUNTER_START")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "ENCOUNTER_END")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "PLAYER_TARGET_CHANGED")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "UPDATE_MOUSEOVER_UNIT")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "PLAYER_REGEN_ENABLED")
             self._combatListening = false
         end
     end
@@ -1071,26 +1142,82 @@ function DungeonService:initHooks()
         if event == "COMBAT_LOG_EVENT_UNFILTERED" then
             if not self._isGuildDungeonGroup then return end
             if not CombatLogGetCurrentEventInfo then return end
-            local _, subevent, _, _, _, _, _, destGUID, destName = CombatLogGetCurrentEventInfo()
-            if subevent ~= "UNIT_DIED" then return end
+            local ok, _, subevent, _, _, _, _, _, destGUID, destName = pcall(CombatLogGetCurrentEventInfo)
+            if not ok or not subevent or isSecretValue(subevent) or subevent ~= "UNIT_DIED" then
+                return
+            end
 
             local matched = nil
-            local npcId = extractNpcIdFromGuid(destGUID)
-            if npcId and BOSS_BY_NPC_ID[npcId] then
-                matched = BOSS_BY_NPC_ID[npcId]
-            elseif type(destName) == "string" and destName ~= "" then
+            if destGUID and not isSecretValue(destGUID) then
+                local npcId = extractNpcIdFromGuid(destGUID)
+                if npcId and BOSS_BY_NPC_ID[npcId] then
+                    matched = BOSS_BY_NPC_ID[npcId]
+                end
+            end
+            if not matched and destName and not isSecretValue(destName) and type(destName) == "string" and destName ~= "" then
                 matched = BOSS_BY_NAME[normalizeBossName(destName)]
             end
 
             if matched then
+                self:_setCombatLogArmed(false)
                 self:_handleMatchedFinalBoss(matched)
+            end
+
+        elseif event == "ENCOUNTER_START" then
+            if not self._isGuildDungeonGroup then return end
+            local _, encounterName = ...
+            -- Só arma COMBAT_LOG_EVENT_UNFILTERED se o encontro for um chefe final conhecido (ou se o nome vier como secret/vazio)
+            if not encounterName or isSecretValue(encounterName) or type(encounterName) ~= "string" or encounterName == "" then
+                self:_setCombatLogArmed(true)
+            elseif BOSS_BY_NAME[normalizeBossName(encounterName)] then
+                self:_setCombatLogArmed(true)
+            end
+
+        elseif event == "PLAYER_TARGET_CHANGED" then
+            if self._isGuildDungeonGroup and not self._combatLogArmed then
+                if self:_isUnitFinalBoss("target") then
+                    self:_setCombatLogArmed(true)
+                end
+            end
+
+        elseif event == "UPDATE_MOUSEOVER_UNIT" then
+            if self._isGuildDungeonGroup and not self._combatLogArmed then
+                if self:_isUnitFinalBoss("mouseover") then
+                    self:_setCombatLogArmed(true)
+                end
+            end
+
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if self._combatLogArmed then
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(3.0, function()
+                        if InCombatLockdown and InCombatLockdown() then return end
+                        if not self:_isUnitFinalBoss("target") then
+                            self:_setCombatLogArmed(false)
+                        end
+                    end)
+                else
+                    self:_setCombatLogArmed(false)
+                end
+            end
+
+        elseif event == "BOSS_KILL" then
+            if not self._isGuildDungeonGroup then return end
+            self:_setCombatLogArmed(false)
+            local _, encounterName = ...
+            if encounterName and not isSecretValue(encounterName) and type(encounterName) == "string" and encounterName ~= "" then
+                local matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
+                if matched then
+                    self:_handleMatchedFinalBoss(matched)
+                end
             end
 
         elseif event == "ENCOUNTER_END" then
             if not self._isGuildDungeonGroup then return end
+            self:_setCombatLogArmed(false)
             local _, encounterName, _, _, success = ...
-            if success ~= 1 then return end
-            if type(encounterName) == "string" and encounterName ~= "" then
+            if isSecretValue(success) or success ~= 1 then return end
+            if encounterName and not isSecretValue(encounterName) and type(encounterName) == "string" and encounterName ~= "" then
                 local matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
                 if matched then
                     self:_handleMatchedFinalBoss(matched)

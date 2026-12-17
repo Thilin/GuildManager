@@ -49,17 +49,9 @@ function ChatMentionController:new(memberService, guildRosterService, chatMentio
 end
 
 local function safeHookScript(frame, scriptName, handler)
-    if not frame then return end
-    local success = pcall(frame.HookScript, frame, scriptName, handler)
-    if not success then
-        local oldScript = frame:GetScript(scriptName)
-        frame:SetScript(scriptName, function(...)
-            if oldScript then
-                pcall(oldScript, ...)
-            end
-            handler(...)
-        end)
-    end
+    if not frame or not frame.HookScript then return end
+    -- Usa EXCLUSIVAMENTE HookScript (jamais sobrescreve com SetScript em frames da Blizzard para evitar UI Taint)
+    pcall(frame.HookScript, frame, scriptName, handler)
 end
 
 local function getClassColorCode(classFileName)
@@ -196,12 +188,12 @@ function ChatMentionController:initHooks()
     -- 6. Hook para reaplicar sempre que a Blizzard restaurar/recarregar o layout das janelas de chat
     if hooksecurefunc and type(_G.FCF_RestorePositionAndDimensions) == "function" then
         hooksecurefunc("FCF_RestorePositionAndDimensions", function(chatFrame)
+            if InCombatLockdown and InCombatLockdown() then return end
             local disable = true
             if _G.GM_DB and _G.GM_DB.settings and _G.GM_DB.settings.disableChatFading == false then
                 disable = false
             end
             if disable and chatFrame then
-                if not chatFrame.oldAlpha then chatFrame.oldAlpha = 1.0 end
                 if chatFrame.SetFading then pcall(chatFrame.SetFading, chatFrame, false) end
                 if chatFrame.SetTimeVisible then pcall(chatFrame.SetTimeVisible, chatFrame, 300) end
             end
@@ -214,18 +206,14 @@ end
 --- impedindo que as mensagens sumam da tela após 2 a 3 segundos.
 ---@param enabled boolean|nil
 function ChatMentionController:disableChatFading(enabled)
+    if InCombatLockdown and InCombatLockdown() then return end
     local shouldDisable = (enabled ~= false)
     local maxFrames = NUM_CHAT_WINDOWS or 10
     for i = 1, maxFrames do
         local cf = _G["ChatFrame" .. i]
         if cf then
-            -- Previne erro nil oldAlpha da Blizzard no FCF_FadeOutChatFrame
-            if not cf.oldAlpha then
-                cf.oldAlpha = 1.0
-            end
-
             if shouldDisable then
-                -- Desativa o desvanecimento automático
+                -- Desativa o desvanecimento automático (sem escrever propriedades diretamente no frame da Blizzard)
                 if cf.SetFading then
                     pcall(cf.SetFading, cf, false)
                 end
@@ -242,11 +230,6 @@ function ChatMentionController:disableChatFading(enabled)
                     pcall(cf.SetTimeVisible, cf, 120)
                 end
             end
-        end
-
-        local tab = _G["ChatFrame" .. i .. "Tab"]
-        if tab and not tab.oldAlpha then
-            tab.oldAlpha = 1.0
         end
     end
 end

@@ -92,19 +92,18 @@ function ProfessionService:initHooks()
             self._skillScanPending = true
             C_Timer.After(delay or 0.8, function()
                 self._skillScanPending = false
-                if InCombatLockdown and InCombatLockdown() then
+                if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
                     self._pendingSkillScanAfterCombat = true
                     return
                 end
                 self._lastAutoSkillScan = GetTime and GetTime() or 0
-                -- Durante masmorras/raides, apenas verifica alterações reais de perícia sem varredura completa pesada
-                if IsInInstance and IsInInstance() and self._initialScanDone then
-                    self:scanPlayerSkills(nil, true)
-                    return
-                end
                 self:scanAll()
             end)
         else
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                self._pendingSkillScanAfterCombat = true
+                return
+            end
             self._lastAutoSkillScan = now
             self:scanAll()
         end
@@ -112,24 +111,34 @@ function ProfessionService:initHooks()
 
     frame:SetScript("OnEvent", function(_, event, arg1, ...)
         if event == "PLAYER_ENTERING_WORLD" then
+            if IsInInstance and IsInInstance() then
+                return
+            end
             if not self._initialScanDone then
                 self._initialScanDone = true
                 self:scanAll()
+            elseif self._pendingSkillScanAfterCombat then
+                -- Folga ampla pós-instância: t = 26s (somente se houve mudança de perícia na instância)
+                self._pendingSkillScanAfterCombat = false
+                scheduleSkillScan(26.0)
             end
         elseif event == "SKILL_LINES_CHANGED" then
             local now = GetTime and GetTime() or 0
             if self._suppressSkillEventUntil and now < self._suppressSkillEventUntil then
                 return
             end
-            if InCombatLockdown and InCombatLockdown() then
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
                 self._pendingSkillScanAfterCombat = true
             else
                 scheduleSkillScan(1.0)
             end
         elseif event == "PLAYER_REGEN_ENABLED" then
+            if IsInInstance and IsInInstance() then
+                return
+            end
             if self._pendingSkillScanAfterCombat then
                 self._pendingSkillScanAfterCombat = false
-                scheduleSkillScan(3.5)
+                scheduleSkillScan(5.0)
             end
         elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
             self:scanTradeSkillFrame()

@@ -1408,10 +1408,11 @@ function MinimapPinManager:getOrCreatePin(name)
     pin:SetScript("OnClick", function(p, btn)
         if not p.peerData then return end
         if btn == "RightButton" and p.peerData.mapID and WorldMapFrame and WorldMapFrame.SetMapID then
+            if InCombatLockdown and InCombatLockdown() then return end
             if not WorldMapFrame:IsShown() then
-                if ToggleWorldMap then ToggleWorldMap() elseif ShowUIPanel then ShowUIPanel(WorldMapFrame) end
+                if ToggleWorldMap then pcall(ToggleWorldMap) elseif ShowUIPanel then pcall(ShowUIPanel, WorldMapFrame) end
             end
-            WorldMapFrame:SetMapID(p.peerData.mapID)
+            pcall(WorldMapFrame.SetMapID, WorldMapFrame, p.peerData.mapID)
             return
         end
         if (btn == "LeftButton" or not btn) and p.peerData.name then

@@ -67,15 +67,28 @@ function GuildBankController:initHooks()
     end
 
     -- Atualiza automaticamente ícones/nomes quando o cliente WoW termina de baixar dados de itens sincronizados
+    -- (registrado APENAS enquanto a janela do Banco da Guilda está aberta, evitando overhead global em combate)
     if not self._itemCacheFrame then
         local f = CreateFrame("Frame")
-        pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
         f:SetScript("OnEvent", function()
             if self._guildBankView and self._guildBankView:isShown() then
                 scheduleCoalescedRefresh()
             end
         end)
         self._itemCacheFrame = f
+
+        local bankFrame = self._guildBankView and self._guildBankView.getFrame and self._guildBankView:getFrame()
+        if bankFrame and bankFrame.HookScript then
+            bankFrame:HookScript("OnShow", function()
+                pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+            end)
+            bankFrame:HookScript("OnHide", function()
+                pcall(f.UnregisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+            end)
+            if bankFrame:IsShown() then
+                pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+            end
+        end
     end
 
     SLASH_GUILDMANAGER_BANK1 = "/gmbanco"

@@ -441,8 +441,11 @@ function WorldMapController:initHooks()
         end)
     end
 
-    -- Hook do WorldMapFrame OnShow: inicializa UI, exibe o painel e varre os membros da região
+    -- Hook do WorldMapFrame OnShow: inicializa UI, exibe o painel e varre os membros da região (bloqueado em combate para evitar UI Taint)
     WorldMapFrame:HookScript("OnShow", function()
+        if InCombatLockdown and InCombatLockdown() then
+            return
+        end
         local showBtn = true
         local autoScan = true
         if _G.GM and _G.GM.settingsService then
@@ -549,7 +552,7 @@ function WorldMapController:initHooks()
     WorldMapFrame:HookScript("OnHide", function()
         self:stopPeriodicUpdate()
         self._pendingEventRefresh = false
-        if self._mapPinsEnabled then
+        if self._mapPinsEnabled and not (InCombatLockdown and InCombatLockdown()) then
             self._worldMapView:clearPins()
         end
     end)

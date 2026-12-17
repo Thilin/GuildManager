@@ -589,6 +589,7 @@ function GuildQuestService:initHooks()
     local frame = CreateFrame("Frame")
     local events = {
         "PLAYER_ENTERING_WORLD",
+        "PLAYER_REGEN_ENABLED",
         "QUEST_ACCEPTED",
         "QUEST_LOG_UPDATE",
         "QUEST_COMPLETE",
@@ -598,9 +599,50 @@ function GuildQuestService:initHooks()
         pcall(frame.RegisterEvent, frame, ev)
     end
 
-    frame:SetScript("OnEvent", function(_, event, arg1)
-        if event == "PLAYER_ENTERING_WORLD" or event == "QUEST_ACCEPTED" or event == "QUEST_LOG_UPDATE" then
+    local function scheduleQuestCacheRefresh(delay)
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            self._pendingQuestCacheRefresh = true
+            return
+        end
+        if C_Timer and C_Timer.After then
+            if self._questCacheTimerPending then return end
+            self._questCacheTimerPending = true
+            C_Timer.After(delay or 0.40, function()
+                self._questCacheTimerPending = false
+                if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                    self._pendingQuestCacheRefresh = true
+                    return
+                end
+                self._pendingQuestCacheRefresh = false
+                self:_refreshQuestTitleCache()
+            end)
+        else
+            self._pendingQuestCacheRefresh = false
             self:_refreshQuestTitleCache()
+        end
+    end
+
+    frame:SetScript("OnEvent", function(_, event, arg1)
+        if event == "PLAYER_ENTERING_WORLD" then
+            if IsInInstance and IsInInstance() then
+                self._wasInInstance = true
+            elseif self._wasInInstance then
+                self._wasInInstance = false
+                -- Folga ampla pós-instância: t = 18s (somente se houve alteração pendente)
+                if self._pendingQuestCacheRefresh then
+                    scheduleQuestCacheRefresh(18.0)
+                end
+            else
+                scheduleQuestCacheRefresh(1.5)
+            end
+        elseif event == "QUEST_ACCEPTED" or event == "QUEST_LOG_UPDATE" then
+            scheduleQuestCacheRefresh(0.40)
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if IsInInstance and IsInInstance() then return end
+            if self._pendingQuestCacheRefresh then
+                self._pendingQuestCacheRefresh = false
+                scheduleQuestCacheRefresh(4.0)
+            end
         elseif event == "QUEST_COMPLETE" then
             if GetTitleText then
                 local ok, t = pcall(GetTitleText)
@@ -628,7 +670,7 @@ function GuildQuestService:initHooks()
     end)
 
     self._eventFrame = frame
-    self:_refreshQuestTitleCache()
+    scheduleQuestCacheRefresh(0.5)
 end
 
 _G.GuildQuestService = GuildQuestService

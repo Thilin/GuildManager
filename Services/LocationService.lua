@@ -723,6 +723,9 @@ end
 local MAP_NAME_CACHE = {}
 
 function LocationService:onAddonMessage(prefix, message, channel, sender)
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+        return
+    end
     if not prefix or isSecretValue(prefix) then
         return
     end

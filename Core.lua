@@ -464,6 +464,9 @@ guildWatchFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 guildWatchFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
 guildWatchFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
 guildWatchFrame:SetScript("OnEvent", function(_, event)
+    if event == "GUILD_ROSTER_UPDATE" and InCombatLockdown and InCombatLockdown() then
+        return
+    end
     if GM.switchActiveGuild then
         GM.switchActiveGuild()
     end

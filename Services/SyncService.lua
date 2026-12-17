@@ -169,6 +169,10 @@ function SyncService:new(memberService, locationService, settingsService, guildR
     -- Registro de conflitos de Role já decididos pelo Líder para evitar reabrir pacotes em trânsito: [key] = timestamp
     instance._resolvedLeaderRoleConflicts = {}
     instance._deferredLeaderConflicts = {}
+    instance._combatDeferredAddonMsgs = {}
+    instance._combatDeferredHead = 1
+    instance._combatDeferredTail = 0
+    instance._combatFlushScheduled = false
 
     instance._myPlayerName = nil
     instance._myFullName = nil
@@ -359,6 +363,10 @@ function SyncService:isSenderGuildLeader(sender)
         return self._cachedGuildLeaderLower == sClean
     end
 
+    if InCombatLockdown and InCombatLockdown() then
+        return (self._cachedGuildLeaderLower ~= nil and self._cachedGuildLeaderLower == sClean)
+    end
+
     local resolvedLeader = nil
     local numMembers = GetNumGuildMembers and GetNumGuildMembers() or 0
     for i = 1, numMembers do
@@ -475,7 +483,8 @@ end
 --- Registra a atividade recente de um peer. Se for um membro recém-conectado com o Addon,
 --- dispara a rotina de detecção de login e sincronização automática.
 ---@param peerName string
-function SyncService:touchPeer(peerName)
+---@param skipLocationTouch boolean|nil
+function SyncService:touchPeer(peerName, skipLocationTouch)
     if not peerName or peerName == "" or self:isSelf(peerName) then return end
     local cName = cleanName(peerName)
     local lower = cName:lower()
@@ -499,8 +508,9 @@ function SyncService:touchPeer(peerName)
         }
     end
 
-    -- Notifica o LocationService imediatamente para registrar que este membro é usuário ativo do AddOn!
-    if self._locationService and self._locationService.touchPeer then
+    -- Notifica o LocationService imediatamente para registrar que este membro é usuário ativo do AddOn
+    -- (pula quando já veio de listener do próprio LocationService para eliminar eco circular)
+    if not skipLocationTouch and self._locationService and self._locationService.touchPeer then
         self._locationService:touchPeer(cName)
     end
 
@@ -1157,14 +1167,96 @@ end
 --- Processa mensagens recebidas pelo Addon no canal GM_SYNC.
 ---@param prefix string
 ---@param message string
+--- Processa em pequenos lotes pós-combate os pacotes GM_SYNC recebidos enquanto o jogador estava em combate.
+function SyncService:flushCombatDeferredAddonMessages()
+    if self._combatFlushScheduled then return end
+    if not self._combatDeferredAddonMsgs or (self._combatDeferredHead or 1) > (self._combatDeferredTail or 0) then
+        return
+    end
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
+
+    local function processBatch()
+        self._combatFlushScheduled = false
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
+        local q = self._combatDeferredAddonMsgs
+        if not q then return end
+
+        local processed = 0
+        while (self._combatDeferredHead or 1) <= (self._combatDeferredTail or 0) and processed < 6 do
+            local idx = self._combatDeferredHead
+            local item = q[idx]
+            q[idx] = nil
+            self._combatDeferredHead = idx + 1
+            if item then
+                pcall(self.onAddonMessage, self, item[1], item[2], item[3], item[4], true)
+                processed = processed + 1
+            end
+        end
+
+        if (self._combatDeferredHead or 1) > (self._combatDeferredTail or 0) then
+            self._combatDeferredAddonMsgs = {}
+            self._combatDeferredHead = 1
+            self._combatDeferredTail = 0
+        elseif C_Timer and C_Timer.After then
+            self._combatFlushScheduled = true
+            C_Timer.After(0.20, processBatch)
+        end
+    end
+
+    if C_Timer and C_Timer.After then
+        self._combatFlushScheduled = true
+        C_Timer.After(3.0, processBatch)
+    else
+        processBatch()
+    end
+end
+
 ---@param channel string
 ---@param sender string
-function SyncService:onAddonMessage(prefix, message, channel, sender)
+---@param isFlushed boolean|nil
+function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
     if not prefix or isSecretValue(prefix) then
         return
     end
     if prefix ~= SYNC_PREFIX and prefix ~= "GM_POS" and prefix ~= "AJ_POS" then
         return
+    end
+    if not isFlushed then
+        local inCombat = (InCombatLockdown and InCombatLockdown()) or false
+        local inInstance = (IsInInstance and IsInInstance()) or false
+        if inCombat or inInstance then
+            if prefix ~= SYNC_PREFIX then
+                return
+            end
+            if not message or isSecretValue(message) or (sender and isSecretValue(sender)) then
+                return
+            end
+            if type(message) ~= "string" or not sender or sender == "" then return end
+
+            -- Dentro de masmorras/raides: processa em tempo real APENAS DG_KILL e GQ_DONE (quando fora de combate)
+            -- e hiberna o restante do tráfego GM_SYNC da guilda (sem acumular fila nem disparar SYNC_REQ ao sair).
+            local isDungeonPriority = (message:find("^DG_KILL~") ~= nil) or (message:find("^GQ_DONE~") ~= nil)
+            if inInstance and not inCombat and isDungeonPriority then
+                -- Segue para processamento imediato
+            elseif inInstance and not isDungeonPriority then
+                return
+            else
+                -- Em combate (mundo aberto ou DG_KILL/GQ_DONE recebido durante combate): enfileira para drenar suavemente depois
+                local q = self._combatDeferredAddonMsgs
+                if not q then
+                    q = {}
+                    self._combatDeferredAddonMsgs = q
+                    self._combatDeferredHead = 1
+                    self._combatDeferredTail = 0
+                end
+                local count = (self._combatDeferredTail or 0) - (self._combatDeferredHead or 1) + 1
+                if count < 250 then
+                    self._combatDeferredTail = (self._combatDeferredTail or 0) + 1
+                    q[self._combatDeferredTail] = { prefix, message, channel, sender }
+                end
+                return
+            end
+        end
     end
     if not message or isSecretValue(message) or (sender and isSecretValue(sender)) then
         return
@@ -4149,7 +4241,7 @@ end
 ---@param playerName string
 ---@param playerGuid string|nil
 function SyncService:promptRemoveLFGCardsOnPartyJoin(cardCount, playerName, playerGuid)
-    if not StaticPopupDialogs or not StaticPopup_Show then
+    if (InCombatLockdown and InCombatLockdown()) or not StaticPopupDialogs or not StaticPopup_Show then
         return
     end
     local count = tonumber(cardCount) or 1
@@ -4194,7 +4286,7 @@ end
 ---@param role string
 ---@param requesterName string
 function SyncService:promptAddPartyMemberToAddonGroup(groupId, groupName, memberName, role, requesterName)
-    if not StaticPopupDialogs or not StaticPopup_Show then
+    if (InCombatLockdown and InCombatLockdown()) or not StaticPopupDialogs or not StaticPopup_Show then
         return
     end
     local textFmt = L("GROUP_PARTY_ADD_POPUP_TEXT", memberName, groupName)
@@ -4229,7 +4321,7 @@ end
 --- Chamado quando a composição do grupo in-game muda (GROUP_ROSTER_UPDATE).
 --- Pergunta via popup ao jogador local sobre remoção de cards LFG e adição de colegas de party ao grupo do addon.
 function SyncService:onGroupRosterUpdate()
-    if not IsInGuild or not IsInGuild() then return end
+    if (InCombatLockdown and InCombatLockdown()) or not IsInGuild or not IsInGuild() then return end
 
     local currentMembers = self:getCurrentPartyOrRaidMembers()
     local groupCount = 0
@@ -4588,6 +4680,10 @@ function SyncService:initHooks()
     frame:SetScript("OnEvent", function(_, event, ...)
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
             setupSession()
+            -- Ao sair da instância, apenas drena eventual DG_KILL/GQ_DONE retido em combate (sem enviar SYNC_REQ!)
+            if not (IsInInstance and IsInInstance()) then
+                self:flushCombatDeferredAddonMessages()
+            end
         elseif event == "CHAT_MSG_ADDON" then
             local prefix, msg, ch, sender = ...
             self:onAddonMessage(prefix, msg, ch, sender)
@@ -4595,6 +4691,9 @@ function SyncService:initHooks()
             self:onGroupRosterUpdate()
         elseif event == "PLAYER_REGEN_ENABLED" then
             self:flushDeferredLeaderConflicts()
+            if not (IsInInstance and IsInInstance()) then
+                self:flushCombatDeferredAddonMessages()
+            end
         end
     end)
 
@@ -4606,7 +4705,7 @@ function SyncService:initHooks()
     if self._locationService and self._locationService.registerListener then
         self._locationService:registerListener(function(event, peerName, peerData)
             if event == "PEER_UPDATE" and peerName and not self:isSelf(peerName) then
-                self:touchPeer(peerName)
+                self:touchPeer(peerName, true)
             end
         end)
     end
@@ -4642,14 +4741,15 @@ function SyncService:initHooks()
 
         local inInstance = (IsInInstance and IsInInstance()) or false
 
-        sendQueueTicker = sendQueueTicker + elapsed
-        if sendQueueTicker >= SEND_QUEUE_INTERVAL then
-            sendQueueTicker = 0
-            self:processSendQueue()
-        end
-
-        -- Dentro de masmorras/raides, pausa rotinas pesadas em lote (retransmissão, sync completo, grupos/LFG)
+        -- Dentro de masmorras/raides, hiberna fila de envio em segundo plano e rotinas em lote
+        -- (DG_KILL e GQ_DONE usam immediate=true e continuam sendo transmitidos normalmente)
         if not inInstance then
+            sendQueueTicker = sendQueueTicker + elapsed
+            if sendQueueTicker >= SEND_QUEUE_INTERVAL then
+                sendQueueTicker = 0
+                self:processSendQueue()
+            end
+
             if self._bulkSyncJob and not self._bulkSyncJob.done then
                 bulkSyncTicker = bulkSyncTicker + elapsed
                 if bulkSyncTicker >= 0.4 then
