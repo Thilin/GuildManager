@@ -1331,7 +1331,7 @@ function MemberView:createRewardsTabUI()
         row.totalTxt = totalTxt
 
         local function commitMultiplier(newMult)
-            if not self._rewardsCanEdit or not row.entry or not self._currentMember then return end
+            if not self._rewardsCanEdit or not row.entry or row.entry.isDefault or not self._currentMember then return end
             if _G.GM and _G.GM.rewardService and _G.GM.rewardService.setMemberRewardMultiplier then
                 local prevMult = tonumber(row.entry.multiplier) or 0
                 _G.GM.rewardService:setMemberRewardMultiplier(self._currentMember, row.entry.id, newMult)
@@ -1390,6 +1390,10 @@ function MemberView:createRewardsTabUI()
                 if r.entry.description and r.entry.description ~= "" then
                     GameTooltip:AddLine(" ")
                     GameTooltip:AddLine(r.entry.description, 0.9, 0.9, 0.9, true)
+                end
+                if r.entry.isDefault then
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine("|cff33ccff" .. (curL["REWARDS_AUTO_TT_NOTE"] or "Reward padrão automática: contagem atualizada automaticamente. Apenas o valor pode ser editado.") .. "|r", 0.2, 0.8, 1.0, true)
                 end
                 GameTooltip:Show()
             end
@@ -1619,12 +1623,13 @@ function MemberView:renderRewardRows()
                 row.sectionTxt:Hide()
 
                 local isExp = (entry.type == RewardItem.TYPE_EXPENSE)
+                local isDef = (entry.isDefault == true)
                 local colorHex = isExp and "|cffe74c3c" or "|cff2ecc71"
                 local sign = isExp and "-" or "+"
                 row.nameTxt:SetText(string.format("%s |cff888888(%s%s)|r", entry.name or "", sign, formatRewardNum(entry.value)))
                 row.nameTxt:Show()
 
-                if canEdit then
+                if canEdit and not isDef then
                     row.multEB:SetText(formatRewardNum(entry.multiplier))
                     row.minusBtn:Enable()
                     row.plusBtn:Enable()
@@ -1641,7 +1646,12 @@ function MemberView:renderRewardRows()
                     row.minusBtn:Hide()
                     row.multEB:Hide()
                     row.plusBtn:Hide()
-                    row.multReadOnly:SetText("|cffffffffx" .. formatRewardNum(entry.multiplier) .. "|r")
+                    if isDef then
+                        local autoBadge = curL["REWARDS_AUTO_BADGE"] or "AUTO"
+                        row.multReadOnly:SetText("|cff33ccff[" .. autoBadge .. "]|r |cffffffffx" .. formatRewardNum(entry.multiplier) .. "|r")
+                    else
+                        row.multReadOnly:SetText("|cffffffffx" .. formatRewardNum(entry.multiplier) .. "|r")
+                    end
                     row.multReadOnly:Show()
                 end
 

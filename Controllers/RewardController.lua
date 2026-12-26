@@ -58,29 +58,55 @@ function RewardController:initHooks()
         end)
     end
 
+    -- Helper coalescido para atualizar Views de Rewards quando qualquer fonte de dados (manual ou automática) mudar
+    local function scheduleOpenViewsRefresh(delaySec)
+        local rewardShown = (self._rewardView and self._rewardView:isShown()) or false
+        local memberShown = (_G.GM and _G.GM.memberView and _G.GM.memberView.isShown and _G.GM.memberView:isShown()) or false
+        if not rewardShown and not memberShown then
+            return
+        end
+        if C_Timer and C_Timer.After then
+            if not self._pendingViewRefresh then
+                self._pendingViewRefresh = true
+                C_Timer.After(delaySec or 0.15, function()
+                    self._pendingViewRefresh = false
+                    if self._rewardView and self._rewardView:isShown() then
+                        self:refresh()
+                    end
+                    if _G.GM and _G.GM.memberView and _G.GM.memberView.isShown and _G.GM.memberView:isShown()
+                        and _G.GM.memberView.refreshRewardsTab then
+                        _G.GM.memberView:refreshRewardsTab()
+                    end
+                end)
+            end
+        else
+            if rewardShown then self:refresh() end
+            if memberShown and _G.GM.memberView.refreshRewardsTab then
+                _G.GM.memberView:refreshRewardsTab()
+            end
+        end
+    end
+
     -- Atualiza Views abertas sempre que o catálogo ou os multiplicadores mudarem (coalescido para evitar lag em rajadas P2P)
     if self._rewardService and self._rewardService.addListener then
         self._rewardService:addListener(function()
-            if self._rewardView and self._rewardView:isShown() then
-                if C_Timer and C_Timer.After then
-                    if not self._pendingViewRefresh then
-                        self._pendingViewRefresh = true
-                        C_Timer.After(0.12, function()
-                            self._pendingViewRefresh = false
-                            if self._rewardView and self._rewardView:isShown() then
-                                self:refresh()
-                            end
-                        end)
-                    end
-                else
-                    self:refresh()
-                end
-            end
-            if _G.GM and _G.GM.memberView and _G.GM.memberView.isShown and _G.GM.memberView:isShown()
-                and _G.GM.memberView.refreshRewardsTab then
-                _G.GM.memberView:refreshRewardsTab()
-            end
+            scheduleOpenViewsRefresh(0.12)
         end)
+    end
+
+    -- Atualiza automaticamente as recompensas padrão (Masmorra, Recrutamento, Quests e Gold) quando os serviços de origem mudarem
+    local autoSources = {
+        _G.GM and _G.GM.activityService,
+        _G.GM and _G.GM.dungeonService,
+        _G.GM and _G.GM.guildQuestService,
+        _G.GM and _G.GM.guildBankService,
+    }
+    for _, svc in ipairs(autoSources) do
+        if svc and svc.addListener then
+            svc:addListener(function()
+                scheduleOpenViewsRefresh(0.25)
+            end)
+        end
     end
 
     SLASH_GUILDMANAGER_REWARDS1 = "/gmrewards"

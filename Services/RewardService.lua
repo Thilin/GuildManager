@@ -49,6 +49,12 @@ local function roundValue(n)
     return math.floor((n * 100) + 0.5) / 100
 end
 
+local function cleanCharName(name)
+    if type(name) ~= "string" or name == "" then return "" end
+    local s = name:gsub("%s*%-.+$", "")
+    return s:match("^%s*(.-)%s*$") or ""
+end
+
 --- Formata um número para exibição limpa (inteiro sem casas decimais, decimal com até 2 casas).
 ---@param n number
 ---@return string
@@ -201,25 +207,37 @@ function RewardService:updateItem(id, name, itemType, value, description)
         return nil, L("REWARDS_ERR_NOT_FOUND", "Item não encontrado.")
     end
 
-    local cleanName = type(name) == "string" and (name:match("^%s*(.-)%s*$") or "") or ""
-    if cleanName == "" then
-        return nil, L("REWARDS_ERR_NAME_REQ", "Informe o nome do item.")
-    end
-
+    local isDefault = (existing.isDefault and existing:isDefault()) or (RewardItem.isDefaultId and RewardItem.isDefaultId(id))
     local numVal = parseNumber(value)
-    if not numVal or numVal <= 0 then
-        return nil, L("REWARDS_ERR_VALUE_REQ", "Informe um valor numérico maior que zero.")
+    if isDefault then
+        -- Recompensas padrão: apenas o VALOR pode ser alterado (aceita >= 0 para permitir zerar caso a guilda não pontue um item)
+        if not numVal or numVal < 0 then
+            return nil, L("REWARDS_ERR_VALUE_NONNEG", "Informe um valor numérico maior ou igual a zero.")
+        end
+        numVal = roundValue(numVal)
+        local nextTs = math.max(getCurrentTimestamp(), (existing:getUpdatedAt() or 0) + 1)
+        existing:setValue(numVal)
+        existing:setUpdatedAt(nextTs)
+    else
+        local cleanName = type(name) == "string" and (name:match("^%s*(.-)%s*$") or "") or ""
+        if cleanName == "" then
+            return nil, L("REWARDS_ERR_NAME_REQ", "Informe o nome do item.")
+        end
+
+        if not numVal or numVal <= 0 then
+            return nil, L("REWARDS_ERR_VALUE_REQ", "Informe um valor numérico maior que zero.")
+        end
+        numVal = roundValue(numVal)
+
+        local cleanDesc = type(description) == "string" and (description:match("^%s*(.-)%s*$") or "") or ""
+        local nextTs = math.max(getCurrentTimestamp(), (existing:getUpdatedAt() or 0) + 1)
+
+        existing:setName(cleanName)
+        existing:setType(itemType)
+        existing:setValue(numVal)
+        existing:setDescription(cleanDesc)
+        existing:setUpdatedAt(nextTs)
     end
-    numVal = roundValue(numVal)
-
-    local cleanDesc = type(description) == "string" and (description:match("^%s*(.-)%s*$") or "") or ""
-    local nextTs = math.max(getCurrentTimestamp(), (existing:getUpdatedAt() or 0) + 1)
-
-    existing:setName(cleanName)
-    existing:setType(itemType)
-    existing:setValue(numVal)
-    existing:setDescription(cleanDesc)
-    existing:setUpdatedAt(nextTs)
 
     if not self._repository:save(existing) then
         return nil, L("REWARDS_ERR_SAVE", "Não foi possível salvar o item.")
@@ -233,7 +251,7 @@ function RewardService:updateItem(id, name, itemType, value, description)
     return existing, nil
 end
 
---- Exclui um Ganho ou Despesa (apenas Líder e Oficiais).
+--- Exclui um Ganho ou Despesa (apenas Líder e Oficiais). Recompensas padrão não podem ser excluídas.
 ---@param id string
 ---@return boolean, string|nil
 function RewardService:deleteItem(id)
@@ -242,6 +260,9 @@ function RewardService:deleteItem(id)
     end
     if not id or id == "" then
         return false, L("REWARDS_ERR_NOT_FOUND", "Item não encontrado.")
+    end
+    if RewardItem and RewardItem.isDefaultId and RewardItem.isDefaultId(id) then
+        return false, L("REWARDS_ERR_DEFAULT_NO_DELETE", "Recompensas padrão não podem ser excluídas.")
     end
 
     local existing = self._repository and self._repository:findById(id)
@@ -331,12 +352,192 @@ function RewardService:getEffectiveRewards(member)
     return copy, bestTs, primary, family
 end
 
+--- Constrói em passada única O(N) o mapa de contagens automáticas das 5 recompensas padrão por personagem (lowercase):
+--- - SYS_DUNGEON: masmorras registradas no Guild Activity (getDungeonDashboardData)
+--- - SYS_RECRUITMENT: recrutamentos registrados no Guild Activity (getRecruitmentDashboardData)
+--- - SYS_QUESTS_DONE: quests entregues registradas no Guild Activity (GuildQuestService)
+--- - SYS_QUESTS_HELPED: quests ajudadas registradas no Guild Activity (GuildQuestService)
+--- - SYS_GOLD: moedas de ouro (apenas ouro inteiro) depositadas no Banco da Guilda (GuildBankService moneyLog)
+---@param rawMembers Member[]|nil
+---@return table<string, table<string, number>>
+function RewardService:buildAutoCountsMap(rawMembers)
+    local countsByLower = {}
+    local activeByLower = {}
+    local activeByFirst = {}
+
+    local members = rawMembers or (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    for i = 1, #members do
+        local m = members[i]
+        if m and m.getName then
+            local clean = cleanCharName(m:getName())
+            if clean ~= "" then
+                local low = clean:lower()
+                activeByLower[low] = low
+                local first = (clean:match("^(%S+)") or clean):lower()
+                if activeByFirst[first] == nil then
+                    activeByFirst[first] = low
+                elseif activeByFirst[first] ~= low then
+                    activeByFirst[first] = false
+                end
+            end
+        end
+    end
+
+    local function resolveKey(rawName)
+        local clean = cleanCharName(rawName)
+        if clean == "" then return "" end
+        local low = clean:lower()
+        if activeByLower[low] then
+            return activeByLower[low]
+        end
+        if not clean:find("%s") then
+            local uniqueMatch = activeByFirst[low]
+            if type(uniqueMatch) == "string" and uniqueMatch ~= "" then
+                return uniqueMatch
+            end
+        end
+        return low
+    end
+
+    local function addCount(rawName, rewardId, amount)
+        local n = tonumber(amount) or 0
+        if n <= 0 then return end
+        local key = resolveKey(rawName)
+        if key == "" then return end
+        local bucket = countsByLower[key]
+        if not bucket then
+            bucket = {}
+            countsByLower[key] = bucket
+        end
+        bucket[rewardId] = (bucket[rewardId] or 0) + n
+    end
+
+    -- 1. Masmorras (Guild Activity)
+    if _G.GM and _G.GM.activityService and _G.GM.activityService.getDungeonDashboardData then
+        local ok, dgData = pcall(_G.GM.activityService.getDungeonDashboardData, _G.GM.activityService, 0)
+        if ok and dgData and type(dgData.rows) == "table" then
+            for i = 1, #dgData.rows do
+                local r = dgData.rows[i]
+                if r and (r.totalKills or 0) > 0 then
+                    addCount(r.name or r.nameLower, RewardItem.DEFAULT_ID_DUNGEON, r.totalKills)
+                end
+            end
+        end
+    end
+
+    -- 2. Recrutamentos (Guild Activity)
+    if _G.GM and _G.GM.activityService and _G.GM.activityService.getRecruitmentDashboardData then
+        local ok, recData = pcall(_G.GM.activityService.getRecruitmentDashboardData, _G.GM.activityService, 0)
+        if ok and recData and type(recData.rows) == "table" then
+            for i = 1, #recData.rows do
+                local r = recData.rows[i]
+                if r and (r.totalRecruits or 0) > 0 then
+                    addCount(r.name or r.nameLower, RewardItem.DEFAULT_ID_RECRUITMENT, r.totalRecruits)
+                end
+            end
+        end
+    end
+
+    -- 3 & 4. Quests Feitas e Quests Ajudadas (Guild Activity / GuildQuestService)
+    if _G.GM and _G.GM.guildQuestService and _G.GM.guildQuestService.getDashboardData then
+        local ok, gqData = pcall(_G.GM.guildQuestService.getDashboardData, _G.GM.guildQuestService, 0)
+        if ok and gqData and type(gqData.rows) == "table" then
+            for i = 1, #gqData.rows do
+                local r = gqData.rows[i]
+                if r then
+                    local nm = r.name or r.nameLower
+                    if (r.turnedInCount or 0) > 0 then
+                        addCount(nm, RewardItem.DEFAULT_ID_QUESTS_DONE, r.turnedInCount)
+                    end
+                    if (r.helpedCount or 0) > 0 then
+                        addCount(nm, RewardItem.DEFAULT_ID_QUESTS_HELPED, r.helpedCount)
+                    end
+                end
+            end
+        end
+    end
+
+    -- 5. Gold depositado no Banco da Guilda (APENAS moedas de ouro inteiras: floor(copper / 10000))
+    if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
+        local ok, snap = pcall(_G.GM.guildBankService.getSnapshot, _G.GM.guildBankService)
+        local moneyLog = (ok and type(snap) == "table") and snap.moneyLog or nil
+        if type(moneyLog) == "table" then
+            for i = 1, #moneyLog do
+                local e = moneyLog[i]
+                if type(e) == "table" and tostring(e.type or ""):lower() == "deposit" then
+                    local goldCoins = math.floor((tonumber(e.amount) or 0) / 10000)
+                    if goldCoins > 0 and e.name and e.name ~= "" then
+                        addCount(e.name, RewardItem.DEFAULT_ID_GOLD, goldCoins)
+                    end
+                end
+            end
+        end
+    end
+
+    return countsByLower
+end
+
+--- Soma as contagens automáticas para uma família (Main + Alts vinculados) a partir do mapa pré-computado.
+---@param countsByLower table<string, table<string, number>>
+---@param primaryMember Member|nil
+---@param family Member[]|nil
+---@return table<string, number>|nil
+local function sumFamilyAutoCounts(countsByLower, primaryMember, family)
+    if type(countsByLower) ~= "table" then return nil end
+    local merged = nil
+    local seen = {}
+
+    local function accumulateKey(rawName)
+        local clean = cleanCharName(rawName)
+        if clean == "" then return end
+        local low = clean:lower()
+        if seen[low] then return end
+        seen[low] = true
+        local bucket = countsByLower[low]
+        if bucket then
+            merged = merged or {}
+            for k, v in pairs(bucket) do
+                merged[k] = (merged[k] or 0) + v
+            end
+        end
+    end
+
+    if type(family) == "table" and #family > 0 then
+        for i = 1, #family do
+            local fm = family[i]
+            if fm and fm.getName then
+                accumulateKey(fm:getName())
+            end
+            local fmAlts = fm and fm.getAlts and fm:getAlts()
+            if type(fmAlts) == "table" then
+                for j = 1, #fmAlts do
+                    accumulateKey(fmAlts[j])
+                end
+            end
+        end
+    elseif primaryMember then
+        if primaryMember.getName then
+            accumulateKey(primaryMember:getName())
+        end
+        local alts = primaryMember.getAlts and primaryMember:getAlts()
+        if type(alts) == "table" then
+            for j = 1, #alts do
+                accumulateKey(alts[j])
+            end
+        end
+    end
+
+    return merged
+end
+
 --- Calcula o resumo completo de Ganhos, Despesas, Multiplicadores e Totais para um membro (compartilhado com Main/Alts).
 ---@param member Member|nil
 ---@return table
 function RewardService:calculateMemberSummary(member)
     local items = self:getAllItems()
     local rewardsMap, ts, primary, family = self:getEffectiveRewards(member)
+    local autoCountsByLower = self:buildAutoCountsMap()
+    local familyAuto = sumFamilyAutoCounts(autoCountsByLower, primary or member, family)
 
     local gains = {}
     local expenses = {}
@@ -345,7 +546,13 @@ function RewardService:calculateMemberSummary(member)
 
     for _, item in ipairs(items) do
         local id = item:getId()
-        local mult = tonumber(rewardsMap[id]) or 0
+        local isDefault = (item.isDefault and item:isDefault()) or false
+        local mult = 0
+        if isDefault then
+            mult = (familyAuto and tonumber(familyAuto[id])) or 0
+        else
+            mult = tonumber(rewardsMap[id]) or 0
+        end
         if mult < 0 then mult = 0 end
         local val = item:getValue() or 0
         local rowTotal = roundValue(val * mult)
@@ -356,6 +563,7 @@ function RewardService:calculateMemberSummary(member)
             name = item:getName(),
             description = item:getDescription(),
             type = item:getType(),
+            isDefault = isDefault,
             value = val,
             multiplier = mult,
             total = rowTotal,
@@ -394,6 +602,9 @@ function RewardService:setMemberRewardMultiplier(member, rewardId, multiplier)
     end
     if not member or not rewardId or rewardId == "" then
         return false, L("REWARDS_ERR_NOT_FOUND", "Membro ou item inválido.")
+    end
+    if RewardItem and RewardItem.isDefaultId and RewardItem.isDefaultId(rewardId) then
+        return false, L("REWARDS_ERR_DEFAULT_AUTO", "Este ganho é contabilizado automaticamente e não pode ser editado manualmente.")
     end
 
     local numMult = parseNumber(multiplier)
@@ -528,10 +739,13 @@ function RewardService:applySyncedItem(itemData)
     local id = tostring(itemData.id or "")
     if id == "" then return false end
 
+    local isDefault = RewardItem and RewardItem.isDefaultId and RewardItem.isDefaultId(id)
     local incomingTs = tonumber(itemData.updatedAt) or 0
-    local deletedAt = self._repository:getDeletedAt(id)
-    if deletedAt > 0 and deletedAt >= incomingTs then
-        return false
+    if not isDefault then
+        local deletedAt = self._repository:getDeletedAt(id)
+        if deletedAt > 0 and deletedAt >= incomingTs then
+            return false
+        end
     end
 
     local existing = self._repository:findById(id)
@@ -539,15 +753,31 @@ function RewardService:applySyncedItem(itemData)
         return false
     end
 
-    local item = RewardItem:new({
-        id = id,
-        name = itemData.name or "",
-        type = RewardItem.normalizeType(itemData.type),
-        value = tonumber(itemData.value) or 0,
-        description = itemData.description or "",
-        createdAt = existing and existing:getCreatedAt() or incomingTs,
-        updatedAt = incomingTs,
-    })
+    local item
+    if isDefault then
+        local def = RewardItem.getDefaultDef(id)
+        local incomingVal = tonumber(itemData.value)
+        if incomingVal == nil or incomingVal < 0 then
+            incomingVal = (existing and existing:getValue()) or (def and def.defaultValue) or 0
+        end
+        item = RewardItem:new({
+            id = id,
+            type = def and def.type or RewardItem.TYPE_GAIN,
+            value = roundValue(incomingVal),
+            createdAt = existing and existing:getCreatedAt() or 0,
+            updatedAt = incomingTs,
+        })
+    else
+        item = RewardItem:new({
+            id = id,
+            name = itemData.name or "",
+            type = RewardItem.normalizeType(itemData.type),
+            value = tonumber(itemData.value) or 0,
+            description = itemData.description or "",
+            createdAt = existing and existing:getCreatedAt() or incomingTs,
+            updatedAt = incomingTs,
+        })
+    end
 
     self._repository:save(item)
     self:notifyListeners("CATALOG_CHANGED", item)
@@ -560,6 +790,9 @@ end
 ---@return boolean
 function RewardService:applySyncedDelete(id, deletedAt)
     if not self._repository or not id or id == "" then return false end
+    if RewardItem and RewardItem.isDefaultId and RewardItem.isDefaultId(id) then
+        return false
+    end
     local delTs = tonumber(deletedAt) or 0
 
     local existing = self._repository:findById(id)
@@ -626,6 +859,7 @@ function RewardService:getDashboardData()
                 name = item:getName(),
                 value = item:getValue() or 0,
                 description = item:getDescription() or "",
+                isDefault = (item.isDefault and item:isDefault()) or false,
             })
         end
     end
@@ -639,6 +873,7 @@ function RewardService:getDashboardData()
     local grandExpensesTotal = 0
 
     local rawMembers = (self._memberService and self._memberService.getAllMembers and self._memberService:getAllMembers()) or {}
+    local autoCountsByLower = self:buildAutoCountsMap(rawMembers)
     local numGains = #gainItems
     local numExpenses = #expenseItems
     local onlyAddonUsers = (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("rewardsOnlyAddonUsers") == true)
@@ -652,19 +887,26 @@ function RewardService:getDashboardData()
             local mName = m:getName() or ""
             local rewardsMap = (m.getRewards and m:getRewards()) or nil
             local hasRewards = (type(rewardsMap) == "table" and next(rewardsMap) ~= nil)
+            local familyAuto = sumFamilyAutoCounts(autoCountsByLower, m, nil)
+            local hasAuto = (familyAuto ~= nil)
 
             local gainTotalsById = nil
             local gainMultsById = nil
             local gainsTotal = 0
             local expensesTotal = 0
 
-            if hasRewards then
+            if hasRewards or hasAuto then
                 if numGains > 0 then
                     gainTotalsById = {}
                     gainMultsById = {}
                     for gi = 1, numGains do
                         local g = gainItems[gi]
-                        local mult = tonumber(rewardsMap[g.id]) or 0
+                        local mult = 0
+                        if g.isDefault then
+                            mult = (familyAuto and tonumber(familyAuto[g.id])) or 0
+                        elseif rewardsMap then
+                            mult = tonumber(rewardsMap[g.id]) or 0
+                        end
                         if mult > 0 then
                             local total = roundValue(g.value * mult)
                             gainTotalsById[g.id] = total
@@ -675,7 +917,7 @@ function RewardService:getDashboardData()
                     end
                 end
 
-                if numExpenses > 0 then
+                if hasRewards and numExpenses > 0 then
                     for ei = 1, numExpenses do
                         local expItem = expenseItems[ei]
                         local mult = tonumber(rewardsMap[expItem:getId()]) or 0

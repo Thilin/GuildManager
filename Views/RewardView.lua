@@ -354,7 +354,7 @@ function RewardView:createColumnPanel(parent, colType, scrollBarName)
         delBtn:SetSize(54, 22)
         delBtn:SetPoint("RIGHT", row, "RIGHT", -4, 0)
         delBtn:SetScript("OnClick", function()
-            if self._canManage and row.item then
+            if self._canManage and row.item and not (row.item.isDefault and row.item:isDefault()) then
                 self:openDeleteConfirmModal(row.item)
             end
         end)
@@ -376,15 +376,21 @@ function RewardView:createColumnPanel(parent, colType, scrollBarName)
                 local curL = getCurL()
                 GameTooltip:SetOwner(r, "ANCHOR_TOP")
                 local isExp = r.item:isExpense()
+                local isDef = (r.item.isDefault and r.item:isDefault()) or false
                 local colorHex = isExp and "|cffe74c3c" or "|cff2ecc71"
                 local typeLabel = isExp and (curL["REWARDS_TYPE_EXPENSE"] or "Despesa") or (curL["REWARDS_TYPE_GAIN"] or "Ganho")
-                GameTooltip:AddLine(string.format("%s%s|r  |cffaaaaaa(%s)|r", colorHex, r.item:getName(), typeLabel))
+                local autoSuffix = isDef and ("  |cff33ccff[" .. (curL["REWARDS_AUTO_BADGE"] or "AUTO") .. "]|r") or ""
+                GameTooltip:AddLine(string.format("%s%s|r  |cffaaaaaa(%s)|r%s", colorHex, r.item:getName(), typeLabel, autoSuffix))
                 local sign = isExp and "-" or "+"
                 GameTooltip:AddLine(string.format("%s %s%s%s|r", curL["REWARDS_COL_VALUE"] or "Valor:", colorHex, sign, formatNumber(r.item:getValue())), 1, 1, 1)
                 local d = r.item:getDescription()
                 if d and d ~= "" then
                     GameTooltip:AddLine(" ")
                     GameTooltip:AddLine(d, 0.9, 0.9, 0.9, true)
+                end
+                if isDef then
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine("|cff33ccff" .. (curL["REWARDS_AUTO_TT_NOTE"] or "Reward padrão automática: contagem atualizada automaticamente. Apenas o valor pode ser editado.") .. "|r", 0.2, 0.8, 1.0, true)
                 end
                 GameTooltip:Show()
             end
@@ -1641,8 +1647,9 @@ function RewardView:renderDashboardAll()
             self._dashLegendBody:SetText("|cff888888" .. (curL["REWARDS_DASH_LEGEND_EMPTY"] or "Nenhum Ganho cadastrado ainda. Acesse 'Configuração de Rewards' para criar.") .. "|r")
         else
             local parts = {}
+            local autoTag = " |cff33ccff[" .. (curL["REWARDS_AUTO_BADGE"] or "AUTO") .. "]|r"
             for _, g in ipairs(gainItems) do
-                table.insert(parts, string.format("|cff2ecc71%s|r = |cffffffff%s|r |cffaaaaaa(+%s)|r", g.code, g.name, formatNumber(g.value)))
+                table.insert(parts, string.format("|cff2ecc71%s|r = |cffffffff%s|r%s |cffaaaaaa(+%s)|r", g.code, g.name, g.isDefault and autoTag or "", formatNumber(g.value)))
             end
             self._dashLegendBody:SetText(table.concat(parts, "   |cff666666•|r   "))
         end
@@ -1840,10 +1847,12 @@ function RewardView:createItemModal()
     modal.updateTypeButtons = updateTypeButtons
 
     gainBtn:SetScript("OnClick", function()
+        if modal.isDefaultItem then return end
         modal.selectedType = RewardItem.TYPE_GAIN
         updateTypeButtons()
     end)
     expenseBtn:SetScript("OnClick", function()
+        if modal.isDefaultItem then return end
         modal.selectedType = RewardItem.TYPE_EXPENSE
         updateTypeButtons()
     end)
@@ -1893,7 +1902,12 @@ function RewardView:createItemModal()
     descEB:SetMaxLetters(160)
     descEB:SetScript("OnEscapePressed", function(b) b:ClearFocus() end)
     descBox:EnableMouse(true)
-    descBox:SetScript("OnMouseDown", function() descEB:SetFocus() end)
+    descBox:SetScript("OnMouseDown", function()
+        if not modal.isDefaultItem then
+            descEB:SetFocus()
+        end
+    end)
+    modal.descBox = descBox
     modal.descEB = descEB
 
     -- Mensagem de erro inline
@@ -1997,10 +2011,17 @@ function RewardView:openItemModal(item, defaultType)
     local modal = self._modal
     local curL = getCurL()
 
+    local isDefault = (item ~= nil and item.isDefault and item:isDefault()) or false
+    modal.isDefaultItem = isDefault
     modal.errTxt:SetText("")
+
     if item then
         self._editingItemId = item:getId()
-        modal.titleText:SetText(curL["REWARDS_MODAL_EDIT_TITLE"] or "Editar Ganho / Despesa")
+        if isDefault then
+            modal.titleText:SetText(curL["REWARDS_MODAL_EDIT_DEFAULT_TITLE"] or "Editar Valor — Reward Padrão")
+        else
+            modal.titleText:SetText(curL["REWARDS_MODAL_EDIT_TITLE"] or "Editar Ganho / Despesa")
+        end
         modal.selectedType = item:getType()
         modal.nameEB:SetText(item:getName() or "")
         modal.valEB:SetText(formatNumber(item:getValue()))
@@ -2014,12 +2035,43 @@ function RewardView:openItemModal(item, defaultType)
         modal.descEB:SetText("")
     end
 
+    -- Rewards padrão só permitem editar o Valor (nome, tipo e descrição ficam bloqueados)
+    if isDefault then
+        modal.nameEB:ClearFocus()
+        modal.nameEB:EnableMouse(false)
+        modal.nameEB:SetAlpha(0.55)
+        modal.descEB:ClearFocus()
+        modal.descEB:EnableMouse(false)
+        modal.descEB:SetAlpha(0.55)
+        if modal.descBox then modal.descBox:SetAlpha(0.55) end
+        modal.gainBtn:Disable()
+        modal.gainBtn:SetAlpha(0.55)
+        modal.expenseBtn:Disable()
+        modal.expenseBtn:SetAlpha(0.55)
+    else
+        modal.nameEB:EnableMouse(true)
+        modal.nameEB:SetAlpha(1.0)
+        modal.descEB:EnableMouse(true)
+        modal.descEB:SetAlpha(1.0)
+        if modal.descBox then modal.descBox:SetAlpha(1.0) end
+        modal.gainBtn:Enable()
+        modal.gainBtn:SetAlpha(1.0)
+        modal.expenseBtn:Enable()
+        modal.expenseBtn:SetAlpha(1.0)
+    end
+
     modal.updateTypeButtons()
     modal:Show()
-    modal.nameEB:SetFocus()
+    if isDefault then
+        modal.valEB:SetFocus()
+        if modal.valEB.HighlightText then modal.valEB:HighlightText() end
+    else
+        modal.nameEB:SetFocus()
+    end
 end
 
 function RewardView:openDeleteConfirmModal(item)
+    if not item or (item.isDefault and item:isDefault()) then return end
     if not self._confirmModal then self:createDeleteConfirmModal() end
     local modal = self._confirmModal
     local curL = getCurL()
@@ -2167,6 +2219,7 @@ function RewardView:renderColumnRows(colObj)
 
     local editLabel = curL["BTN_EDIT"] or "Editar"
     local delLabel = curL["BTN_DELETE"] or "Excluir"
+    local autoBadge = curL["REWARDS_AUTO_BADGE"] or "AUTO"
     local colorHex = colObj.isExpense and "|cffe74c3c" or "|cff2ecc71"
     local sign = colObj.isExpense and "-" or "+"
 
@@ -2174,8 +2227,13 @@ function RewardView:renderColumnRows(colObj)
         local row = colObj.rows[i]
         local item = list[colObj.offset + i]
         if item then
+            local isDefault = (item.isDefault and item:isDefault()) or false
             row.item = item
-            row.nameTxt:SetText(item:getName() or "")
+            if isDefault then
+                row.nameTxt:SetText(string.format("%s |cff33ccff[%s]|r", item:getName() or "", autoBadge))
+            else
+                row.nameTxt:SetText(item:getName() or "")
+            end
             row.valTxt:SetText(string.format("%s%s%s|r", colorHex, sign, formatNumber(item:getValue())))
             local desc = item:getDescription() or ""
             row.descTxt:SetText(desc ~= "" and desc or "|cff666666-|r")
@@ -2183,8 +2241,19 @@ function RewardView:renderColumnRows(colObj)
             row.editBtn:SetText(editLabel)
             row.delBtn:SetText(delLabel)
             if self._canManage then
-                row.editBtn:Show()
-                row.delBtn:Show()
+                if isDefault then
+                    row.delBtn:Hide()
+                    row.editBtn:ClearAllPoints()
+                    row.editBtn:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+                    row.editBtn:SetWidth(112)
+                    row.editBtn:Show()
+                else
+                    row.delBtn:Show()
+                    row.editBtn:ClearAllPoints()
+                    row.editBtn:SetPoint("RIGHT", row.delBtn, "LEFT", -4, 0)
+                    row.editBtn:SetWidth(54)
+                    row.editBtn:Show()
+                end
             else
                 row.editBtn:Hide()
                 row.delBtn:Hide()

@@ -3669,10 +3669,14 @@ function SyncService:broadcastKnownRewardsP2P(queued, suppressWindow)
     local items = _G.GM.rewardRepository:findAll()
     for _, item in ipairs(items) do
         local id = item:getId()
-        local lastSeen = self._recentRewardSeen[id] or 0
-        if window <= 0 or (nowMono - lastSeen) >= window then
-            self:broadcastRewardItem(item, not queued)
-            self._recentRewardSeen[id] = nowMono
+        -- Não transmite seeds padrão não editados (updatedAt == 0), economizando banda P2P
+        local isUntouchedDefault = item.isDefault and item:isDefault() and (item:getUpdatedAt() or 0) <= 0
+        if not isUntouchedDefault then
+            local lastSeen = self._recentRewardSeen[id] or 0
+            if window <= 0 or (nowMono - lastSeen) >= window then
+                self:broadcastRewardItem(item, not queued)
+                self._recentRewardSeen[id] = nowMono
+            end
         end
     end
 

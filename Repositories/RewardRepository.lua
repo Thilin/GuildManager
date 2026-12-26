@@ -28,6 +28,53 @@ function RewardRepository:setDatabase(db)
     self._historyIdIndex = nil
     self._itemsCache = {}
     self._sortedListCache = nil
+    self:ensureDefaultRewards()
+end
+
+--- Garante que as 5 recompensas padrão automáticas existam na partição da guilda ativa (sem sobrescrever valores já editados).
+function RewardRepository:ensureDefaultRewards()
+    if not RewardItem or type(RewardItem.DEFAULT_DEFS) ~= "table" then return end
+    if type(self._db.rewards) ~= "table" then
+        self._db.rewards = {}
+    end
+    if type(self._db.rewardsDeleted) ~= "table" then
+        self._db.rewardsDeleted = {}
+    end
+
+    local mutated = false
+    for _, def in ipairs(RewardItem.DEFAULT_DEFS) do
+        -- Recompensas padrão nunca podem ficar em tombstone de exclusão
+        if self._db.rewardsDeleted[def.id] ~= nil then
+            self._db.rewardsDeleted[def.id] = nil
+        end
+        local raw = self._db.rewards[def.id]
+        if type(raw) ~= "table" then
+            -- Seed inicial com updatedAt = 0 para que qualquer valor configurado por Oficial/Líder vença no LWW via P2P
+            local item = RewardItem:new({
+                id = def.id,
+                type = def.type,
+                value = def.defaultValue or 1,
+                createdAt = 0,
+                updatedAt = 0,
+            })
+            self._db.rewards[def.id] = item:serialize()
+            self._itemsCache = self._itemsCache or {}
+            self._itemsCache[def.id] = item
+            mutated = true
+        else
+            -- Garante consistência do tipo canônico (GAIN) e id
+            if raw.id ~= def.id or raw.type ~= def.type then
+                raw.id = def.id
+                raw.type = def.type
+                if self._itemsCache then self._itemsCache[def.id] = nil end
+                mutated = true
+            end
+        end
+    end
+
+    if mutated then
+        self._sortedListCache = nil
+    end
 end
 
 --- Salva ou atualiza um RewardItem no banco da guilda.
@@ -58,6 +105,9 @@ end
 ---@return boolean
 function RewardRepository:delete(id, deletedAt)
     if not id or id == "" then return false end
+    if RewardItem and RewardItem.isDefaultId and RewardItem.isDefaultId(id) then
+        return false
+    end
     if type(self._db.rewards) ~= "table" then
         self._db.rewards = {}
     end
@@ -118,6 +168,11 @@ local function compareRewardItems(a, b)
     if aExp ~= bExp then
         return aExp < bExp
     end
+    local aOrd = (a.getDefaultOrder and a:getDefaultOrder()) or 999
+    local bOrd = (b.getDefaultOrder and b:getDefaultOrder()) or 999
+    if aOrd ~= bOrd then
+        return aOrd < bOrd
+    end
     local an = (a:getName() or ""):lower()
     local bn = (b:getName() or ""):lower()
     if an ~= bn then
@@ -156,6 +211,7 @@ end
 --- Retorna todos os RewardItems ordenados (Ganhos primeiro, depois Despesas, ordem alfabética) com cache em memória.
 ---@return RewardItem[]
 function RewardRepository:findAll()
+    self:ensureDefaultRewards()
     if self._sortedListCache then
         return self._sortedListCache
     end
