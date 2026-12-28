@@ -442,12 +442,19 @@ function EventService:addInvitee(eventId, memberName)
         end
     end
 
-    if classToken == "" and self._guildRosterService and self._guildRosterService.getRosterData then
-        local rData = self._guildRosterService:getRosterData()
-        if rData and (rData[cleanName] or rData[memberName]) then
-            local data = rData[cleanName] or rData[memberName]
-            classToken = data.classFileName or data.class or ""
-            level = data.level or 1
+    if classToken == "" and self._guildRosterService and self._guildRosterService.getActiveMemberList then
+        local activeList = self._guildRosterService:getActiveMemberList() or {}
+        local cleanLower = cleanName:lower()
+        for _, m in ipairs(activeList) do
+            if m and m.getName then
+                local mRaw = m:getName() or ""
+                local mClean = (mRaw:match("^[^-]+") or mRaw):match("^%s*(.-)%s*$") or mRaw
+                if mClean:lower() == cleanLower or mRaw == memberName then
+                    classToken = (m.getClass and m:getClass()) or ""
+                    level = (m.getLevel and m:getLevel()) or 1
+                    break
+                end
+            end
         end
     end
 
@@ -516,14 +523,21 @@ function EventService:inviteAllOnlineMembers(eventId)
     local invitees = event:getInvitees() or {}
     local myName = ((UnitName and UnitName("player")) or ""):lower()
     local onlineSet = {}
+    local hasRosterData = false
 
-    -- Coleta quem está online no roster da guilda
-    if self._guildRosterService and self._guildRosterService.getRosterData then
-        local rData = self._guildRosterService:getRosterData() or {}
-        for rName, info in pairs(rData) do
-            if info and info.online then
-                local cName = (rName:match("^[^-]+") or rName):lower()
-                onlineSet[cName] = true
+    -- Coleta quem está online no roster ativo da guilda (getActiveMemberList + m:isOnline)
+    if self._guildRosterService and self._guildRosterService.getActiveMemberList then
+        local activeList = self._guildRosterService:getActiveMemberList() or {}
+        if #activeList > 0 then
+            hasRosterData = true
+            for _, m in ipairs(activeList) do
+                if m and m.isOnline and m:isOnline() and m.getName then
+                    local rName = m:getName() or ""
+                    local cName = ((rName:match("^[^-]+") or rName):match("^%s*(.-)%s*$") or rName):lower()
+                    if cName ~= "" then
+                        onlineSet[cName] = true
+                    end
+                end
             end
         end
     end
@@ -532,10 +546,11 @@ function EventService:inviteAllOnlineMembers(eventId)
     local totalOnline = 0
 
     for _, inv in ipairs(invitees) do
-        local nameLower = (inv.name:match("^[^-]+") or inv.name):lower()
-        if nameLower ~= myName then
-            -- Se não temos dados de online, tenta convidar assim mesmo
-            local isOnline = (next(onlineSet) == nil) or onlineSet[nameLower] == true
+        local invRaw = inv.name or ""
+        local nameLower = ((invRaw:match("^[^-]+") or invRaw):match("^%s*(.-)%s*$") or invRaw):lower()
+        if nameLower ~= "" and nameLower ~= myName then
+            -- Se temos dados do roster ativo, convida apenas quem está confirmado online
+            local isOnline = (not hasRosterData) or (onlineSet[nameLower] == true)
             if isOnline then
                 totalOnline = totalOnline + 1
                 local ok = false

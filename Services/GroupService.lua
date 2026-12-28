@@ -156,13 +156,17 @@ function GroupService:getMemberDetails(memberName)
         end
     end
 
-    if (not classToken or classToken == "") and self._guildRosterService and self._guildRosterService.getRosterData then
-        local roster = self._guildRosterService:getRosterData()
-        if roster then
-            local rData = roster[memberName] or roster[cleanName] or roster[cleanLower]
-            if rData then
-                classToken = rData.classFileName or rData.class or ""
-                level = tonumber(rData.level) or level
+    if (not classToken or classToken == "") and self._guildRosterService and self._guildRosterService.getActiveMemberList then
+        local activeList = self._guildRosterService:getActiveMemberList() or {}
+        for _, m in ipairs(activeList) do
+            if m and m.getName then
+                local mRaw = m:getName() or ""
+                local mClean = (mRaw:match("^[^-]+") or mRaw):match("^%s*(.-)%s*$") or mRaw
+                if mClean:lower() == cleanLower or mRaw == memberName then
+                    classToken = (m.getClass and m:getClass()) or ""
+                    level = (m.getLevel and tonumber(m:getLevel())) or level
+                    break
+                end
             end
         end
     end

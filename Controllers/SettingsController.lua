@@ -237,10 +237,10 @@ function SettingsController:setupCallbacks()
         local stats = service:getGuildStats()
         view:renderSettings(settings, stats)
 
-        -- Se a tela de logs estiver aberta, recarrega
-        if _G.GM and _G.GM.logView and _G.GM.logView.renderLogs then
+        -- Se a tela de logs existir, recarrega com os logs atualizados
+        if _G.GM and _G.GM.logView and _G.GM.logView.setLogs then
             if _G.GM.logService and _G.GM.logService.getAllLogs then
-                _G.GM.logView:renderLogs(_G.GM.logService:getAllLogs())
+                _G.GM.logView:setLogs(_G.GM.logService:getAllLogs())
             end
         end
 
@@ -256,7 +256,7 @@ function SettingsController:setupCallbacks()
                 self._guildRosterService:requestRosterUpdate()
             end
             if self._guildRosterService.scanRoster then
-                local count = self._guildRosterService:scanRoster()
+                local count = self._guildRosterService:scanRoster(true)
                 local stats = service:getGuildStats()
                 view:renderSettings(service:getSettings(), stats)
                 local msg = string.format(curL["SETTINGS_FORCE_SCAN_SUCCESS_FMT"] or "Varredura concluída! %d membros atualizados.", count)

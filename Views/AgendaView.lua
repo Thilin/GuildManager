@@ -425,8 +425,8 @@ function AgendaView:getGuildMembers()
     if self._guildMembers and #self._guildMembers > 0 then
         return self._guildMembers
     end
-    if _G.GuildManager and _G.GuildManager.memberService then
-        local all = _G.GuildManager.memberService:getAllMembers() or {}
+    if _G.GM and _G.GM.memberService then
+        local all = _G.GM.memberService:getAllMembers() or {}
         local active = {}
         for _, m in ipairs(all) do
             if m:isInGuild() then

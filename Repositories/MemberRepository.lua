@@ -18,8 +18,15 @@ function MemberRepository:new(db)
     instance._lowerCache = {}
     instance._firstNameCache = {}
     instance._allListCache = nil
+    instance._revision = 0
 
     return instance
+end
+
+--- Retorna a revisão monotônica do repositório (incrementada a cada mutação de dados/cache).
+---@return number
+function MemberRepository:getRevision()
+    return self._revision or 0
 end
 
 --- Limpa o cache de instâncias em memória.
@@ -29,6 +36,7 @@ function MemberRepository:clearCache()
     self._lowerCache = {}
     self._firstNameCache = {}
     self._allListCache = nil
+    self._revision = (self._revision or 0) + 1
 end
 
 --- Registra uma instância Member nos índices secundários em memória para busca O(1).
@@ -200,6 +208,7 @@ function MemberRepository:renameMember(member, oldName, newName)
     -- Re-hidrata índices secundários para manter _firstNameCache/_allListCache consistentes
     self._allListCache = nil
     self:_indexMember(member)
+    self._revision = (self._revision or 0) + 1
     return true
 end
 
@@ -258,6 +267,7 @@ function MemberRepository:save(member)
 
     member._lastSavedName = memberName
     self:_indexMember(member)
+    self._revision = (self._revision or 0) + 1
     return true
 end
 
@@ -384,6 +394,7 @@ function MemberRepository:delete(name)
         end
     end
     self._allListCache = nil
+    self._revision = (self._revision or 0) + 1
     return true
 end
 
