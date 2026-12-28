@@ -14,6 +14,264 @@ end
 -- Tabela weak-key local para rastrear botões da Blizzard já hookados sem escrever campos neles (evita UI Taint)
 local hookedBlizzardButtons = setmetatable({}, { __mode = "k" })
 
+-- Tabelas estáticas de fallback para parsing de CHAT_MSG_SYSTEM (zero alocação por evento)
+local GUILD_JOIN_FALLBACKS = {
+    "^(.+) entrou para a guilda",
+    "^(.+) entrou na guilda",
+    "^(.+) entra na guilda",
+    "^(.+) ingressou na guilda",
+    "^(.+) juntou%-se à guilda",
+    "^(.+) has joined the guild",
+}
+
+local GUILD_INVITE_FALLBACKS = {
+    "Você convidou (.+) para a guilda",
+    "Você convidou (.+) para entrar na guilda",
+    "You have invited (.+) to join the guild",
+}
+
+local GUILD_KICK_FALLBACKS = {
+    -- Voz passiva com "por" (ex: "X foi expulso da guilda por Y" / "X has been kicked out of the guild by Y"):
+    { pattern = "^(.-)%s+foi%s+expulso%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+expulsa%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+removido%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+removida%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+
+    -- Voz passiva sem "por" (ex: "X foi expulso da guilda  Y" no cliente PT-BR Classic):
+    { pattern = "^(.-)%s+foi%s+expulso%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+expulsa%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+removido%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+foi%s+removida%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+
+    { pattern = "^(.-)%s+has%s+been%s+kicked%s+out%s+of%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+has%s+been%s+kicked%s+from%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+    { pattern = "^(.-)%s+has%s+been%s+removed%s+from%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
+
+    -- Mensagens em primeira pessoa quando o próprio jogador expulsa alguém:
+    { pattern = "^Você%s+removeu%s+(.+)%s+da%s+guilda", kickedIdx = 1, isSelfKicker = true },
+    { pattern = "^Você%s+expulsou%s+(.+)%s+da%s+guilda", kickedIdx = 1, isSelfKicker = true },
+    { pattern = "^You%s+have%s+kicked%s+(.+)%s+from%s+the%s+guild", kickedIdx = 1, isSelfKicker = true },
+    { pattern = "^You%s+have%s+removed%s+(.+)%s+from%s+the%s+guild", kickedIdx = 1, isSelfKicker = true },
+
+    -- Voz ativa (ex: "Y removeu X da guilda"):
+    { pattern = "^(.-)%s+removeu%s+(.+)%s+da%s+guilda", kickerIdx = 1, kickedIdx = 2 },
+    { pattern = "^(.-)%s+expulsou%s+(.+)%s+da%s+guilda", kickerIdx = 1, kickedIdx = 2 },
+    { pattern = "^(.-)%s+has%s+kicked%s+(.+)%s+from%s+the%s+guild", kickerIdx = 1, kickedIdx = 2 },
+    { pattern = "^(.-)%s+removed%s+(.+)%s+from%s+the%s+guild", kickerIdx = 1, kickedIdx = 2 },
+}
+
+local GUILD_LEAVE_FALLBACKS = {
+    "^(.+) saiu da guilda",
+    "^(.+) deixou a guilda",
+    "^(.+) has left the guild",
+}
+
+local GUILD_PROMOTE_FALLBACKS = {
+    -- Primeira pessoa PT:
+    { pattern = "^Você promoveu (.+) ao cargo de (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
+    { pattern = "^Você promoveu (.+) a (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
+    { pattern = "^Você promoveu (.+) para (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
+
+    -- Primeira pessoa EN:
+    { pattern = "^You have promoted (.+) to the rank of (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
+    { pattern = "^You have promoted (.+) to (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
+
+    -- Terceira pessoa PT:
+    { pattern = "^(.-) promoveu (.+) ao cargo de (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) promoveu (.+) a (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) promoveu (.+) para (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
+
+    -- Terceira pessoa EN:
+    { pattern = "^(.-) has promoted (.+) to the rank of (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) has promoted (.+) to (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
+}
+
+local GUILD_DEMOTE_FALLBACKS = {
+    -- Primeira pessoa PT:
+    { pattern = "^Você rebaixou (.+) ao cargo de (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
+    { pattern = "^Você rebaixou (.+) a (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
+    { pattern = "^Você rebaixou (.+) para (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
+
+    -- Primeira pessoa EN:
+    { pattern = "^You have demoted (.+) to the rank of (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
+    { pattern = "^You have demoted (.+) to (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
+
+    -- Terceira pessoa PT:
+    { pattern = "^(.-) rebaixou (.+) ao cargo de (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) rebaixou (.+) a (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) rebaixou (.+) para (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
+
+    -- Terceira pessoa EN:
+    { pattern = "^(.-) has demoted (.+) to the rank of (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
+    { pattern = "^(.-) has demoted (.+) to (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
+}
+
+-- Cache lazy de padrões compilados a partir das GlobalStrings ERR_GUILD_* da Blizzard (compilado 1 única vez)
+local compiledGuildPatterns = nil
+
+local function buildSingleArgCompiled(templateStr)
+    if not templateStr or type(templateStr) ~= "string" or templateStr == "" then
+        return nil
+    end
+    local s = templateStr
+    s = s:gsub("%%1%$s", "___GM_TARGET___")
+    s = s:gsub("%%s", "___GM_TARGET___")
+    s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+    s = s:gsub("___GM_TARGET___", "(.+)")
+    local sNoDot = s:gsub("%%%.$", "")
+    return {
+        exact = "^" .. s .. "$",
+        plain = s,
+        exactNoDot = (sNoDot ~= s) and ("^" .. sNoDot .. "$") or nil,
+        plainNoDot = (sNoDot ~= s) and sNoDot or nil,
+    }
+end
+
+local function buildKickCompiled(removeTpl)
+    if not removeTpl or type(removeTpl) ~= "string" or removeTpl == "" then
+        return nil
+    end
+    local cleanTpl = removeTpl:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
+    local templates = (cleanTpl ~= removeTpl) and { cleanTpl, removeTpl } or { removeTpl }
+    local compiled = {}
+    for _, tplToTry in ipairs(templates) do
+        local tplLower = tplToTry:lower()
+        local isPassive = tplLower:find(" foi ", 1, true) or tplLower:find(" has been ", 1, true)
+            or tplLower:find(" was ", 1, true) or tplLower:find(" por ", 1, true) or tplLower:find(" by ", 1, true)
+
+        local s = tplToTry
+        local hasPositional = s:find("%%1%$s") or s:find("%%2%$s")
+        if hasPositional then
+            if isPassive then
+                s = s:gsub("%%1%$s", "___GM_TARGET___"):gsub("%%2%$s", "___GM_KICKER___")
+            else
+                s = s:gsub("%%1%$s", "___GM_KICKER___"):gsub("%%2%$s", "___GM_TARGET___")
+            end
+        else
+            if isPassive then
+                s = s:gsub("%%s", "___GM_TARGET___", 1):gsub("%%s", "___GM_KICKER___", 1)
+            else
+                s = s:gsub("%%s", "___GM_KICKER___", 1):gsub("%%s", "___GM_TARGET___", 1)
+            end
+        end
+        s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+        s = s:gsub("%s+", "%%s+")
+
+        local targetPos = s:find("___GM_TARGET___", 1, true)
+        local kickerPos = s:find("___GM_KICKER___", 1, true)
+        if targetPos and kickerPos then
+            local targetFirst = (targetPos < kickerPos)
+            if targetFirst then
+                s = s:gsub("___GM_TARGET___", "(.-)"):gsub("___GM_KICKER___", "(.+)")
+            else
+                s = s:gsub("___GM_KICKER___", "(.-)"):gsub("___GM_TARGET___", "(.+)")
+            end
+            local sNoDot = s:gsub("%%%.$", "")
+            compiled[#compiled + 1] = {
+                exact = "^" .. s .. "$",
+                plain = s,
+                exactNoDot = (sNoDot ~= s) and ("^" .. sNoDot .. "$") or nil,
+                plainNoDot = (sNoDot ~= s) and sNoDot or nil,
+                targetFirst = targetFirst,
+            }
+        end
+    end
+    return (#compiled > 0) and compiled or nil
+end
+
+local function buildTripleArgCompiled(tpl, actorToken, targetToken)
+    if not tpl or type(tpl) ~= "string" or tpl == "" then
+        return nil
+    end
+    local s = tpl
+    local hasPositional = s:find("%%1%$s") or s:find("%%2%$s") or s:find("%%3%$s")
+    if hasPositional then
+        s = s:gsub("%%1%$s", actorToken):gsub("%%2%$s", targetToken):gsub("%%3%$s", "___GM_RANK___")
+    else
+        s = s:gsub("%%s", actorToken, 1):gsub("%%s", targetToken, 1):gsub("%%s", "___GM_RANK___", 1)
+    end
+    s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+
+    local pActor = s:find(actorToken, 1, true)
+    local pTarget = s:find(targetToken, 1, true)
+    local pRank = s:find("___GM_RANK___", 1, true)
+    if not (pActor and pTarget and pRank) then
+        return nil
+    end
+
+    local order = {
+        { pos = pActor,  token = actorToken,      role = "actor" },
+        { pos = pTarget, token = targetToken,     role = "target" },
+        { pos = pRank,   token = "___GM_RANK___", role = "rank" },
+    }
+    table.sort(order, function(a, b) return a.pos < b.pos end)
+    s = s:gsub(order[1].token, "(.-)"):gsub(order[2].token, "(.-)"):gsub(order[3].token, "(.+)")
+    local sNoDot = s:gsub("%%%.$", "")
+
+    local actorIdx, targetIdx, rankIdx = 1, 2, 3
+    for i = 1, 3 do
+        if order[i].role == "actor" then actorIdx = i
+        elseif order[i].role == "target" then targetIdx = i
+        elseif order[i].role == "rank" then rankIdx = i
+        end
+    end
+
+    return {
+        exact = "^" .. s .. "$",
+        plain = s,
+        exactNoDot = (sNoDot ~= s) and ("^" .. sNoDot .. "$") or nil,
+        plainNoDot = (sNoDot ~= s) and sNoDot or nil,
+        actorIdx = actorIdx,
+        targetIdx = targetIdx,
+        rankIdx = rankIdx,
+    }
+end
+
+local function getCompiledGuildPatterns()
+    if compiledGuildPatterns then
+        return compiledGuildPatterns
+    end
+    compiledGuildPatterns = {
+        join    = buildSingleArgCompiled(_G.ERR_GUILD_JOIN_S),
+        invite  = buildSingleArgCompiled(_G.ERR_GUILD_INVITE_S),
+        leave   = buildSingleArgCompiled(_G.ERR_GUILD_LEAVE_S),
+        kick    = buildKickCompiled(_G.ERR_GUILD_REMOVE_SS),
+        promote = buildTripleArgCompiled(_G.ERR_GUILD_PROMOTE_SSS, "___GM_PROMOTER___", "___GM_PROMOTED___"),
+        demote  = buildTripleArgCompiled(_G.ERR_GUILD_DEMOTE_SSS, "___GM_DEMOTER___", "___GM_DEMOTED___"),
+    }
+    return compiledGuildPatterns
+end
+
+local function matchSingleCompiled(clean, pat)
+    if not pat then return nil end
+    local v = clean:match(pat.exact) or clean:match(pat.plain)
+    if not v and pat.exactNoDot then
+        v = clean:match(pat.exactNoDot) or clean:match(pat.plainNoDot)
+    end
+    return v
+end
+
+local function matchTripleCompiled(clean, pat)
+    if not pat then return nil, nil, nil end
+    local v1, v2, v3 = clean:match(pat.exact)
+    if not v1 then
+        v1, v2, v3 = clean:match(pat.plain)
+    end
+    if not v1 and pat.exactNoDot then
+        v1, v2, v3 = clean:match(pat.exactNoDot)
+        if not v1 then
+            v1, v2, v3 = clean:match(pat.plainNoDot)
+        end
+    end
+    if not (v1 and v2 and v3 and v1 ~= "" and v2 ~= "" and v3 ~= "") then
+        return nil, nil, nil
+    end
+    local actor  = (pat.actorIdx == 1) and v1 or ((pat.actorIdx == 2) and v2 or v3)
+    local target = (pat.targetIdx == 1) and v1 or ((pat.targetIdx == 2) and v2 or v3)
+    local rank   = (pat.rankIdx == 1) and v1 or ((pat.rankIdx == 2) and v2 or v3)
+    return target, actor, rank
+end
+
 --- Verifica com segurança se um valor é um "Secret Value" (WoW 11.0+ / 12.0+ / Classic Beta)
 --- Valores secretos geram erro Lua se comparados ou manipulados diretamente sob execução tainted.
 ---@param val any
@@ -357,7 +615,7 @@ function MemberController:initHooks()
                     self:handleSystemChatMessage(arg1)
                 end
             elseif event == "CHAT_MSG_ADDON" then
-                if arg1 and not isSecretValue(arg1) and arg1 == "GuildManager" and arg2 and not isSecretValue(arg2) then
+                if arg1 == "GuildManager" and arg2 and not isSecretValue(arg2) then
                     self:handleAddonChatMessage(arg1, arg2, arg3, arg4)
                 end
             elseif event == "GUILD_EVENT_LOG_UPDATE" then
@@ -1239,6 +1497,19 @@ function MemberController:broadcastInvite(targetName, recruiterName)
     end
 end
 
+--- Sanitiza uma mensagem de sistema do WoW uma única vez (remove cores, links e prefixo "O personagem ").
+---@param message string
+---@return string|nil
+local function sanitizeSystemChatMessage(message)
+    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+        return nil
+    end
+    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
+    clean = clean:match("^%s*(.-)%s*$") or ""
+    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
+    return (clean ~= "") and clean or nil
+end
+
 --- Processa mensagens do sistema procurando por novos membros recrutados (ERR_GUILD_JOIN_S)
 --- e convites emitidos (ERR_GUILD_INVITE_S).
 ---@param message string
@@ -1251,7 +1522,7 @@ function MemberController:handleSystemChatMessage(message)
     end
 
     -- Pré-filtro ultraleve: ignora imediatamente mensagens do sistema que não têm relação com eventos de guilda
-    -- (evita recompilar/rodar ~30 regexes em mensagens de sistema durante masmorras/combate)
+    -- (evita rodar qualquer gsub ou regex em mensagens de combate, loot e leilão)
     local msgLower = message:lower()
     if not (msgLower:find("guild", 1, true)
         or msgLower:find("promov", 1, true)
@@ -1264,43 +1535,49 @@ function MemberController:handleSystemChatMessage(message)
         return
     end
 
+    -- Sanitiza a mensagem uma única vez por evento e reutiliza em todos os matchers
+    local clean = sanitizeSystemChatMessage(message)
+    if not clean then
+        return
+    end
+
     -- 1. Verifica se um novo membro ingressou na guilda
-    local joinedMemberName = self:matchGuildJoin(message)
+    local joinedMemberName = self:matchGuildJoin(clean, true)
     if joinedMemberName then
         self:handleGuildJoin(joinedMemberName)
         return
     end
 
     -- 2. Verifica se um membro foi removido/expulso da guilda por outro membro
-    local kickedName, kickerName = self:matchGuildKick(message)
+    local kickedName, kickerName = self:matchGuildKick(clean, true)
     if kickedName then
         self:handleGuildKick(kickedName, kickerName)
         return
     end
 
     -- 3. Verifica se um membro saiu voluntariamente da guilda
-    local leftMemberName = self:matchGuildLeave(message)
+    local leftMemberName = self:matchGuildLeave(clean, true)
     if leftMemberName then
         self:handleGuildLeave(leftMemberName)
         return
     end
 
     -- 4. Verifica se um membro foi promovido para um cargo maior
-    local promotedName, promoterName, newRank = self:matchGuildPromote(message)
+    local promotedName, promoterName, newRank = self:matchGuildPromote(clean, true)
     if promotedName and newRank then
         self:handleGuildPromote(promotedName, promoterName, newRank)
         return
     end
 
     -- 5. Verifica se um membro foi rebaixado para um cargo menor
-    local demotedName, demoterName, newDemoRank = self:matchGuildDemote(message)
+    local demotedName, demoterName, newDemoRank = self:matchGuildDemote(clean, true)
     if demotedName and newDemoRank then
         self:handleGuildDemote(demotedName, demoterName, newDemoRank)
         return
     end
 
     -- 6. Verifica se o jogador local convidou alguém (confirmação do sistema)
-    local invitedTarget = self:matchGuildInvite(message)
+    local invitedTarget = self:matchGuildInvite(clean, true)
     if invitedTarget then
         local myName = UnitName and UnitName("player") or ""
         self:recordPendingInvite(invitedTarget, myName)
@@ -1359,41 +1636,26 @@ end
 
 --- Extrai o nome do novo membro usando prioritariamente a variável global ERR_GUILD_JOIN_S da Blizzard.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil
-function MemberController:matchGuildJoin(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildJoin(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Melhor prática oficial: variável global ERR_GUILD_JOIN_S da Blizzard
-    local blizzardPattern = self:buildPatternFromTemplate(_G.ERR_GUILD_JOIN_S)
-    if blizzardPattern then
-        local name = clean:match("^" .. blizzardPattern .. "$")
-            or clean:match(blizzardPattern)
-            or clean:match("^" .. blizzardPattern:gsub("%%%.$", "") .. "$")
-            or clean:match(blizzardPattern:gsub("%%%.$", ""))
-        if name and name ~= "" then
-            return self:sanitizeCharacterName(name)
-        end
+    -- 1. Melhor prática oficial: padrão pré-compilado de ERR_GUILD_JOIN_S
+    local patterns = getCompiledGuildPatterns()
+    local name = matchSingleCompiled(clean, patterns.join)
+    if name and name ~= "" then
+        return self:sanitizeCharacterName(name)
     end
 
-    -- 2. Fallbacks em PT-BR e EN-US caso a global da Blizzard não esteja carregada
-    local fallbacks = {
-        "^(.+) entrou para a guilda",
-        "^(.+) entrou na guilda",
-        "^(.+) entra na guilda",
-        "^(.+) ingressou na guilda",
-        "^(.+) juntou%-se à guilda",
-        "^(.+) has joined the guild",
-    }
-    for _, fb in ipairs(fallbacks) do
-        local name = clean:match(fb)
-        if name and name ~= "" then
-            return self:sanitizeCharacterName(name)
+    -- 2. Fallbacks estáticos em PT-BR e EN-US
+    for i = 1, #GUILD_JOIN_FALLBACKS do
+        local fbName = clean:match(GUILD_JOIN_FALLBACKS[i])
+        if fbName and fbName ~= "" then
+            return self:sanitizeCharacterName(fbName)
         end
     end
 
@@ -1402,38 +1664,26 @@ end
 
 --- Extrai o nome do jogador convidado a partir da variável global ERR_GUILD_INVITE_S da Blizzard.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil
-function MemberController:matchGuildInvite(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildInvite(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Variável global ERR_GUILD_INVITE_S da Blizzard
-    local blizzardPattern = self:buildPatternFromTemplate(_G.ERR_GUILD_INVITE_S)
-    if blizzardPattern then
-        local target = clean:match("^" .. blizzardPattern .. "$")
-            or clean:match(blizzardPattern)
-            or clean:match("^" .. blizzardPattern:gsub("%%%.$", "") .. "$")
-            or clean:match(blizzardPattern:gsub("%%%.$", ""))
-        if target and target ~= "" then
-            return self:sanitizeCharacterName(target)
-        end
+    -- 1. Padrão pré-compilado de ERR_GUILD_INVITE_S
+    local patterns = getCompiledGuildPatterns()
+    local target = matchSingleCompiled(clean, patterns.invite)
+    if target and target ~= "" then
+        return self:sanitizeCharacterName(target)
     end
 
-    -- 2. Fallbacks em PT-BR e EN-US
-    local inviteFallbacks = {
-        "Você convidou (.+) para a guilda",
-        "Você convidou (.+) para entrar na guilda",
-        "You have invited (.+) to join the guild",
-    }
-    for _, fb in ipairs(inviteFallbacks) do
-        local target = clean:match(fb)
-        if target and target ~= "" then
-            return self:sanitizeCharacterName(target)
+    -- 2. Fallbacks estáticos em PT-BR e EN-US
+    for i = 1, #GUILD_INVITE_FALLBACKS do
+        local fbTarget = clean:match(GUILD_INVITE_FALLBACKS[i])
+        if fbTarget and fbTarget ~= "" then
+            return self:sanitizeCharacterName(fbTarget)
         end
     end
 
@@ -1442,116 +1692,43 @@ end
 
 --- Extrai o nome do membro expulso e de quem o expulsou a partir das mensagens do sistema da Blizzard.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil, string|nil @kickedName, kickerName
-function MemberController:matchGuildKick(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildKick(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil, nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Variável global oficial da Blizzard ERR_GUILD_REMOVE_SS
-    -- No WoW, ERR_GUILD_REMOVE_SS = "%s has been kicked out of the guild by %s." / "%s foi expulso da guilda por %s." / "O personagem %s foi expulso da guilda  %s."
-    if _G.ERR_GUILD_REMOVE_SS then
-        local removeTpl = _G.ERR_GUILD_REMOVE_SS
-        local cleanTpl = removeTpl:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-        for _, tplToTry in ipairs({ cleanTpl, removeTpl }) do
-            local tplLower = tplToTry:lower()
-            local isPassive = tplLower:find(" foi ") or tplLower:find(" has been ") or tplLower:find(" was ")
-                or tplLower:find(" por ") or tplLower:find(" by ")
-
-            local s = tplToTry
-            local hasPositional = s:find("%%1%$s") or s:find("%%2%$s")
-            if hasPositional then
-                if isPassive then
-                    s = s:gsub("%%1%$s", "___GM_TARGET___"):gsub("%%2%$s", "___GM_KICKER___")
-                else
-                    s = s:gsub("%%1%$s", "___GM_KICKER___"):gsub("%%2%$s", "___GM_TARGET___")
-                end
-            else
-                if isPassive then
-                    s = s:gsub("%%s", "___GM_TARGET___", 1):gsub("%%s", "___GM_KICKER___", 1)
-                else
-                    s = s:gsub("%%s", "___GM_KICKER___", 1):gsub("%%s", "___GM_TARGET___", 1)
+    -- 1. Padrões pré-compilados de ERR_GUILD_REMOVE_SS
+    local patterns = getCompiledGuildPatterns()
+    local kickCompiled = patterns.kick
+    if kickCompiled then
+        for i = 1, #kickCompiled do
+            local pat = kickCompiled[i]
+            local m1, m2 = clean:match(pat.exact)
+            if not m1 then
+                m1, m2 = clean:match(pat.plain)
+            end
+            if not m1 and pat.exactNoDot then
+                m1, m2 = clean:match(pat.exactNoDot)
+                if not m1 then
+                    m1, m2 = clean:match(pat.plainNoDot)
                 end
             end
-            s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
-            s = s:gsub("%s+", "%%s+")
-
-            local targetPos = s:find("___GM_TARGET___")
-            local kickerPos = s:find("___GM_KICKER___")
-
-            if targetPos and kickerPos then
-                if targetPos < kickerPos then
-                    s = s:gsub("___GM_TARGET___", "(.-)"):gsub("___GM_KICKER___", "(.+)")
-                    local kicked, kicker = clean:match("^" .. s .. "$")
-                    if not kicked then
-                        kicked, kicker = clean:match(s)
-                    end
-                    if not kicked then
-                        local sNoDot = s:gsub("%%%.$", "")
-                        kicked, kicker = clean:match("^" .. sNoDot .. "$")
-                        if not kicked then
-                            kicked, kicker = clean:match(sNoDot)
-                        end
-                    end
-                    if kicked and kicker and kicked ~= "" and kicker ~= "" then
-                        return self:sanitizeCharacterName(kicked), self:sanitizeCharacterName(kicker)
-                    end
+            if m1 and m2 and m1 ~= "" and m2 ~= "" then
+                if pat.targetFirst then
+                    return self:sanitizeCharacterName(m1), self:sanitizeCharacterName(m2)
                 else
-                    s = s:gsub("___GM_KICKER___", "(.-)"):gsub("___GM_TARGET___", "(.+)")
-                    local kicker, kicked = clean:match("^" .. s .. "$")
-                    if not kicker then
-                        kicker, kicked = clean:match(s)
-                    end
-                    if not kicker then
-                        local sNoDot = s:gsub("%%%.$", "")
-                        kicker, kicked = clean:match("^" .. sNoDot .. "$")
-                        if not kicker then
-                            kicker, kicked = clean:match(sNoDot)
-                        end
-                    end
-                    if kicked and kicker and kicked ~= "" and kicker ~= "" then
-                        return self:sanitizeCharacterName(kicked), self:sanitizeCharacterName(kicker)
-                    end
+                    return self:sanitizeCharacterName(m2), self:sanitizeCharacterName(m1)
                 end
             end
         end
     end
 
-    -- 2. Fallbacks diretos em Português e Inglês (Priorizando voz passiva oficial da Blizzard)
-    local kickPatterns = {
-        -- Voz passiva com "por" (ex: "X foi expulso da guilda por Y" / "X has been kicked out of the guild by Y"):
-        { pattern = "^(.-)%s+foi%s+expulso%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+expulsa%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+removido%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+removida%s+da%s+guilda%s+por%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-
-        -- Voz passiva sem "por" (ex: "X foi expulso da guilda  Y" no cliente PT-BR Classic):
-        { pattern = "^(.-)%s+foi%s+expulso%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+expulsa%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+removido%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+foi%s+removida%s+da%s+guilda%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-
-        { pattern = "^(.-)%s+has%s+been%s+kicked%s+out%s+of%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+has%s+been%s+kicked%s+from%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-        { pattern = "^(.-)%s+has%s+been%s+removed%s+from%s+the%s+guild%s+by%s+(.+)", kickedIdx = 1, kickerIdx = 2 },
-
-        -- Mensagens em primeira pessoa quando o próprio jogador expulsa alguém:
-        { pattern = "^Você%s+removeu%s+(.+)%s+da%s+guilda", kickedIdx = 1, isSelfKicker = true },
-        { pattern = "^Você%s+expulsou%s+(.+)%s+da%s+guilda", kickedIdx = 1, isSelfKicker = true },
-        { pattern = "^You%s+have%s+kicked%s+(.+)%s+from%s+the%s+guild", kickedIdx = 1, isSelfKicker = true },
-        { pattern = "^You%s+have%s+removed%s+(.+)%s+from%s+the%s+guild", kickedIdx = 1, isSelfKicker = true },
-
-        -- Voz ativa (ex: "Y removeu X da guilda"):
-        { pattern = "^(.-)%s+removeu%s+(.+)%s+da%s+guilda", kickerIdx = 1, kickedIdx = 2 },
-        { pattern = "^(.-)%s+expulsou%s+(.+)%s+da%s+guilda", kickerIdx = 1, kickedIdx = 2 },
-        { pattern = "^(.-)%s+has%s+kicked%s+(.+)%s+from%s+the%s+guild", kickerIdx = 1, kickedIdx = 2 },
-        { pattern = "^(.-)%s+removed%s+(.+)%s+from%s+the%s+guild", kickerIdx = 1, kickedIdx = 2 },
-    }
-    for _, item in ipairs(kickPatterns) do
+    -- 2. Fallbacks estáticos em Português e Inglês
+    for i = 1, #GUILD_KICK_FALLBACKS do
+        local item = GUILD_KICK_FALLBACKS[i]
         local m1, m2 = clean:match(item.pattern)
         if m1 then
             local kicked, kicker
@@ -1573,38 +1750,26 @@ end
 
 --- Extrai o nome do membro que saiu voluntariamente da guilda a partir das mensagens do sistema da Blizzard.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil
-function MemberController:matchGuildLeave(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildLeave(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Variável global ERR_GUILD_LEAVE_S ("%s has left the guild." / "%s saiu da guilda.")
-    local leavePattern = self:buildPatternFromTemplate(_G.ERR_GUILD_LEAVE_S)
-    if leavePattern then
-        local name = clean:match("^" .. leavePattern .. "$")
-            or clean:match(leavePattern)
-            or clean:match("^" .. leavePattern:gsub("%%%.$", "") .. "$")
-            or clean:match(leavePattern:gsub("%%%.$", ""))
-        if name and name ~= "" then
-            return self:sanitizeCharacterName(name)
-        end
+    -- 1. Padrão pré-compilado de ERR_GUILD_LEAVE_S
+    local patterns = getCompiledGuildPatterns()
+    local name = matchSingleCompiled(clean, patterns.leave)
+    if name and name ~= "" then
+        return self:sanitizeCharacterName(name)
     end
 
-    -- 2. Fallbacks diretos em Português e Inglês (apenas saída voluntária)
-    local leaveFallbacks = {
-        "^(.+) saiu da guilda",
-        "^(.+) deixou a guilda",
-        "^(.+) has left the guild",
-    }
-    for _, fb in ipairs(leaveFallbacks) do
-        local name = clean:match(fb)
-        if name and name ~= "" then
-            return self:sanitizeCharacterName(name)
+    -- 2. Fallbacks estáticos em Português e Inglês (apenas saída voluntária)
+    for i = 1, #GUILD_LEAVE_FALLBACKS do
+        local fbName = clean:match(GUILD_LEAVE_FALLBACKS[i])
+        if fbName and fbName ~= "" then
+            return self:sanitizeCharacterName(fbName)
         end
     end
 
@@ -1613,106 +1778,40 @@ end
 
 --- Extrai o nome do membro promovido, de quem o promoveu e o novo cargo a partir das mensagens do sistema da Blizzard.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil, string|nil, string|nil @promotedName, promoterName, newRank
-function MemberController:matchGuildPromote(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildPromote(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil, nil, nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Variável global oficial da Blizzard ERR_GUILD_PROMOTE_SSS
-    -- No WoW: "%s has promoted %s to %s." / "%s promoveu %s a %s." / "%s promoveu %s ao cargo de %s."
-    -- %1$s = Promoter (quem promoveu)
-    -- %2$s = Promoted (membro promovido)
-    -- %3$s = New Rank (novo cargo)
-    if _G.ERR_GUILD_PROMOTE_SSS then
-        local tpl = _G.ERR_GUILD_PROMOTE_SSS
-        local s = tpl
-        local hasPositional = s:find("%%1%$s") or s:find("%%2%$s") or s:find("%%3%$s")
-        if hasPositional then
-            s = s:gsub("%%1%$s", "___GM_PROMOTER___"):gsub("%%2%$s", "___GM_PROMOTED___"):gsub("%%3%$s", "___GM_RANK___")
-        else
-            s = s:gsub("%%s", "___GM_PROMOTER___", 1):gsub("%%s", "___GM_PROMOTED___", 1):gsub("%%s", "___GM_RANK___", 1)
-        end
-        s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
-
-        local pPromoter = s:find("___GM_PROMOTER___")
-        local pPromoted = s:find("___GM_PROMOTED___")
-        local pRank = s:find("___GM_RANK___")
-
-        if pPromoter and pPromoted and pRank then
-            local order = {
-                { pos = pPromoter, token = "___GM_PROMOTER___", key = "promoter" },
-                { pos = pPromoted, token = "___GM_PROMOTED___", key = "promoted" },
-                { pos = pRank,     token = "___GM_RANK___",     key = "rank" },
-            }
-            table.sort(order, function(a, b) return a.pos < b.pos end)
-            s = s:gsub(order[1].token, "(.-)"):gsub(order[2].token, "(.-)"):gsub(order[3].token, "(.+)")
-            local v1, v2, v3 = clean:match("^" .. s .. "$")
-            if not v1 then
-                v1, v2, v3 = clean:match(s)
-            end
-            if not v1 then
-                local sNoDot = s:gsub("%%%.$", "")
-                v1, v2, v3 = clean:match("^" .. sNoDot .. "$")
-                if not v1 then
-                    v1, v2, v3 = clean:match(sNoDot)
-                end
-            end
-            if v1 and v2 and v3 and v1 ~= "" and v2 ~= "" and v3 ~= "" then
-                local captured = {
-                    [order[1].key] = v1,
-                    [order[2].key] = v2,
-                    [order[3].key] = v3,
-                }
-                local promoter = captured.promoter
-                local promoted = captured.promoted
-                local rank = captured.rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
-                return self:sanitizeCharacterName(promoted), self:sanitizeCharacterName(promoter), rank
-            end
-        end
+    -- 1. Padrão pré-compilado de ERR_GUILD_PROMOTE_SSS
+    local patterns = getCompiledGuildPatterns()
+    local promoted, promoter, rank = matchTripleCompiled(clean, patterns.promote)
+    if promoted and promoter and rank then
+        rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+        return self:sanitizeCharacterName(promoted), self:sanitizeCharacterName(promoter), rank
     end
 
-    -- 2. Fallbacks diretos em Português e Inglês (primeira e terceira pessoa)
-    local promoPatterns = {
-        -- Primeira pessoa PT:
-        { pattern = "^Você promoveu (.+) ao cargo de (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
-        { pattern = "^Você promoveu (.+) a (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
-        { pattern = "^Você promoveu (.+) para (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
-
-        -- Primeira pessoa EN:
-        { pattern = "^You have promoted (.+) to the rank of (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
-        { pattern = "^You have promoted (.+) to (.+)", isSelf = true, promotedIdx = 1, rankIdx = 2 },
-
-        -- Terceira pessoa PT:
-        { pattern = "^(.-) promoveu (.+) ao cargo de (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) promoveu (.+) a (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) promoveu (.+) para (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
-
-        -- Terceira pessoa EN:
-        { pattern = "^(.-) has promoted (.+) to the rank of (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) has promoted (.+) to (.+)", promoterIdx = 1, promotedIdx = 2, rankIdx = 3 },
-    }
-
-    for _, item in ipairs(promoPatterns) do
+    -- 2. Fallbacks estáticos em Português e Inglês (primeira e terceira pessoa)
+    for i = 1, #GUILD_PROMOTE_FALLBACKS do
+        local item = GUILD_PROMOTE_FALLBACKS[i]
         local m1, m2, m3 = clean:match(item.pattern)
         if m1 and m2 then
-            local promoter, promoted, rank
+            local pPromoter, pPromoted, pRank
             if item.isSelf then
-                promoter = self:resolvePlayerFullName() or (UnitName and UnitName("player")) or ""
-                promoted = m1
-                rank = m2
+                pPromoter = self:resolvePlayerFullName() or (UnitName and UnitName("player")) or ""
+                pPromoted = m1
+                pRank = m2
             else
-                promoter = (item.promoterIdx == 1) and m1 or ((item.promoterIdx == 2) and m2 or m3)
-                promoted = (item.promotedIdx == 1) and m1 or ((item.promotedIdx == 2) and m2 or m3)
-                rank = (item.rankIdx == 1) and m1 or ((item.rankIdx == 2) and m2 or m3)
+                pPromoter = (item.promoterIdx == 1) and m1 or ((item.promoterIdx == 2) and m2 or m3)
+                pPromoted = (item.promotedIdx == 1) and m1 or ((item.promotedIdx == 2) and m2 or m3)
+                pRank = (item.rankIdx == 1) and m1 or ((item.rankIdx == 2) and m2 or m3)
             end
-            if promoted and promoted ~= "" and rank and rank ~= "" then
-                rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
-                return self:sanitizeCharacterName(promoted), self:sanitizeCharacterName(promoter), rank
+            if pPromoted and pPromoted ~= "" and pRank and pRank ~= "" then
+                pRank = pRank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+                return self:sanitizeCharacterName(pPromoted), self:sanitizeCharacterName(pPromoter), pRank
             end
         end
     end
@@ -1723,106 +1822,40 @@ end
 --- Extrai os nomes do membro rebaixado, de quem o rebaixou e do novo cargo a partir de mensagens de sistema do WoW.
 --- Retorna demotedName, demoterName, newRank caso compatível, ou nil, nil, nil caso contrário.
 ---@param message string
+---@param alreadySanitized boolean|nil
 ---@return string|nil, string|nil, string|nil
-function MemberController:matchGuildDemote(message)
-    if not message or isSecretValue(message) or type(message) ~= "string" or message == "" then
+function MemberController:matchGuildDemote(message, alreadySanitized)
+    local clean = alreadySanitized and message or sanitizeSystemChatMessage(message)
+    if not clean then
         return nil, nil, nil
     end
 
-    local clean = message:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
-    clean = clean:match("^%s*(.-)%s*$")
-    clean = clean:gsub("^[OoAa]%s+[Pp]ersonagem%s+", "")
-
-    -- 1. Variável global oficial da Blizzard ERR_GUILD_DEMOTE_SSS
-    -- No WoW: "%s has demoted %s to %s." / "%s rebaixou %s a %s." / "%s rebaixou %s ao cargo de %s."
-    -- %1$s = Demoter (quem rebaixou)
-    -- %2$s = Demoted (membro rebaixado)
-    -- %3$s = New Rank (novo cargo)
-    if _G.ERR_GUILD_DEMOTE_SSS then
-        local tpl = _G.ERR_GUILD_DEMOTE_SSS
-        local s = tpl
-        local hasPositional = s:find("%%1%$s") or s:find("%%2%$s") or s:find("%%3%$s")
-        if hasPositional then
-            s = s:gsub("%%1%$s", "___GM_DEMOTER___"):gsub("%%2%$s", "___GM_DEMOTED___"):gsub("%%3%$s", "___GM_RANK___")
-        else
-            s = s:gsub("%%s", "___GM_DEMOTER___", 1):gsub("%%s", "___GM_DEMOTED___", 1):gsub("%%s", "___GM_RANK___", 1)
-        end
-        s = s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
-
-        local pDemoter = s:find("___GM_DEMOTER___")
-        local pDemoted = s:find("___GM_DEMOTED___")
-        local pRank = s:find("___GM_RANK___")
-
-        if pDemoter and pDemoted and pRank then
-            local order = {
-                { pos = pDemoter, token = "___GM_DEMOTER___", key = "demoter" },
-                { pos = pDemoted, token = "___GM_DEMOTED___", key = "demoted" },
-                { pos = pRank,    token = "___GM_RANK___",    key = "rank" },
-            }
-            table.sort(order, function(a, b) return a.pos < b.pos end)
-            s = s:gsub(order[1].token, "(.-)"):gsub(order[2].token, "(.-)"):gsub(order[3].token, "(.+)")
-            local v1, v2, v3 = clean:match("^" .. s .. "$")
-            if not v1 then
-                v1, v2, v3 = clean:match(s)
-            end
-            if not v1 then
-                local sNoDot = s:gsub("%%%.$", "")
-                v1, v2, v3 = clean:match("^" .. sNoDot .. "$")
-                if not v1 then
-                    v1, v2, v3 = clean:match(sNoDot)
-                end
-            end
-            if v1 and v2 and v3 and v1 ~= "" and v2 ~= "" and v3 ~= "" then
-                local captured = {
-                    [order[1].key] = v1,
-                    [order[2].key] = v2,
-                    [order[3].key] = v3,
-                }
-                local demoter = captured.demoter
-                local demoted = captured.demoted
-                local rank = captured.rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
-                return self:sanitizeCharacterName(demoted), self:sanitizeCharacterName(demoter), rank
-            end
-        end
+    -- 1. Padrão pré-compilado de ERR_GUILD_DEMOTE_SSS
+    local patterns = getCompiledGuildPatterns()
+    local demoted, demoter, rank = matchTripleCompiled(clean, patterns.demote)
+    if demoted and demoter and rank then
+        rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+        return self:sanitizeCharacterName(demoted), self:sanitizeCharacterName(demoter), rank
     end
 
-    -- 2. Fallbacks diretos em Português e Inglês (primeira e terceira pessoa)
-    local demoPatterns = {
-        -- Primeira pessoa PT:
-        { pattern = "^Você rebaixou (.+) ao cargo de (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
-        { pattern = "^Você rebaixou (.+) a (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
-        { pattern = "^Você rebaixou (.+) para (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
-
-        -- Primeira pessoa EN:
-        { pattern = "^You have demoted (.+) to the rank of (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
-        { pattern = "^You have demoted (.+) to (.+)", isSelf = true, demotedIdx = 1, rankIdx = 2 },
-
-        -- Terceira pessoa PT:
-        { pattern = "^(.-) rebaixou (.+) ao cargo de (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) rebaixou (.+) a (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) rebaixou (.+) para (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
-
-        -- Terceira pessoa EN:
-        { pattern = "^(.-) has demoted (.+) to the rank of (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
-        { pattern = "^(.-) has demoted (.+) to (.+)", demoterIdx = 1, demotedIdx = 2, rankIdx = 3 },
-    }
-
-    for _, item in ipairs(demoPatterns) do
+    -- 2. Fallbacks estáticos em Português e Inglês (primeira e terceira pessoa)
+    for i = 1, #GUILD_DEMOTE_FALLBACKS do
+        local item = GUILD_DEMOTE_FALLBACKS[i]
         local m1, m2, m3 = clean:match(item.pattern)
         if m1 and m2 then
-            local demoter, demoted, rank
+            local pDemoter, pDemoted, pRank
             if item.isSelf then
-                demoter = self:resolvePlayerFullName() or (UnitName and UnitName("player")) or ""
-                demoted = m1
-                rank = m2
+                pDemoter = self:resolvePlayerFullName() or (UnitName and UnitName("player")) or ""
+                pDemoted = m1
+                pRank = m2
             else
-                demoter = (item.demoterIdx == 1) and m1 or ((item.demoterIdx == 2) and m2 or m3)
-                demoted = (item.demotedIdx == 1) and m1 or ((item.demotedIdx == 2) and m2 or m3)
-                rank = (item.rankIdx == 1) and m1 or ((item.rankIdx == 2) and m2 or m3)
+                pDemoter = (item.demoterIdx == 1) and m1 or ((item.demoterIdx == 2) and m2 or m3)
+                pDemoted = (item.demotedIdx == 1) and m1 or ((item.demotedIdx == 2) and m2 or m3)
+                pRank = (item.rankIdx == 1) and m1 or ((item.rankIdx == 2) and m2 or m3)
             end
-            if demoted and demoted ~= "" and rank and rank ~= "" then
-                rank = rank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
-                return self:sanitizeCharacterName(demoted), self:sanitizeCharacterName(demoter), rank
+            if pDemoted and pDemoted ~= "" and pRank and pRank ~= "" then
+                pRank = pRank:gsub("[%.,!]+$", ""):match("^%s*(.-)%s*$")
+                return self:sanitizeCharacterName(pDemoted), self:sanitizeCharacterName(pDemoter), pRank
             end
         end
     end
