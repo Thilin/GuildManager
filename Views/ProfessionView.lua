@@ -887,18 +887,38 @@ function ProfessionView:createBrowserContainer()
     end)
     self._recipeScroll = recipeScroll
 
+    centerInset.SetVerticalScroll = centerInset.SetVerticalScroll or function() end
+
     -- ScrollBar vertical
     local recipeScrollBar = CreateFrame("Slider", "GM_ProfRecipeScrollBar", centerInset, "UIPanelScrollBarTemplate")
     recipeScrollBar:SetPoint("TOPRIGHT", centerInset, "TOPRIGHT", -4, -120)
     recipeScrollBar:SetPoint("BOTTOMRIGHT", centerInset, "BOTTOMRIGHT", -4, 26)
     recipeScrollBar:SetWidth(16)
     recipeScrollBar:SetScript("OnValueChanged", function(_, val)
-        self._recipeOffset = math.floor(val)
+        self._recipeOffset = math.floor(val + 0.5)
         self:renderRecipeRows()
     end)
     recipeScrollBar:SetMinMaxValues(0, 1)
     recipeScrollBar:SetValueStep(1)
+    if recipeScrollBar.SetObeyStepOnDrag then recipeScrollBar:SetObeyStepOnDrag(true) end
     self._recipeScrollBar = recipeScrollBar
+
+    local recipeUpBtn = _G["GM_ProfRecipeScrollBarScrollUpButton"] or recipeScrollBar.ScrollUpButton
+    if recipeUpBtn then
+        recipeUpBtn:SetScript("OnClick", function()
+            local minV = recipeScrollBar:GetMinMaxValues()
+            local cur = math.floor((recipeScrollBar:GetValue() or 0) + 0.5)
+            recipeScrollBar:SetValue(math.max(minV or 0, cur - 1))
+        end)
+    end
+    local recipeDownBtn = _G["GM_ProfRecipeScrollBarScrollDownButton"] or recipeScrollBar.ScrollDownButton
+    if recipeDownBtn then
+        recipeDownBtn:SetScript("OnClick", function()
+            local _, maxV = recipeScrollBar:GetMinMaxValues()
+            local cur = math.floor((recipeScrollBar:GetValue() or 0) + 0.5)
+            recipeScrollBar:SetValue(math.min(maxV or 0, cur + 1))
+        end)
+    end
 
     -- Linhas de receitas visíveis (11 linhas)
     self._recipeRows = {}
@@ -2282,7 +2302,8 @@ function ProfessionView:getCrafterCandidates(query, recipe)
     local results = {}
     local seen = {}
 
-    local qClean = (query:match("^[^-]+") or query or ""):match("^%s*(.-)%s*$") or ""
+    local qStr = tostring(query or "")
+    local qClean = (qStr:match("^[^-]+") or qStr):match("^%s*(.-)%s*$") or ""
     local qLower = qClean:lower()
 
     local pService = _G.GM and _G.GM.professionService
@@ -2481,7 +2502,8 @@ end
 function ProfessionView:updateCrafterFeedback(text, recipe, precomputedCandidates)
     if not self._modalCrafterFeedback then return end
     local curL = (_G.GM and _G.GM.L) or _G.L or L
-    local clean = (text:match("^[^-]+") or text or ""):match("^%s*(.-)%s*$") or ""
+    local rawText = tostring(text or "")
+    local clean = (rawText:match("^[^-]+") or rawText):match("^%s*(.-)%s*$") or ""
     if clean == "" then
         self._modalCrafterFeedback:SetText(curL["PROF_CRAFTER_OPEN_ALL"] or "|cffaaaaaa(Aberto para qualquer artesão da guilda)|r")
         return
@@ -2512,7 +2534,8 @@ end
 function ProfessionView:updateCrafterSuggestions(text, precomputedCandidates)
     if not self._modalSuggestFrame then return end
     local curL = (_G.GM and _G.GM.L) or _G.L or L
-    local clean = (text:match("^[^-]+") or text or ""):match("^%s*(.-)%s*$") or ""
+    local rawText = tostring(text or "")
+    local clean = (rawText:match("^[^-]+") or rawText):match("^%s*(.-)%s*$") or ""
     if clean == "" then
         self._modalSuggestFrame:Hide()
         return

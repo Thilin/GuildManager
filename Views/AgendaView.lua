@@ -1172,8 +1172,9 @@ function AgendaView:createLeftPanel()
 
     selectedSection:EnableMouseWheel(true)
     selectedSection:SetScript("OnMouseWheel", function(_, delta)
-        local cur = scrollFrame:GetVerticalScroll()
-        scrollFrame:SetVerticalScroll(math.max(0, cur - (delta * 30)))
+        local cur = scrollFrame:GetVerticalScroll() or 0
+        local maxScroll = (scrollFrame.GetVerticalScrollRange and scrollFrame:GetVerticalScrollRange()) or 0
+        scrollFrame:SetVerticalScroll(math.max(0, math.min(maxScroll, cur - (delta * 30))))
     end)
 
     local emptyEventsText = selectedSection:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -1266,8 +1267,9 @@ function AgendaView:createRightPanel()
 
     rightPanel:EnableMouseWheel(true)
     rightPanel:SetScript("OnMouseWheel", function(_, delta)
-        local cur = scrollFrame:GetVerticalScroll()
-        scrollFrame:SetVerticalScroll(math.max(0, cur - (delta * 24)))
+        local cur = scrollFrame:GetVerticalScroll() or 0
+        local maxScroll = (scrollFrame.GetVerticalScrollRange and scrollFrame:GetVerticalScrollRange()) or 0
+        scrollFrame:SetVerticalScroll(math.max(0, math.min(maxScroll, cur - (delta * 24))))
     end)
 
     local emptyBirthdaysText = rightPanel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -2966,18 +2968,38 @@ function AgendaView:createInviteeModal()
         suggestFrame:SetBackdropBorderColor(PALETTE.FRAME_BORDER[1], PALETTE.FRAME_BORDER[2], PALETTE.FRAME_BORDER[3], 1.0)
     end
 
+    suggestFrame.SetVerticalScroll = suggestFrame.SetVerticalScroll or function() end
+
     local scrollBar = CreateFrame("Slider", "GM_AgendaInviteeSuggestScrollBar", suggestFrame, "UIPanelScrollBarTemplate")
     modal.suggestScrollBar = scrollBar
     scrollBar:SetPoint("TOPRIGHT", suggestFrame, "TOPRIGHT", -4, -18)
     scrollBar:SetPoint("BOTTOMRIGHT", suggestFrame, "BOTTOMRIGHT", -4, 18)
     scrollBar:SetWidth(14)
     scrollBar:SetScript("OnValueChanged", function(_, val)
-        modal.suggestOffset = math.floor(val)
+        modal.suggestOffset = math.floor(val + 0.5)
         self:renderInviteeSuggestions()
     end)
     scrollBar:SetMinMaxValues(0, 1)
     scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
     scrollBar:Hide()
+
+    local suggestUpBtn = _G["GM_AgendaInviteeSuggestScrollBarScrollUpButton"] or scrollBar.ScrollUpButton
+    if suggestUpBtn then
+        suggestUpBtn:SetScript("OnClick", function()
+            local minV = scrollBar:GetMinMaxValues()
+            local cur = math.floor((scrollBar:GetValue() or 0) + 0.5)
+            scrollBar:SetValue(math.max(minV or 0, cur - 1))
+        end)
+    end
+    local suggestDownBtn = _G["GM_AgendaInviteeSuggestScrollBarScrollDownButton"] or scrollBar.ScrollDownButton
+    if suggestDownBtn then
+        suggestDownBtn:SetScript("OnClick", function()
+            local _, maxV = scrollBar:GetMinMaxValues()
+            local cur = math.floor((scrollBar:GetValue() or 0) + 0.5)
+            scrollBar:SetValue(math.min(maxV or 0, cur + 1))
+        end)
+    end
 
     local suggestEmpty = suggestFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     suggestEmpty:SetPoint("CENTER", suggestFrame, "CENTER", 0, 0)
@@ -3160,8 +3182,9 @@ function AgendaView:createInviteeModal()
 
     listContainer:EnableMouseWheel(true)
     listContainer:SetScript("OnMouseWheel", function(_, delta)
-        local cur = scrollFrame:GetVerticalScroll()
-        scrollFrame:SetVerticalScroll(math.max(0, cur - (delta * 24)))
+        local cur = scrollFrame:GetVerticalScroll() or 0
+        local maxScroll = (scrollFrame.GetVerticalScrollRange and scrollFrame:GetVerticalScrollRange()) or 0
+        scrollFrame:SetVerticalScroll(math.max(0, math.min(maxScroll, cur - (delta * 24))))
     end)
 
     local emptyInvText = listContainer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -3208,7 +3231,7 @@ function AgendaView:filterInviteeCandidates(text)
 
         if not alreadyInvited and cleanLower:find(query, 1, true) then
             local isOnline = (type(m.isOnline) == "function" and m:isOnline()) or false
-            local startsWith = (cleanLower:find("^" .. query) ~= nil)
+            local startsWith = (cleanLower:sub(1, #query) == query)
             table.insert(candidates, {
                 member = m,
                 name = rawName,

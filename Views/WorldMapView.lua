@@ -1043,14 +1043,32 @@ function WorldMapView:initWorldMapUI()
     scrollBar:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -2, 18)
     scrollBar:SetWidth(16)
     scrollBar:SetScript("OnValueChanged", function(_, val)
-        self._scrollOffset = math.floor(val)
+        self._scrollOffset = math.floor(val + 0.5)
         self:refreshVisibleRows()
     end)
     scrollBar:SetMinMaxValues(0, 0)
     scrollBar:SetValueStep(1)
+    if scrollBar.SetObeyStepOnDrag then scrollBar:SetObeyStepOnDrag(true) end
     scrollBar:SetValue(0)
     scrollBar:Hide()
     self._scrollBar = scrollBar
+
+    local mapUpBtn = _G["GM_WorldMapPanelScrollBarScrollUpButton"] or scrollBar.ScrollUpButton
+    if mapUpBtn then
+        mapUpBtn:SetScript("OnClick", function()
+            local minV = scrollBar:GetMinMaxValues()
+            local cur = math.floor((scrollBar:GetValue() or 0) + 0.5)
+            scrollBar:SetValue(math.max(minV or 0, cur - 1))
+        end)
+    end
+    local mapDownBtn = _G["GM_WorldMapPanelScrollBarScrollDownButton"] or scrollBar.ScrollDownButton
+    if mapDownBtn then
+        mapDownBtn:SetScript("OnClick", function()
+            local _, maxV = scrollBar:GetMinMaxValues()
+            local cur = math.floor((scrollBar:GetValue() or 0) + 0.5)
+            scrollBar:SetValue(math.min(maxV or 0, cur + 1))
+        end)
+    end
 
     listContainer:EnableMouseWheel(true)
     listContainer:SetScript("OnMouseWheel", function(_, delta)

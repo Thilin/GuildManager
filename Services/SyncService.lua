@@ -1900,7 +1900,8 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
                 local msg = string.format("|cff00ff00[GuildManager]|r " .. fmt, recipeName ~= "" and recipeName or "Item", crafterDisplay)
                 print(msg)
                 if PlaySound then
-                    pcall(PlaySound, SOUNDKIT.UI_GUILD_BANK_DEPOSIT_MONEY or 8959)
+                    local soundId = (SOUNDKIT and SOUNDKIT.UI_GUILD_BANK_DEPOSIT_MONEY) or 8959
+                    pcall(PlaySound, soundId)
                 end
                 if RaidNotice_AddMessage and RaidWarningFrame then
                     pcall(RaidNotice_AddMessage, RaidWarningFrame, msg, { r = 0.0, g = 1.0, b = 0.0 })

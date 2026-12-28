@@ -603,17 +603,18 @@ function EventService:getUpcomingBirthdays(maxDays)
                 end
 
                 local daysUntil = 0
-                if time and todayMidnight > 0 then
-                    local targetMidnight = time({ year = targetYear, month = month, day = day, hour = 0, min = 0, sec = 0 })
+                local targetMidnight = (time and todayMidnight > 0) and time({ year = targetYear, month = month, day = day, hour = 0, min = 0, sec = 0 }) or nil
+                if targetMidnight then
                     daysUntil = math.floor((targetMidnight - todayMidnight) / 86400)
                     if daysUntil < 0 then daysUntil = 0 end
                 else
-                    -- Cálculo simplificado caso time() falhe
+                    -- Cálculo simplificado caso time() falhe ou retorne nil (ex.: data inválida / < 1970)
                     if targetYear == curYear then
                         daysUntil = (month - curMonth) * 30 + (day - curDay)
                     else
                         daysUntil = (12 - curMonth + month) * 30 + (day - curDay)
                     end
+                    if daysUntil < 0 then daysUntil = 0 end
                 end
 
                 if not lookahead or lookahead <= 0 or daysUntil <= lookahead then
@@ -783,8 +784,8 @@ function EventService:getUpcomingEvents(lookaheadDays)
         local formattedDate, m, d, y = self:parseEventDate(dStr)
         if formattedDate and m and d and y then
             local daysUntil = 0
-            if time and todayMidnight > 0 then
-                local evMidnight = time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 })
+            local evMidnight = (time and todayMidnight > 0) and time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 }) or nil
+            if evMidnight then
                 daysUntil = math.floor((evMidnight - todayMidnight) / 86400)
             else
                 if y == curYear then

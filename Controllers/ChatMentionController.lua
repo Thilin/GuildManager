@@ -708,20 +708,30 @@ function ChatMentionController:isCurrentPlayerOrAlt(targetName)
         return false
     end
 
-    local cleanTarget = targetName:match("^[^-]+"):lower():match("^%s*(.-)%s*$")
-    local cleanMyName = myName:match("^[^-]+"):lower():match("^%s*(.-)%s*$")
+    local function normalizeNameLower(raw)
+        if not raw or raw == "" then return "" end
+        local base = raw:match("^[^-]+") or raw
+        local trimmed = base:match("^%s*(.-)%s*$") or base
+        return trimmed:lower()
+    end
+
+    local cleanTarget = normalizeNameLower(targetName)
+    local cleanMyName = normalizeNameLower(myName)
+    if cleanTarget == "" or cleanMyName == "" then
+        return false
+    end
 
     -- 1. Tenta resolver nome completo (nome e sobrenome) do jogador local
     local myFullName = cleanMyName
     if self._memberService and self._memberService.resolvePlayerFullName then
         local resolved = self._memberService:resolvePlayerFullName()
         if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = resolved:match("^[^-]+"):lower():match("^%s*(.-)%s*$")
+            myFullName = normalizeNameLower(resolved)
         end
     elseif self._memberService and self._memberService.resolveFullName then
         local resolved = self._memberService:resolveFullName(myName)
         if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = resolved:match("^[^-]+"):lower():match("^%s*(.-)%s*$")
+            myFullName = normalizeNameLower(resolved)
         end
     end
 
@@ -751,7 +761,7 @@ function ChatMentionController:isCurrentPlayerOrAlt(targetName)
             for _, fMember in ipairs(family or {}) do
                 local fName = fMember:getName()
                 if fName and fName ~= "" then
-                    local fClean = fName:match("^[^-]+"):lower():match("^%s*(.-)%s*$")
+                    local fClean = normalizeNameLower(fName)
                     if cleanTarget:find("%s") then
                         if cleanTarget == fClean then
                             return true

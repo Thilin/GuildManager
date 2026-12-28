@@ -1310,7 +1310,7 @@ function AuditView:createUI()
                             if _G.GM and _G.GM.memberService then
                                 _G.GM.memberService:saveMember(m)
                             end
-                            self:refreshRows()
+                            self:renderRows()
                         end
                         return
                     end

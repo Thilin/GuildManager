@@ -686,7 +686,8 @@ function LocationService:isSelf(sender, rawFullName)
 
     -- 1. Se rawFullName (do payload da mensagem) foi fornecido, valida prioritariamente nome e sobrenome
     if rawFullName and rawFullName ~= "" then
-        local rClean = rawFullName:match("^([^-]+)"):lower():match("^%s*(.-)%s*$")
+        local rBase = rawFullName:match("^([^-]+)") or rawFullName
+        local rClean = (rBase:match("^%s*(.-)%s*$") or rBase):lower()
         if rClean ~= "" and mfLower ~= "" then
             if rClean:find("%s") and mfLower:find("%s") then
                 return rClean == mfLower
