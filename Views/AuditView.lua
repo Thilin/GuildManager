@@ -185,9 +185,22 @@ local function getTodayString()
     return ""
 end
 
---- Retorna o nome do jogador conectado no momento.
+--- Retorna o nome completo (nome e sobrenome, se disponível) do jogador conectado no momento.
 ---@return string
 local function getPlayerName()
+    local noScan = (InCombatLockdown and InCombatLockdown()) or false
+    if _G.GM and _G.GM.memberService and _G.GM.memberService.resolvePlayerFullName then
+        local full = _G.GM.memberService:resolvePlayerFullName(noScan)
+        if full and full ~= "" then
+            return full
+        end
+    end
+    if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalPlayerFullName then
+        local full = _G.GM.locationService:getLocalPlayerFullName()
+        if full and full ~= "" then
+            return full
+        end
+    end
     return UnitName and UnitName("player") or ""
 end
 
@@ -2780,8 +2793,9 @@ function AuditView:applyFilters()
         elseif filter == "ONLINE" then
             matchFilter = m:isOnline()
         elseif filter == "NO_RECRUITER" then
-            local rec = m:getRecruiter() or ""
-            matchFilter = (rec == "" or rec == "Desconhecido")
+            local rec = (m:getRecruiter() or ""):match("^%s*(.-)%s*$") or ""
+            local recLower = rec:lower()
+            matchFilter = (rec == "" or recLower == "desconhecido" or recLower == "unknown")
         elseif filter == "NO_OFFICER_NOTE" then
             if not isOfficer then
                 matchFilter = false

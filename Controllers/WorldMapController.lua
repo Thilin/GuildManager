@@ -332,6 +332,23 @@ function WorldMapController:_getMapMeta(currentMapID, currentMapName)
     return meta
 end
 
+local function isShortWordMatch(haystack, needle)
+    local escaped = needle:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    return ((" " .. haystack .. " "):find("[^%w]" .. escaped .. "[^%w]") ~= nil)
+end
+
+local function isZonePatternMatch(cleanMZone, zonePattern)
+    if cleanMZone == "" or zonePattern == "" then return false end
+    if cleanMZone == zonePattern then return true end
+    if #zonePattern <= 3 then
+        return isShortWordMatch(cleanMZone, zonePattern)
+    end
+    if #cleanMZone <= 3 then
+        return isShortWordMatch(zonePattern, cleanMZone)
+    end
+    return (cleanMZone:find(zonePattern, 1, true) ~= nil) or (zonePattern:find(cleanMZone, 1, true) ~= nil)
+end
+
 --- Verifica se a zona do membro pertence à região, continente ou mundo visualizado no mapa.
 ---@param memberZone string|nil
 ---@param currentMapName string
@@ -366,7 +383,7 @@ function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID
             local patterns = CONTINENT_ZONES[continentKey]
             for i = 1, #patterns do
                 local zonePattern = patterns[i]
-                if cleanMZone == zonePattern or cleanMZone:find(zonePattern, 1, true) or zonePattern:find(cleanMZone, 1, true) then
+                if isZonePatternMatch(cleanMZone, zonePattern) then
                     matched = true
                     break
                 end
@@ -377,7 +394,7 @@ function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID
             local children = meta.cleanChildren
             for i = 1, #children do
                 local cleanChild = children[i]
-                if cleanMZone == cleanChild or cleanMZone:find(cleanChild, 1, true) or cleanChild:find(cleanMZone, 1, true) then
+                if isZonePatternMatch(cleanMZone, cleanChild) then
                     matched = true
                     break
                 end
@@ -387,7 +404,7 @@ function WorldMapController:isZoneMatch(memberZone, currentMapName, currentMapID
         -- 3. Visão de Zona específica regular
         local cleanCurrent = meta.cleanCurrent
         if cleanCurrent ~= "" then
-            if cleanMZone == cleanCurrent or cleanCurrent:find(cleanMZone, 1, true) or cleanMZone:find(cleanCurrent, 1, true) then
+            if isZonePatternMatch(cleanMZone, cleanCurrent) then
                 matched = true
             end
         end
