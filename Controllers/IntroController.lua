@@ -378,23 +378,30 @@ function IntroController:onTutorialSkipped()
 end
 
 --- Verifica se o jogador está em guilda e se deve exibir a introdução ou o aviso de sem guilda.
-function IntroController:checkGuildAndIntroStatus()
+---@param allowNoGuildDialog boolean|nil @Controla se o popup "Sem Guilda" pode ser aberto nesta verificação
+function IntroController:checkGuildAndIntroStatus(allowNoGuildDialog)
     local inGuild = false
     if IsInGuild then
         inGuild = (IsInGuild() == true)
     end
 
+    self._lastKnownInGuild = inGuild
+
     if not inGuild then
-        -- O jogador não está em guilda: fecha o tutorial/role prompt e exibe a tela de aviso de sem guilda
+        -- O jogador não está em guilda: fecha o tutorial/role prompt e exibe o aviso apenas se permitido (login/reload inicial ou saída de guilda)
         if self._introView then
             self._introView:hide()
             self._introView:hideRolePrompt()
-            self._introView:showNoGuildDialog()
+            if allowNoGuildDialog ~= false and not self._noGuildDialogShownThisSession then
+                self._noGuildDialogShownThisSession = true
+                self._introView:showNoGuildDialog()
+            end
         end
         return
     end
 
-    -- O jogador está em guilda: fecha o aviso de sem guilda caso estivesse aberto
+    -- O jogador está em guilda: libera flag de aviso para eventual saída futura e fecha o diálogo caso estivesse aberto
+    self._noGuildDialogShownThisSession = false
     if self._introView then
         self._introView:hideNoGuildDialog()
     end
@@ -449,11 +456,15 @@ end
 function IntroController:initHooks()
     SLASH_GUILDMANAGER_INTRO1 = "/gmtutorial"
     SLASH_GUILDMANAGER_INTRO2 = "/gmintro"
-    SLASH_GUILDMANAGER_INTRO3 = "/gmtutorialreset"
     SlashCmdList["GUILDMANAGER_INTRO"] = function(msg)
         local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
         local isReset = (arg == "reset" or arg == "reiniciar" or arg == "limpar")
         self:showTutorial(isReset)
+    end
+
+    SLASH_GUILDMANAGER_INTRO_RESET1 = "/gmtutorialreset"
+    SlashCmdList["GUILDMANAGER_INTRO_RESET"] = function()
+        self:showTutorial(true)
     end
 
     SLASH_GUILDMANAGER_ROLE1 = "/gmrole"
@@ -468,25 +479,47 @@ function IntroController:initHooks()
         eventFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
         eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
-        eventFrame:SetScript("OnEvent", function(_, event)
+        eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2)
             if event == "PLAYER_ENTERING_WORLD" then
+                local isInitialLogin = (arg1 == true)
+                local isReloadingUi = (arg2 == true)
+                -- Executa verificação de login/popup "Sem Guilda" apenas no login/reload inicial (não em portais/loading screens)
+                if self._hasCheckedOnLogin then
+                    return
+                end
+                if arg1 ~= nil and arg2 ~= nil and not (isInitialLogin or isReloadingUi) then
+                    return
+                end
+                self._hasCheckedOnLogin = true
+
                 -- Aguarda brevemente para que o cliente do WoW receba a confirmação de guilda do servidor
                 if C_Timer and C_Timer.After then
                     C_Timer.After(2.5, function()
-                        self:checkGuildAndIntroStatus()
+                        self:checkGuildAndIntroStatus(true)
                     end)
                 else
-                    self:checkGuildAndIntroStatus()
+                    self:checkGuildAndIntroStatus(true)
                 end
             elseif event == "PLAYER_GUILD_UPDATE" then
+                -- Ignora eventos de outros jogadores
+                if arg1 and arg1 ~= "player" then
+                    return
+                end
                 -- Disparado quando o jogador entra ou sai de uma guilda
+                local wasInGuild = self._lastKnownInGuild
+                local nowInGuild = (IsInGuild and IsInGuild() == true) or false
+                if wasInGuild == false and not nowInGuild then
+                    -- Continua sem guilda: não reabre o popup dispensado
+                    return
+                end
                 self._birthdayAppliedThisSession = false
+                local justLeftGuild = (wasInGuild == true and not nowInGuild)
                 if C_Timer and C_Timer.After then
                     C_Timer.After(1.0, function()
-                        self:checkGuildAndIntroStatus()
+                        self:checkGuildAndIntroStatus(justLeftGuild)
                     end)
                 else
-                    self:checkGuildAndIntroStatus()
+                    self:checkGuildAndIntroStatus(justLeftGuild)
                 end
             elseif event == "PLAYER_REGEN_ENABLED" then
                 if self._pendingRolePromptAfterCombat then

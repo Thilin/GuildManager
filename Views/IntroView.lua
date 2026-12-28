@@ -1377,10 +1377,15 @@ function IntroView:createStep7UI(parent)
     self._birthdayStatusTxt = statusTxt
 
     -- Validação e auto-formatação ao digitar
-    bdayEB:SetScript("OnTextChanged", function(box)
+    bdayEB._lastLen = 0
+    bdayEB:SetScript("OnTextChanged", function(box, isUserInput)
         local raw = box:GetText() or ""
-        -- Auto insere barra se o usuário digitou 2 dígitos numéricos
-        if raw:match("^%d%d$") and not raw:find("/") then
+        local lastLen = box._lastLen or 0
+        box._lastLen = #raw
+
+        -- Auto insere barra apenas quando o usuário digita o 2º dígito (crescimento), permitindo apagar com Backspace
+        if isUserInput == true and #raw == 2 and lastLen < 2 and raw:match("^%d%d$") then
+            box._lastLen = 3
             box:SetText(raw .. "/")
             box:SetCursorPosition(3)
             return
