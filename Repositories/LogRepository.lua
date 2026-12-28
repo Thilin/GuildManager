@@ -3,13 +3,18 @@
 LogRepository = {}
 LogRepository.__index = LogRepository
 
+LogRepository.DEFAULT_MAX_LOGS = 4000
+LogRepository.CAP_HYSTERESIS = 200
+
 --- Construtor do repositório de logs.
 ---@param db table @Tabela raiz do banco de dados persistente (GM_DB)
+---@param maxLogs number|nil @Teto máximo opcional de logs mantidos (padrão: DEFAULT_MAX_LOGS)
 ---@return LogRepository
-function LogRepository:new(db)
+function LogRepository:new(db, maxLogs)
     local instance = setmetatable({}, self)
 
     instance._db = db or {}
+    instance._maxLogs = (tonumber(maxLogs) and tonumber(maxLogs) > 0) and tonumber(maxLogs) or LogRepository.DEFAULT_MAX_LOGS
     if type(instance._db.logs) ~= "table" then
         instance._db.logs = {}
     end
@@ -53,6 +58,12 @@ function LogRepository:save(log)
     local newId = #self._db.logs
     serialized.id = newId
     log:setId(newId)
+
+    local maxLogs = self._maxLogs or LogRepository.DEFAULT_MAX_LOGS
+    if maxLogs and maxLogs > 0 and newId > (maxLogs + LogRepository.CAP_HYSTERESIS) then
+        self:enforceCap(maxLogs)
+        log:setId(#self._db.logs)
+    end
 
     return true
 end
@@ -135,15 +146,21 @@ function LogRepository:findRecentLeaveLog(name, withinSeconds)
     local lowerName = name:lower()
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and (rawData.event == "LEAVED" or rawData.event == "LEFT") then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local logTime = rawData.timestamp or 0
-                if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                    rawData.id = rawData.id or i
-                    return Log:new(rawData)
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if (rawData.event == "LEAVED" or rawData.event == "LEFT") then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                        rawData.id = rawData.id or i
+                        return Log:new(rawData)
+                    end
                 end
             end
         end
@@ -164,15 +181,21 @@ function LogRepository:findRecentKickLog(name, withinSeconds)
     local lowerName = name:lower()
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and rawData.event == "KICK" then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local logTime = rawData.timestamp or 0
-                if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                    rawData.id = rawData.id or i
-                    return Log:new(rawData), i
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if rawData.event == "KICK" then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                        rawData.id = rawData.id or i
+                        return Log:new(rawData), i
+                    end
                 end
             end
         end
@@ -251,15 +274,21 @@ function LogRepository:findRecentRejoinLog(name, withinSeconds)
     local lowerName = name:lower()
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and (rawData.event == "REJOINED" or rawData.event == (LogEvent and LogEvent.REJOINED)) then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local logTime = rawData.timestamp or 0
-                if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                    rawData.id = rawData.id or i
-                    return Log:new(rawData), i
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if (rawData.event == "REJOINED" or rawData.event == (LogEvent and LogEvent.REJOINED)) then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                        rawData.id = rawData.id or i
+                        return Log:new(rawData), i
+                    end
                 end
             end
         end
@@ -397,23 +426,29 @@ function LogRepository:findRecentPromotionLog(name, newRank, withinSeconds)
     local lowerRank = (newRank and newRank ~= "") and newRank:lower() or nil
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and (rawData.event == "PROMOTION" or rawData.event == LogEvent.PROMOTION) then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local matchRank = true
-                if lowerRank then
-                    local rawRank = (rawData.newRank or ""):lower()
-                    if rawRank ~= "" and rawRank ~= lowerRank then
-                        matchRank = false
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if (rawData.event == "PROMOTION" or rawData.event == LogEvent.PROMOTION) then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    local matchRank = true
+                    if lowerRank then
+                        local rawRank = (rawData.newRank or ""):lower()
+                        if rawRank ~= "" and rawRank ~= lowerRank then
+                            matchRank = false
+                        end
                     end
-                end
-                if matchRank then
-                    local logTime = rawData.timestamp or 0
-                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                        rawData.id = rawData.id or i
-                        return Log:new(rawData), i
+                    if matchRank then
+                        if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                            rawData.id = rawData.id or i
+                            return Log:new(rawData), i
+                        end
                     end
                 end
             end
@@ -478,23 +513,29 @@ function LogRepository:findRecentDemotionLog(name, newRank, withinSeconds)
     local lowerRank = (newRank and newRank ~= "") and newRank:lower() or nil
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and (rawData.event == "DEMOTION" or rawData.event == LogEvent.DEMOTION) then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local matchRank = true
-                if lowerRank then
-                    local rawRank = (rawData.newRank or ""):lower()
-                    if rawRank ~= "" and rawRank ~= lowerRank then
-                        matchRank = false
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if (rawData.event == "DEMOTION" or rawData.event == LogEvent.DEMOTION) then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    local matchRank = true
+                    if lowerRank then
+                        local rawRank = (rawData.newRank or ""):lower()
+                        if rawRank ~= "" and rawRank ~= lowerRank then
+                            matchRank = false
+                        end
                     end
-                end
-                if matchRank then
-                    local logTime = rawData.timestamp or 0
-                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                        rawData.id = rawData.id or i
-                        return Log:new(rawData), i
+                    if matchRank then
+                        if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                            rawData.id = rawData.id or i
+                            return Log:new(rawData), i
+                        end
                     end
                 end
             end
@@ -586,25 +627,36 @@ function LogRepository:removeInvalidJoinedLogs(memberService)
         return 0
     end
 
+    local logs = self._db.logs
+    local total = #logs
+    local writeIdx = 0
     local removedCount = 0
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
+
+    for i = 1, total do
+        local rawData = logs[i]
+        local remove = false
         if rawData and (rawData.event == "JOINED" or rawData.event == "join") then
             local name = rawData.name or ""
             local member = memberService:getMember(name)
             -- Se o membro nem existe no banco de membros, ele nunca esteve no roster da guilda
             if not member then
-                table.remove(self._db.logs, i)
-                removedCount = removedCount + 1
+                remove = true
             end
+        end
+
+        if remove then
+            removedCount = removedCount + 1
+        else
+            writeIdx = writeIdx + 1
+            if rawData then
+                rawData.id = writeIdx
+            end
+            logs[writeIdx] = rawData
         end
     end
 
-    -- Re-indexa os IDs após a remoção
-    if removedCount > 0 then
-        for idx, rawData in ipairs(self._db.logs) do
-            rawData.id = idx
-        end
+    for i = writeIdx + 1, total do
+        logs[i] = nil
     end
 
     return removedCount
@@ -620,11 +672,15 @@ function LogRepository:removeInvalidLeftLogs(memberService, activeRosterNames)
         return 0
     end
 
+    local logs = self._db.logs
+    local total = #logs
+
     -- Pre-indexa logs do tipo JOINED em O(N) para consultas O(1) imediatas
     local joinedByName = {}
     local joinedByGuid = {}
-    for idx, rawData in ipairs(self._db.logs) do
-        if rawData.event == "JOINED" or rawData.event == "join" or (LogEvent and rawData.event == LogEvent.JOINED) then
+    for idx = 1, total do
+        local rawData = logs[idx]
+        if rawData and (rawData.event == "JOINED" or rawData.event == "join" or (LogEvent and rawData.event == LogEvent.JOINED)) then
             if rawData.name and rawData.name ~= "" then
                 joinedByName[rawData.name:lower()] = rawData
             end
@@ -634,9 +690,13 @@ function LogRepository:removeInvalidLeftLogs(memberService, activeRosterNames)
         end
     end
 
+    local writeIdx = 0
     local removedCount = 0
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
+    for i = 1, total do
+        local rawData = logs[i]
+        local isFalsePositive = false
+        local affectedMember = nil
+
         if rawData and (rawData.event == "LEFT" or rawData.event == "LEAVED" or (LogEvent and rawData.event == LogEvent.LEFT)) then
             local name = rawData.name or ""
             local lowerName = name:lower()
@@ -646,7 +706,6 @@ function LogRepository:removeInvalidLeftLogs(memberService, activeRosterNames)
             if isInRoster then
                 local mGuid = member and member:getGuid()
                 local rawJoined = joinedByName[lowerName] or (mGuid and mGuid ~= "" and joinedByGuid[mGuid])
-                local isFalsePositive = false
 
                 if rawJoined then
                     local leftTime = rawData.timestamp or 0
@@ -671,26 +730,32 @@ function LogRepository:removeInvalidLeftLogs(memberService, activeRosterNames)
                 end
 
                 if isFalsePositive then
-                    table.remove(self._db.logs, i)
-                    removedCount = removedCount + 1
-
-                    if member then
-                        member:setInGuild(true)
-                        member:setDateLeft("")
-                        if (member:getTimesLeft() or 0) > 0 then
-                            member:setTimesLeft(math.max(0, member:getTimesLeft() - 1))
-                        end
-                        memberService:saveMember(member)
-                    end
+                    affectedMember = member
                 end
             end
         end
+
+        if isFalsePositive then
+            removedCount = removedCount + 1
+            if affectedMember then
+                affectedMember:setInGuild(true)
+                affectedMember:setDateLeft("")
+                if (affectedMember:getTimesLeft() or 0) > 0 then
+                    affectedMember:setTimesLeft(math.max(0, affectedMember:getTimesLeft() - 1))
+                end
+                memberService:saveMember(affectedMember)
+            end
+        else
+            writeIdx = writeIdx + 1
+            if rawData then
+                rawData.id = writeIdx
+            end
+            logs[writeIdx] = rawData
+        end
     end
 
-    if removedCount > 0 then
-        for idx, rawData in ipairs(self._db.logs) do
-            rawData.id = idx
-        end
+    for i = writeIdx + 1, total do
+        logs[i] = nil
     end
 
     return removedCount
@@ -711,32 +776,43 @@ function LogRepository:cleanInvertedKickLogs(memberService)
     end
     local myLower = myName:lower()
 
+    local logs = self._db.logs
+    local total = #logs
+    local writeIdx = 0
     local removedCount = 0
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
+
+    for i = 1, total do
+        local rawData = logs[i]
+        local remove = false
         if rawData and rawData.event == "KICK" then
             local name = rawData.name or ""
             if name:lower() == myLower then
-                table.remove(self._db.logs, i)
-                removedCount = removedCount + 1
-
-                local myMember = memberService:getMember(myName)
-                if myMember and not myMember:isInGuild() then
-                    myMember:setInGuild(true)
-                    myMember:setDateLeft("")
-                    if (myMember:getTimesLeft() or 0) > 0 then
-                        myMember:setTimesLeft(math.max(0, myMember:getTimesLeft() - 1))
-                    end
-                    memberService:saveMember(myMember)
-                end
+                remove = true
             end
+        end
+
+        if remove then
+            removedCount = removedCount + 1
+            local myMember = memberService:getMember(myName)
+            if myMember and not myMember:isInGuild() then
+                myMember:setInGuild(true)
+                myMember:setDateLeft("")
+                if (myMember:getTimesLeft() or 0) > 0 then
+                    myMember:setTimesLeft(math.max(0, myMember:getTimesLeft() - 1))
+                end
+                memberService:saveMember(myMember)
+            end
+        else
+            writeIdx = writeIdx + 1
+            if rawData then
+                rawData.id = writeIdx
+            end
+            logs[writeIdx] = rawData
         end
     end
 
-    if removedCount > 0 then
-        for idx, rawData in ipairs(self._db.logs) do
-            rawData.id = idx
-        end
+    for i = writeIdx + 1, total do
+        logs[i] = nil
     end
 
     return removedCount
@@ -797,13 +873,21 @@ function LogRepository:cleanDuplicateKickAndLeaveLogs(memberService)
     end
 
     if removedCount > 0 then
-        for i = #self._db.logs, 1, -1 do
-            if toRemove[i] then
-                table.remove(self._db.logs, i)
+        local logs = self._db.logs
+        local total = #logs
+        local writeIdx = 0
+        for i = 1, total do
+            if not toRemove[i] then
+                writeIdx = writeIdx + 1
+                local rawData = logs[i]
+                if rawData then
+                    rawData.id = writeIdx
+                end
+                logs[writeIdx] = rawData
             end
         end
-        for idx, rawData in ipairs(self._db.logs) do
-            rawData.id = idx
+        for i = writeIdx + 1, total do
+            logs[i] = nil
         end
 
         -- Ajusta o timesLeft dos membros caso tenham sido inflacionados pelas duplicatas removidas
@@ -840,17 +924,23 @@ function LogRepository:findRecentNoteLog(name, event, newNote, withinSeconds)
     local now = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
     local threshold = withinSeconds or 15
     local evtStr = tostring(event or "")
+    local logs = self._db.logs
 
-    for i = #self._db.logs, 1, -1 do
-        local rawData = self._db.logs[i]
-        if rawData and (rawData.event == evtStr or (LogEvent and rawData.event == LogEvent[evtStr])) then
-            if rawData.name and rawData.name:lower() == lowerName then
-                local rawNewNote = tostring(rawData.newNote or "")
-                if rawNewNote == targetNote then
-                    local logTime = rawData.timestamp or 0
-                    if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
-                        rawData.id = rawData.id or i
-                        return Log:new(rawData), i
+    for i = #logs, 1, -1 do
+        local rawData = logs[i]
+        if rawData then
+            local logTime = tonumber(rawData.timestamp) or 0
+            if logTime > 0 and now > 0 and (now - logTime) > threshold then
+                break
+            end
+            if (rawData.event == evtStr or (LogEvent and rawData.event == LogEvent[evtStr])) then
+                if rawData.name and rawData.name:lower() == lowerName then
+                    local rawNewNote = tostring(rawData.newNote or "")
+                    if rawNewNote == targetNote then
+                        if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
+                            rawData.id = rawData.id or i
+                            return Log:new(rawData), i
+                        end
                     end
                 end
             end
@@ -897,14 +987,7 @@ function LogRepository:hasNoteLog(name, event, newNote, eventTimestamp)
     return false
 end
 
---- Retorna a quantidade total de logs salvos no banco.
----@return number
-function LogRepository:count()
-    if type(self._db.logs) ~= "table" then return 0 end
-    return #self._db.logs
-end
-
---- Remove registros de logs mais antigos que o timestamp fornecido.
+--- Remove registros de logs mais antigos que o timestamp fornecido, compactando in-place em O(N) e renumerando raw.id.
 ---@param cutoffTimestamp number
 ---@return number @Quantidade de registros removidos
 function LogRepository:purgeOlderThan(cutoffTimestamp)
@@ -912,19 +995,63 @@ function LogRepository:purgeOlderThan(cutoffTimestamp)
         return 0
     end
 
-    local kept = {}
+    local logs = self._db.logs
+    local total = #logs
+    local writeIdx = 0
     local purged = 0
-    for _, raw in ipairs(self._db.logs) do
-        local ts = tonumber(raw.timestamp) or 0
-        if ts >= cutoffTimestamp then
-            table.insert(kept, raw)
+
+    for i = 1, total do
+        local raw = logs[i]
+        local ts = raw and (tonumber(raw.timestamp) or 0) or 0
+        if raw and ts >= cutoffTimestamp then
+            writeIdx = writeIdx + 1
+            raw.id = writeIdx
+            logs[writeIdx] = raw
         else
             purged = purged + 1
         end
     end
 
-    self._db.logs = kept
+    for i = writeIdx + 1, total do
+        logs[i] = nil
+    end
+
     return purged
+end
+
+--- Garante o teto máximo de logs mantidos em memória/SavedVariables, removendo os mais antigos em O(N) e renumerando raw.id.
+---@param maxLogs number|nil
+---@return number @Quantidade de registros removidos
+function LogRepository:enforceCap(maxLogs)
+    if type(self._db.logs) ~= "table" then
+        return 0
+    end
+
+    local limit = tonumber(maxLogs) or self._maxLogs or LogRepository.DEFAULT_MAX_LOGS
+    if not limit or limit <= 0 then
+        return 0
+    end
+
+    local logs = self._db.logs
+    local total = #logs
+    local excess = total - limit
+    if excess <= 0 then
+        return 0
+    end
+
+    for i = 1, limit do
+        local raw = logs[i + excess]
+        if raw then
+            raw.id = i
+        end
+        logs[i] = raw
+    end
+
+    for i = limit + 1, total do
+        logs[i] = nil
+    end
+
+    return excess
 end
 
 --- Verifica se o personagem já possui qualquer log de JOINED ou REJOINED no banco de dados.
@@ -1045,20 +1172,25 @@ function LogRepository:cleanDuplicateAndSpuriousLogs(memberService)
         end
     end
 
-    -- Executa a remoção
+    -- Executa a remoção in-place em O(N) e renumera IDs em uma única passada
+    local total = #logs
+    local writeIdx = 0
     local removedCount = 0
-    for i = #logs, 1, -1 do
+    for i = 1, total do
         if toRemove[i] then
-            table.remove(logs, i)
             removedCount = removedCount + 1
+        else
+            writeIdx = writeIdx + 1
+            local rawData = logs[i]
+            if rawData then
+                rawData.id = writeIdx
+            end
+            logs[writeIdx] = rawData
         end
     end
 
-    -- Renumera IDs
-    if removedCount > 0 then
-        for idx, rawData in ipairs(logs) do
-            rawData.id = idx
-        end
+    for i = writeIdx + 1, total do
+        logs[i] = nil
     end
 
     -- Corrige o timesLeft apenas na proporção de eventos LEFT duplicados efetivamente removidos

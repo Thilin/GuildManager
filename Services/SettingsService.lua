@@ -126,6 +126,7 @@ function SettingsService:new(db, logRepository, memberService, guildRosterServic
     instance._memberService = memberService
     instance._guildRosterService = guildRosterService
     instance._listeners = {}
+    instance._autoPurgedLogTables = setmetatable({}, { __mode = "k" })
 
     -- Carrega entidade GMSettings mesclando com os dados persistidos na raiz
     instance._settings = GMSettings:new(instance._db.settings)
@@ -138,6 +139,9 @@ function SettingsService:new(db, logRepository, memberService, guildRosterServic
     end
     -- Garante sincronismo inicial dos dados preservando metadados
     instance:save()
+
+    -- Aplica purge automático por retenção e teto máximo no startup
+    instance:runStartupLogPurge()
 
     return instance
 end
@@ -183,6 +187,7 @@ function SettingsService:setGuildDatabase(guildDb)
     self._guildDb = isPersistedGuild and guildDb or nil
     if self._guildDb then
         self:_loadGuildScopedSettings(self._guildDb)
+        self:runStartupLogPurge()
     end
 end
 
@@ -284,21 +289,50 @@ function SettingsService:notifyListeners(key, val)
     end
 end
 
---- Executa limpeza de logs antigos com base na retenção configurada.
+--- Executa purge automático de logs no startup/troca de guilda (uma vez por tabela de logs na sessão).
 ---@return number @Quantidade de registros removidos
-function SettingsService:purgeOldLogs()
-    if not self._logRepository or not self._logRepository.purgeOlderThan then
+function SettingsService:runStartupLogPurge()
+    if not self._logRepository then
+        return 0
+    end
+    local rawLogs = self._logRepository.getAllRaw and self._logRepository:getAllRaw()
+    if type(rawLogs) ~= "table" or #rawLogs == 0 then
+        return 0
+    end
+    if not self._autoPurgedLogTables then
+        self._autoPurgedLogTables = setmetatable({}, { __mode = "k" })
+    end
+    if self._autoPurgedLogTables[rawLogs] then
+        return 0
+    end
+    self._autoPurgedLogTables[rawLogs] = true
+    return self:purgeOldLogs()
+end
+
+--- Executa limpeza de logs antigos com base na retenção configurada e aplica teto máximo de logs.
+---@param maxLogs number|nil @Teto máximo opcional (padrão: LogRepository.DEFAULT_MAX_LOGS)
+---@return number @Quantidade de registros removidos
+function SettingsService:purgeOldLogs(maxLogs)
+    if not self._logRepository then
         return 0
     end
 
-    local days = self._settings:getLogRetentionDays()
-    if days <= 0 then
-        -- 0 = Ilimitado (não apaga nada)
-        return 0
+    local purged = 0
+    local days = self._settings and self._settings.getLogRetentionDays and self._settings:getLogRetentionDays() or 0
+    if days > 0 and self._logRepository.purgeOlderThan then
+        local now = (GetServerTime and GetServerTime()) or (time and time()) or 0
+        if now > 0 then
+            local cutoff = now - (days * 86400)
+            purged = purged + self._logRepository:purgeOlderThan(cutoff)
+        end
     end
 
-    local cutoff = time() - (days * 86400)
-    return self._logRepository:purgeOlderThan(cutoff)
+    if self._logRepository.enforceCap then
+        local limit = maxLogs or (LogRepository and LogRepository.DEFAULT_MAX_LOGS) or 4000
+        purged = purged + self._logRepository:enforceCap(limit)
+    end
+
+    return purged
 end
 
 --- Retorna estatísticas gerais da guilda e do Addon para exibição informativa.
