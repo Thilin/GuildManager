@@ -5,8 +5,17 @@
 ChatMentionController = {}
 ChatMentionController.__index = ChatMentionController
 
+local MEMBER_CACHE_TTL = 45.0
+
 local function compareEmpty(v)
     return v == ""
+end
+
+local function normalizeNameLower(raw)
+    if not raw or raw == "" then return "" end
+    local base = raw:match("^[^-]+") or raw
+    local trimmed = base:match("^%s*(.-)%s*$") or base
+    return trimmed:lower()
 end
 
 --- Verifica com segurança se um valor é um "Secret Value" (WoW 11.0+ / 12.0+ / Classic Beta)
@@ -44,6 +53,13 @@ function ChatMentionController:new(memberService, guildRosterService, chatMentio
     instance._hookedEditBoxes = setmetatable({}, { __mode = "k" })
     instance._completedMentions = {}
     instance._justCompletedMember = nil
+    instance._memberCache = nil
+    instance._memberCacheTime = 0
+    instance._memberCacheDirty = true
+    instance._localFamilyCache = nil
+    instance._localFamilyCacheTime = 0
+    instance._localFamilyCacheDirty = true
+    instance._localFamilyRepoRev = -1
 
     return instance
 end
@@ -141,6 +157,7 @@ function ChatMentionController:initHooks()
     end
 
     -- 2. Hook dinâmico ao ativar chat para garantir captura caso novos frames sejam instanciados
+    -- (Os scripts OnTextChanged, OnKeyDown/TAB e OnEditFocusLost já são hookados diretamente em cada EditBox via hookEditBox)
     if type(_G.ChatEdit_ActivateChat) == "function" then
         hooksecurefunc("ChatEdit_ActivateChat", function(editBox)
             if editBox then
@@ -149,25 +166,15 @@ function ChatMentionController:initHooks()
         end)
     end
 
-    -- 3. Hooks globais da Blizzard com proteção estrita de tipo (apenas se existirem no cliente)
-    if type(_G.ChatEdit_OnTextChanged) == "function" then
-        hooksecurefunc("ChatEdit_OnTextChanged", function(editBox, userInput)
-            self:onChatTextChanged(editBox, userInput)
+    -- 3. Invalidação reativa de cache em GUILD_ROSTER_UPDATE / PLAYER_GUILD_UPDATE (O(1), sem scan durante o evento)
+    if not self._cacheEventFrame then
+        local cacheEv = CreateFrame("Frame")
+        cacheEv:RegisterEvent("GUILD_ROSTER_UPDATE")
+        cacheEv:RegisterEvent("PLAYER_GUILD_UPDATE")
+        cacheEv:SetScript("OnEvent", function()
+            self:invalidateCaches()
         end)
-    end
-
-    if type(_G.ChatEdit_OnTabPressed) == "function" then
-        hooksecurefunc("ChatEdit_OnTabPressed", function(editBox)
-            if self._view and self._view:isPickerShown() then
-                self._view:confirmSelection()
-            end
-        end)
-    end
-
-    if type(_G.ChatEdit_OnEditFocusLost) == "function" then
-        hooksecurefunc("ChatEdit_OnEditFocusLost", function(editBox)
-            self:onChatFocusLost(editBox)
-        end)
+        self._cacheEventFrame = cacheEv
     end
 
     -- 4. Registra filtro de mensagem EXCLUSIVAMENTE para o chat da guilda (CHAT_MSG_GUILD)
@@ -336,9 +343,8 @@ function ChatMentionController:onChatTextChanged(editBox, userInput)
             self._activeEditBox = editBox
             self._mentionPreText = pre
 
-            local members = self:getGuildMemberList()
-
             if not self._view:isPickerShown() then
+                local members = self:getGuildMemberList()
                 self._view:showPicker(editBox, members, mentionQuery, function(selectedName, targetEB)
                     self:onMemberSelected(selectedName, targetEB)
                 end, function()
@@ -513,11 +519,30 @@ function ChatMentionController:getGuildMemberList()
     return list
 end
 
+--- Marca os caches de membros e da família local como sujos para reconstrução sob demanda.
+function ChatMentionController:invalidateCaches()
+    self._memberCacheDirty = true
+    self._localFamilyCacheDirty = true
+end
+
+--- Garante que _memberCache esteja populado e dentro do TTL (45s), evitando scans em combate se já houver cache.
+function ChatMentionController:ensureMemberCache()
+    local now = GetTime and GetTime() or 0
+    if self._memberCache and not self._memberCacheDirty and (now - (self._memberCacheTime or 0)) < MEMBER_CACHE_TTL then
+        return
+    end
+    if self._memberCache and InCombatLockdown and InCombatLockdown() then
+        return
+    end
+    self:rebuildMemberCache()
+end
+
 --- Reconstrói o cache de consulta rápida indexado por nome completo e primeiro nome (se único).
 function ChatMentionController:rebuildMemberCache()
     self._memberCache = {}
     self._firstNameCounts = {}
     self._memberCacheTime = GetTime and GetTime() or 0
+    self._memberCacheDirty = false
 
     local list = self:getGuildMemberList()
     local firstNameMap = {}
@@ -566,15 +591,13 @@ function ChatMentionController:isFirstNameUnique(firstName)
 
     local clean = firstName:match("^[^-]+") or firstName
     clean = clean:match("^%s*(.-)%s*$") or clean
-    local firstLower = clean:match("^(%S+)") and clean:match("^(%S+)"):lower() or clean:lower()
+    local firstWord = clean:match("^(%S+)") or clean
+    local firstLower = firstWord:lower()
     if firstLower == "" then
         return true
     end
 
-    local now = GetTime and GetTime() or 0
-    if not self._memberCache or not self._memberCacheTime or (now - self._memberCacheTime > 5) then
-        self:rebuildMemberCache()
-    end
+    self:ensureMemberCache()
 
     if self._firstNameCounts then
         local count = self._firstNameCounts[firstLower] or 0
@@ -586,8 +609,8 @@ function ChatMentionController:isFirstNameUnique(firstName)
     return true
 end
 
---- Busca as informações de um membro (incluindo cor da classe) por nome completo ou primeiro nome (se único).
---- Se 'name' contiver espaços (ex: multi-palavras), busca ESTRITAMENTE o nome completo correspondente.
+--- Busca as informações de um membro (incluindo cor da classe) exclusivamente no _memberCache O(1)
+--- (TTL 45s, invalidado em GUILD_ROSTER_UPDATE), sem fallbacks O(N) em CHAT_MSG_GUILD.
 ---@param name string
 ---@return table|nil
 function ChatMentionController:findMemberInfo(name)
@@ -597,104 +620,111 @@ function ChatMentionController:findMemberInfo(name)
 
     local clean = name:match("^[^-]+") or name
     clean = clean:match("^%s*(.-)%s*$") or clean
+    if clean == "" then
+        return nil
+    end
     local cleanLower = clean:lower()
     local hasSpaces = clean:find("%s") ~= nil
 
-    -- 1. Verifica cache rápido
-    local now = GetTime and GetTime() or 0
-    if not self._memberCache or not self._memberCacheTime or (now - self._memberCacheTime > 5) then
-        self:rebuildMemberCache()
+    self:ensureMemberCache()
+
+    local cache = self._memberCache
+    if not cache then
+        return nil
     end
 
-    if self._memberCache then
-        if self._memberCache[cleanLower] then
-            return self._memberCache[cleanLower]
-        end
-        -- Fallback por primeiro nome APENAS se a busca NÃO contiver espaços e o primeiro nome for ÚNICO
-        if not hasSpaces then
-            local firstLower = clean:match("^(%S+)") and clean:match("^(%S+)"):lower() or cleanLower
-            if self:isFirstNameUnique(firstLower) and self._memberCache[firstLower] then
-                return self._memberCache[firstLower]
-            end
-        end
+    local hit = cache[cleanLower]
+    if hit then
+        return hit
     end
 
-    -- 2. Tenta buscar no MemberService
-    if self._memberService then
-        local m = nil
-        if self._memberService.getMember then
-            m = self._memberService:getMember(clean)
-            if not m and not hasSpaces then
-                local firstLower = clean:match("^(%S+)") and clean:match("^(%S+)"):lower() or cleanLower
-                if self:isFirstNameUnique(firstLower) then
-                    m = self._memberService:getMember(firstLower)
-                end
-            end
-        end
-
-        if m then
-            local classToken = m:getClass()
-            return {
-                name = m:getName(),
-                firstName = m:getName():match("^(%S+)") or m:getName(),
-                class = classToken,
-                colorCode = getClassColorCode(classToken),
-            }
-        end
-    end
-
-    -- 3. Tenta varrer diretamente a API da Blizzard
-    if GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        local firstLower = not hasSpaces and (clean:match("^(%S+)") and clean:match("^(%S+)"):lower() or cleanLower) or nil
-
-        for i = 1, num do
-            local gName, _, _, _, _, _, _, _, _, _, classFileName, _, _, _, _, _, guid = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = gName:match("^[^-]+") or gName
-                gClean = gClean:match("^%s*(.-)%s*$") or gClean
-
-                -- Resolve nome completo com sobrenome se disponível
-                if guid and self._memberService and self._memberService.getMemberByGuid then
-                    local gm = self._memberService:getMemberByGuid(guid)
-                    if gm and gm:getName() and gm:getName():find("%s") then
-                        gClean = gm:getName()
-                    end
-                elseif not gClean:find("%s") and self._memberService and self._memberService.resolveFullName then
-                    local res = self._memberService:resolveFullName(gClean)
-                    if res and res ~= "" and res:find("%s") then
-                        gClean = res
-                    end
-                end
-
-                local gLower = gClean:lower()
-
-                if gLower == cleanLower then
-                    return {
-                        name = gClean,
-                        firstName = gClean:match("^(%S+)") or gClean,
-                        class = classFileName,
-                        colorCode = getClassColorCode(classFileName),
-                    }
-                elseif not hasSpaces and firstLower and self:isFirstNameUnique(firstLower) then
-                    local gFirst = gClean:match("^(%S+)") and gClean:match("^(%S+)"):lower() or gLower
-                    if gFirst == firstLower or gLower == firstLower then
-                        return {
-                            name = gClean,
-                            firstName = gClean:match("^(%S+)") or gClean,
-                            class = classFileName,
-                            colorCode = getClassColorCode(classFileName),
-                        }
-                    end
-                end
-            end
+    -- Fallback por primeiro nome APENAS se a busca não contiver espaços e o primeiro nome for único
+    if not hasSpaces then
+        local firstLower = (clean:match("^(%S+)") or clean):lower()
+        if firstLower ~= cleanLower and self:isFirstNameUnique(firstLower) then
+            return cache[firstLower]
         end
     end
 
     return nil
 end
 
---- Verifica se o nome mencionado corresponde ao jogador logado ou a algum de seus alts/main.
+--- Constrói e cacheia (TTL 45s + revisão do MemberRepository + invalidação em GUILD_ROSTER_UPDATE)
+--- o conjunto de nomes completos e primeiros nomes do jogador local e de toda a sua família de alts.
+---@return table
+function ChatMentionController:ensureLocalFamilyCache()
+    local now = GetTime and GetTime() or 0
+    local repoRev = (_G.GM and _G.GM.memberRepository and _G.GM.memberRepository.getRevision and _G.GM.memberRepository:getRevision()) or 0
+
+    if self._localFamilyCache
+        and not self._localFamilyCacheDirty
+        and self._localFamilyRepoRev == repoRev
+        and (now - (self._localFamilyCacheTime or 0)) < MEMBER_CACHE_TTL then
+        return self._localFamilyCache
+    end
+
+    local fullNames = {}
+    local firstNames = {}
+
+    local myName = UnitName and UnitName("player") or ""
+    local cleanMyName = normalizeNameLower(myName)
+    if cleanMyName ~= "" then
+        fullNames[cleanMyName] = true
+        firstNames[cleanMyName:match("^(%S+)") or cleanMyName] = true
+    end
+
+    local myFullName = cleanMyName
+    if cleanMyName ~= "" and self._memberService then
+        local resolved = nil
+        if self._memberService.resolvePlayerFullName then
+            resolved = self._memberService:resolvePlayerFullName(true)
+        elseif self._memberService.resolveFullName then
+            resolved = self._memberService:resolveFullName(myName)
+        end
+        if resolved and resolved ~= "" and resolved:find("%s") then
+            myFullName = normalizeNameLower(resolved)
+            if myFullName ~= "" then
+                fullNames[myFullName] = true
+                firstNames[myFullName:match("^(%S+)") or myFullName] = true
+            end
+        end
+    end
+
+    if cleanMyName ~= "" and self._memberService and self._memberService.getMember and self._memberService.getAltFamily then
+        local myMember = nil
+        local myGUID = UnitGUID and UnitGUID("player")
+        if myGUID and self._memberService.getMemberByGuid then
+            myMember = self._memberService:getMemberByGuid(myGUID)
+        end
+        if not myMember then
+            myMember = (myFullName ~= "" and self._memberService:getMember(myFullName)) or self._memberService:getMember(myName)
+        end
+        if myMember then
+            local family = self._memberService:getAltFamily(myMember)
+            for _, fMember in ipairs(family or {}) do
+                local fName = fMember and fMember.getName and fMember:getName()
+                if fName and fName ~= "" then
+                    local fClean = normalizeNameLower(fName)
+                    if fClean ~= "" then
+                        fullNames[fClean] = true
+                        firstNames[fClean:match("^(%S+)") or fClean] = true
+                    end
+                end
+            end
+        end
+    end
+
+    self._localFamilyCache = {
+        fullNames = fullNames,
+        firstNames = firstNames,
+    }
+    self._localFamilyCacheTime = now
+    self._localFamilyCacheDirty = false
+    self._localFamilyRepoRev = repoRev
+    return self._localFamilyCache
+end
+
+--- Verifica em O(1) se o nome mencionado corresponde ao jogador logado ou a algum de seus alts/main.
 --- Valida obrigatoriamente nome e sobrenome para evitar colisões entre membros com o mesmo primeiro nome.
 ---@param targetName string
 ---@return boolean
@@ -703,78 +733,24 @@ function ChatMentionController:isCurrentPlayerOrAlt(targetName)
         return false
     end
 
-    local myName = UnitName("player")
-    if not myName or myName == "" then
-        return false
-    end
-
-    local function normalizeNameLower(raw)
-        if not raw or raw == "" then return "" end
-        local base = raw:match("^[^-]+") or raw
-        local trimmed = base:match("^%s*(.-)%s*$") or base
-        return trimmed:lower()
-    end
-
     local cleanTarget = normalizeNameLower(targetName)
-    local cleanMyName = normalizeNameLower(myName)
-    if cleanTarget == "" or cleanMyName == "" then
+    if cleanTarget == "" then
         return false
     end
 
-    -- 1. Tenta resolver nome completo (nome e sobrenome) do jogador local
-    local myFullName = cleanMyName
-    if self._memberService and self._memberService.resolvePlayerFullName then
-        local resolved = self._memberService:resolvePlayerFullName()
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = normalizeNameLower(resolved)
-        end
-    elseif self._memberService and self._memberService.resolveFullName then
-        local resolved = self._memberService:resolveFullName(myName)
-        if resolved and resolved ~= "" and resolved:find("%s") then
-            myFullName = normalizeNameLower(resolved)
-        end
+    local fam = self:ensureLocalFamilyCache()
+    if not fam then
+        return false
     end
 
-    -- 2. Comparação com o jogador local (prioriza validação estrita de nome e sobrenome)
+    -- Se o alvo especifica nome e sobrenome, deve bater exatamente com algum nome completo da família
     if cleanTarget:find("%s") then
-        -- Se o alvo especifica nome e sobrenome, deve bater exatamente com o nome completo do jogador
-        if cleanTarget == myFullName then
-            return true
-        end
-    else
-        -- Se o alvo for apenas o primeiro nome, só considera o jogador se:
-        -- 1. Bater com o primeiro nome do jogador, E
-        -- 2. Esse primeiro nome for estritamente ÚNICO na guilda (sem colisão de homônimos).
-        local myFirst = myFullName:match("^(%S+)") or cleanMyName
-        if cleanTarget == myFirst or cleanTarget == cleanMyName then
-            if self:isFirstNameUnique(myFirst) then
-                return true
-            end
-        end
+        return fam.fullNames[cleanTarget] == true
     end
 
-    -- 3. Verifica na família de alts/main do MemberService
-    if self._memberService and self._memberService.getMember and self._memberService.getAltFamily then
-        local myMember = self._memberService:getMember(myFullName) or self._memberService:getMember(myName)
-        if myMember then
-            local family = self._memberService:getAltFamily(myMember)
-            for _, fMember in ipairs(family or {}) do
-                local fName = fMember:getName()
-                if fName and fName ~= "" then
-                    local fClean = normalizeNameLower(fName)
-                    if cleanTarget:find("%s") then
-                        if cleanTarget == fClean then
-                            return true
-                        end
-                    else
-                        local fFirst = fClean:match("^(%S+)") or fClean
-                        if cleanTarget == fClean or (cleanTarget == fFirst and self:isFirstNameUnique(fFirst)) then
-                            return true
-                        end
-                    end
-                end
-            end
-        end
+    -- Se o alvo for apenas o primeiro nome, só considera o jogador/alt se bater e o primeiro nome for estritamente único na guilda
+    if fam.fullNames[cleanTarget] or fam.firstNames[cleanTarget] then
+        return self:isFirstNameUnique(cleanTarget)
     end
 
     return false
