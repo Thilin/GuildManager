@@ -56,6 +56,28 @@ local function cleanName(name)
     return clean:match("^%s*(.-)%s*$") or clean
 end
 
+--- Sanitiza texto removendo quebras de linha, tabs, pipes e separadores (~) para envio seguro no canal Addon.
+local function sanitizeAddonText(str)
+    if type(str) ~= "string" then return "" end
+    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
+    return s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+end
+
+--- Trunca string UTF-8 garantindo que não exceda maxBytes e não corte no meio de um caractere multibyte.
+local function truncateUtf8Bytes(str, maxBytes)
+    if type(str) ~= "string" or maxBytes <= 0 then return "" end
+    if #str <= maxBytes then return str end
+    local cut = maxBytes
+    while cut > 0 do
+        local b = string.byte(str, cut + 1)
+        if not b or b < 128 or b >= 192 then
+            break
+        end
+        cut = cut - 1
+    end
+    return str:sub(1, cut)
+end
+
 --- Helper de localização seguro para mensagens do SyncService.
 ---@param key string
 ---@param ... any
@@ -953,7 +975,8 @@ function SyncService:broadcastMemberCustomData(member, force, queuedOnly)
     end
 
     local randomSuffix = math.random(1000, 9999)
-    local updateId = string.format("%s_%d_%d", memberName, memberTimestamp, randomSuffix)
+    local safeIdName = truncateUtf8Bytes(sanitizeAddonText(memberName), 28)
+    local updateId = string.format("%s_%d_%d", safeIdName, memberTimestamp, randomSuffix)
 
     local updateData = {
         updateId = updateId,
@@ -1076,17 +1099,47 @@ function SyncService:sendUpdatePacket(updateData, immediate)
         return
     end
 
-    local payload = string.format("DATA~%s~%s~%s~%s~%s~%s~%s~%d~%s",
-        updateData.updateId,
-        updateData.memberName,
-        updateData.dateJoin or "",
-        updateData.birthday or "",
-        updateData.recruiter or "",
-        updateData.altsCsv or "",
-        updateData.isMain and "1" or "0",
-        updateData.timestamp or 0,
-        updateData.role or ""
-    )
+    local safeId = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.updateId or "")), 48)
+    local safeMember = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.memberName or "")), 40)
+    local safeDateJoin = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.dateJoin or "")), 16)
+    local safeBirthday = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.birthday or "")), 16)
+    local safeRecruiter = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.recruiter or "")), 36)
+    local safeIsMain = updateData.isMain and "1" or "0"
+    local safeTs = tostring(tonumber(updateData.timestamp) or 0)
+    local safeRole = truncateUtf8Bytes(sanitizeAddonText(tostring(updateData.role or "")), 12)
+
+    local rawAlts = sanitizeAddonText(tostring(updateData.altsCsv or ""))
+    local baseNoAlts = string.format("DATA~%s~%s~%s~%s~%s~~%s~%s~%s",
+        safeId, safeMember, safeDateJoin, safeBirthday, safeRecruiter, safeIsMain, safeTs, safeRole)
+    local maxAltsBytes = math.max(0, 250 - #baseNoAlts)
+    local safeAlts = rawAlts
+    if #safeAlts > maxAltsBytes then
+        if maxAltsBytes <= 0 then
+            safeAlts = ""
+        else
+            local kept = {}
+            local used = 0
+            for alt in rawAlts:gmatch("[^,]+") do
+                local trimmedAlt = alt:match("^%s*(.-)%s*$") or ""
+                if trimmedAlt ~= "" then
+                    local addLen = (#kept > 0 and 1 or 0) + #trimmedAlt
+                    if used + addLen <= maxAltsBytes then
+                        kept[#kept + 1] = trimmedAlt
+                        used = used + addLen
+                    else
+                        break
+                    end
+                end
+            end
+            safeAlts = (#kept > 0) and table.concat(kept, ",") or truncateUtf8Bytes(rawAlts, maxAltsBytes)
+        end
+    end
+
+    local payload = string.format("DATA~%s~%s~%s~%s~%s~%s~%s~%s~%s",
+        safeId, safeMember, safeDateJoin, safeBirthday, safeRecruiter, safeAlts, safeIsMain, safeTs, safeRole)
+    if #payload > 250 then
+        payload = truncateUtf8Bytes(payload, 250)
+    end
 
     if immediate then
         if IsInGuild and IsInGuild() then
@@ -1836,6 +1889,18 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
 
         if not orderId or orderId == "" then return end
 
+        -- Registra recebimento de ORDER para supressão anti-duplicata durante janela de jitter de ORDER_REQ
+        self._lastOrderSeenBroadcastAt = self._lastOrderSeenBroadcastAt or {}
+        self._lastOrderSeenCount = (self._lastOrderSeenCount or 0) + 1
+        if self._lastOrderSeenCount > 200 then
+            self._lastOrderSeenBroadcastAt = {}
+            self._lastOrderSeenCount = 1
+        end
+        self._lastOrderSeenBroadcastAt[orderId] = {
+            seenAt = (GetTime and GetTime()) or 0,
+            updatedAt = updatedAt,
+        }
+
         local orderRepo = (_G.GM and _G.GM.craftOrderRepository)
         local oldStatus = nil
         if orderRepo then
@@ -1951,13 +2016,40 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
         if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
             return
         end
-        if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
-            local orders = _G.GM.craftOrderRepository:findAll()
-            for _, ord in ipairs(orders) do
-                if ord:getStatus() ~= "CANCELLED" then
-                    self:broadcastCraftOrder(ord, "UPDATE", false)
+        local now = (GetTime and GetTime()) or 0
+        if self._orderReqResponseScheduled or (self._lastOrderReqAnsweredAt and (now - self._lastOrderReqAnsweredAt) < 10.0) then
+            return
+        end
+        self._orderReqResponseScheduled = true
+        local reqReceivedAt = now
+        local jitter = 0.6 + (math.random(0, 30) / 10.0)
+        local function dispatchOrdersReply()
+            self._orderReqResponseScheduled = false
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                return
+            end
+            self._lastOrderReqAnsweredAt = (GetTime and GetTime()) or 0
+            if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
+                local orders = _G.GM.craftOrderRepository:findAll()
+                local seenMap = self._lastOrderSeenBroadcastAt
+                for _, ord in ipairs(orders) do
+                    if ord:getStatus() ~= "CANCELLED" then
+                        local oid = ord:getId()
+                        local seenInfo = seenMap and seenMap[oid]
+                        local alreadyAnswered = seenInfo
+                            and (seenInfo.seenAt or 0) >= reqReceivedAt
+                            and (seenInfo.updatedAt or 0) >= (ord:getUpdatedAt() or 0)
+                        if not alreadyAnswered then
+                            self:broadcastCraftOrder(ord, "UPDATE", false)
+                        end
+                    end
                 end
             end
+        end
+        if C_Timer and C_Timer.After then
+            C_Timer.After(jitter, dispatchOrdersReply)
+        else
+            dispatchOrdersReply()
         end
 
     -- =========================================================================
@@ -3025,35 +3117,57 @@ function SyncService:broadcastMemberProfessions(member, specificProfKey, force, 
                         self._lastProfSignatures[sigKey] = sig
                     end
 
-                    local CHUNK_SIZE = 20
-                    local totalChunks = math.ceil(#recipeIds / CHUNK_SIZE)
-                    if #recipeIds == 0 then totalChunks = 0 end
-
+                    local safeMember = truncateUtf8Bytes(sanitizeAddonText(memberName), 36)
+                    local safeProfKey = truncateUtf8Bytes(sanitizeAddonText(tostring(profKey or "")), 18)
                     local randomSuffix = math.random(1000, 9999)
-                    local updateId = string.format("PROF_%s_%s_%d_%d", memberName, profKey, profTimestamp, randomSuffix)
+                    local updateId = string.format("P_%s_%s_%d_%d",
+                        truncateUtf8Bytes(safeMember, 20), safeProfKey:sub(1, 6), profTimestamp, randomSuffix)
 
+                    -- Empacota os IDs de receitas respeitando o orçamento real de <= 245 bytes por chunk PROF_REC
+                    local MAX_PROF_REC_BYTES = 245
+                    local maxChunkHeader = #string.format("PROF_REC~%s~%s~%s~999~999~", updateId, safeMember, safeProfKey)
+                    local maxIdsBytes = math.max(16, MAX_PROF_REC_BYTES - maxChunkHeader)
+                    local chunksList = {}
+                    if #recipeIds > 0 then
+                        local curChunk = {}
+                        local curBytes = 0
+                        for i = 1, #recipeIds do
+                            local idStr = sanitizeAddonText(tostring(recipeIds[i]))
+                            if idStr ~= "" then
+                                local addLen = (#curChunk > 0 and 1 or 0) + #idStr
+                                if #curChunk > 0 and (curBytes + addLen > maxIdsBytes or #curChunk >= 20) then
+                                    chunksList[#chunksList + 1] = table.concat(curChunk, ",")
+                                    curChunk = { idStr }
+                                    curBytes = #idStr
+                                else
+                                    curChunk[#curChunk + 1] = idStr
+                                    curBytes = curBytes + addLen
+                                end
+                            end
+                        end
+                        if #curChunk > 0 then
+                            chunksList[#chunksList + 1] = table.concat(curChunk, ",")
+                        end
+                    end
+
+                    local totalChunks = #chunksList
                     local packetsList = {}
 
                     -- 1. Pacote de Resumo da Profissão:
                     -- PROF_SUM~updateId~memberName~profKey~rank~maxRank~timestamp~totalChunks
                     local sumPayload = string.format("PROF_SUM~%s~%s~%s~%d~%d~%d~%d",
-                        updateId, memberName, profKey, rank, maxRank, profTimestamp, totalChunks)
+                        updateId, safeMember, safeProfKey, rank, maxRank, profTimestamp, totalChunks)
+                    if #sumPayload > 250 then
+                        sumPayload = truncateUtf8Bytes(sumPayload, 250)
+                    end
                     table.insert(packetsList, sumPayload)
 
-                    -- 2. Pacotes de Receitas Conhecidas:
+                    -- 2. Pacotes de Receitas Conhecidas (garantidamente <= 245 bytes cada):
                     -- PROF_REC~updateId~memberName~profKey~chunk~total~csvIds
-                    if totalChunks > 0 then
-                        for c = 1, totalChunks do
-                            local startIdx = (c - 1) * CHUNK_SIZE + 1
-                            local endIdx = math.min(c * CHUNK_SIZE, #recipeIds)
-                            local chunkIds = {}
-                            for i = startIdx, endIdx do
-                                table.insert(chunkIds, tostring(recipeIds[i]))
-                            end
-                            local recPayload = string.format("PROF_REC~%s~%s~%s~%d~%d~%s",
-                                updateId, memberName, profKey, c, totalChunks, table.concat(chunkIds, ","))
-                            table.insert(packetsList, recPayload)
-                        end
+                    for c = 1, totalChunks do
+                        local recPayload = string.format("PROF_REC~%s~%s~%s~%d~%d~%s",
+                            updateId, safeMember, safeProfKey, c, totalChunks, chunksList[c])
+                        table.insert(packetsList, recPayload)
                     end
 
                     local updateData = {
@@ -3111,20 +3225,41 @@ function SyncService:broadcastCraftOrder(order, action, immediate)
     local crafter = order:getCrafter() or ""
     local acceptedBy = order:getAcceptedBy() or ""
 
+    local safeAction = truncateUtf8Bytes(sanitizeAddonText(tostring(action)), 12)
+    local safeId = truncateUtf8Bytes(sanitizeAddonText(tostring(order:getId() or "")), 36)
+    local safeReq = truncateUtf8Bytes(sanitizeAddonText(cleanName(requester)), 36)
+    local safeCrafter = truncateUtf8Bytes(sanitizeAddonText(cleanName(crafter)), 36)
+    local safeProf = truncateUtf8Bytes(sanitizeAddonText(tostring(order:getProfessionKey() or "ALCHEMY")), 18)
+    local safeRecipeId = sanitizeAddonText(tostring(order:getRecipeId() or 0))
+    local safeCount = tonumber(order:getItemCount()) or 1
+    local safeTip = tonumber(order:getTipCopper()) or 0
+    local safeStatus = truncateUtf8Bytes(sanitizeAddonText(tostring(order:getStatus() or "PENDING")), 16)
+    local safeAccepted = truncateUtf8Bytes(sanitizeAddonText(cleanName(acceptedBy)), 36)
+    local safeUpdated = tonumber(order:getUpdatedAt()) or 0
+
+    local baseNoRecipe = string.format("ORDER~%s~%s~%s~%s~%s~%s~~%d~%d~%s~%s~%d",
+        safeAction, safeId, safeReq, safeCrafter, safeProf, safeRecipeId,
+        safeCount, safeTip, safeStatus, safeAccepted, safeUpdated)
+    local maxRecipeBytes = math.max(0, 250 - #baseNoRecipe)
+    local safeRecipeName = truncateUtf8Bytes(sanitizeAddonText(tostring(order:getRecipeName() or "")), maxRecipeBytes)
+
     local payload = string.format("ORDER~%s~%s~%s~%s~%s~%s~%s~%d~%d~%s~%s~%d",
-        action,
-        order:getId(),
-        cleanName(requester),
-        cleanName(crafter),
-        order:getProfessionKey() or "ALCHEMY",
-        tostring(order:getRecipeId() or 0),
-        order:getRecipeName() or "",
-        order:getItemCount() or 1,
-        order:getTipCopper() or 0,
-        order:getStatus() or "PENDING",
-        cleanName(acceptedBy),
-        order:getUpdatedAt() or 0
+        safeAction,
+        safeId,
+        safeReq,
+        safeCrafter,
+        safeProf,
+        safeRecipeId,
+        safeRecipeName,
+        safeCount,
+        safeTip,
+        safeStatus,
+        safeAccepted,
+        safeUpdated
     )
+    if #payload > 250 then
+        payload = truncateUtf8Bytes(payload, 250)
+    end
 
     -- Disparo seguro via safeSendAddonMessage (se imediato) ou enfileirado na fila compassada
     local shouldSendImmediate = (immediate ~= false)
@@ -3168,30 +3303,8 @@ end
 --- Solicita à guilda o estado atual de todos os pedidos ativos e recentes
 function SyncService:requestOrdersSync()
     local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
-    local payload = string.format("ORDER_REQ~%s", myName)
+    local payload = string.format("ORDER_REQ~%s", sanitizeAddonText(myName))
     self:enqueuePacket(payload, "GUILD")
-end
-
---- Sanitiza texto removendo quebras de linha, tabs, pipes e separadores (~) para envio seguro no canal Addon.
-local function sanitizeAddonText(str)
-    if type(str) ~= "string" then return "" end
-    local s = str:gsub("[\r\n\t]+", " "):gsub("~", "-"):gsub("|", "/")
-    return s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-end
-
---- Trunca string UTF-8 garantindo que não exceda maxBytes e não corte no meio de um caractere multibyte.
-local function truncateUtf8Bytes(str, maxBytes)
-    if type(str) ~= "string" or maxBytes <= 0 then return "" end
-    if #str <= maxBytes then return str end
-    local cut = maxBytes
-    while cut > 0 do
-        local b = string.byte(str, cut + 1)
-        if not b or b < 128 or b >= 192 then
-            break
-        end
-        cut = cut - 1
-    end
-    return str:sub(1, cut)
 end
 
 --- Envia um ping leve direcionado para verificar se um membro específico está com o addon ativo.

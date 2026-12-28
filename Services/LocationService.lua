@@ -761,7 +761,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
     local tag, raw1, raw2, raw3, raw4, raw5, raw6, raw7, raw8, raw9, raw10 = strsplit(":", message)
 
-    -- RequisiÃ§Ã£o de posiÃ§Ãµes em tempo real
+    -- Requisição de posições em tempo real (com jitter aleatório e supressão anti-duplicata)
     if tag == "POS_REQ" then
         if not self:isSelf(sender, raw1) then
             local extra = nil
@@ -772,7 +772,33 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
                 end
             end
             self:touchPeer(senderClean, extra)
-            self:sendPosition(true)
+
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                return
+            end
+            local now = (GetTime and GetTime()) or 0
+            -- Supressão anti-duplicata: ignora se já enviou posição recentemente ou já há resposta agendada
+            if self._posReqResponseScheduled or (self._lastSendTime and (now - self._lastSendTime) < 4.0) then
+                return
+            end
+            self._posReqResponseScheduled = true
+            local jitter = 0.4 + (math.random(0, 28) / 10.0)
+            local function replyPos()
+                self._posReqResponseScheduled = false
+                if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                    return
+                end
+                local fireNow = (GetTime and GetTime()) or 0
+                if self._lastSendTime and (fireNow - self._lastSendTime) < 3.0 then
+                    return
+                end
+                self:sendPosition(true)
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(jitter, replyPos)
+            else
+                replyPos()
+            end
         end
         return
     end
