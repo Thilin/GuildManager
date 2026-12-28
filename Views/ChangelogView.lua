@@ -675,6 +675,15 @@ function ChangelogView:new()
     instance._frame = nil
     instance._db = nil
     instance._version = getAddonVersion()
+    instance._populatedVersion = nil
+    instance._populatedLocale = nil
+    instance._banner = nil
+    instance._bannerTitle = nil
+    instance._bannerDate = nil
+    instance._sectionPool = {}
+    instance._disclaimerTitle = nil
+    instance._disclaimerBox = nil
+    instance._disclaimerText = nil
     instance:createUI()
     return instance
 end
@@ -853,125 +862,196 @@ function ChangelogView:updateLocale()
     if self._okBtn then
         self._okBtn:SetText(isEn and "Got it!" or "Entendi!")
     end
+    if self:isShown() then
+        self:populateChangelog(self._populatedVersion or self._version)
+    end
 end
 
---- Preenche o conteúdo do Changelog para a versão indicada.
+--- Preenche o conteúdo do Changelog para a versão indicada (com guarda de estado e pool reutilizável).
 ---@param version string|nil
 function ChangelogView:populateChangelog(version)
     if not self._scrollChild then return end
 
     local targetVersion = version or self._version or "1.4.3"
     local locale = getCurrentLocale()
+
+    -- Fast-path: evita reconstrução se versão e idioma não mudaram
+    if self._populatedVersion == targetVersion and self._populatedLocale == locale then
+        return
+    end
+
     local verData = CHANGELOG_DATA[targetVersion] or CHANGELOG_DATA["1.4.3"] or CHANGELOG_DATA["1.4.0"] or CHANGELOG_DATA["1.3.2"] or CHANGELOG_DATA["1.3.0"] or CHANGELOG_DATA["1.2.6"] or CHANGELOG_DATA["1.2.5"] or CHANGELOG_DATA["1.2.4"] or CHANGELOG_DATA["1.2"]
     local data = (verData and verData[locale]) or (verData and verData.ptBR) or verData
-
-    -- Remove widgets antigos do scrollChild
-    if self._entryFrames then
-        for _, f in ipairs(self._entryFrames) do
-            if f and f.Hide then
-                f:Hide()
-            end
-        end
-    end
-    self._entryFrames = {}
+    if not data then return end
 
     local yOffset = 4
     local template = BackdropTemplateMixin and "BackdropTemplate" or nil
 
-    -- Banner de introdução da versão
-    local banner = CreateFrame("Frame", nil, self._scrollChild, template)
-    banner:SetSize(446, 38)
-    banner:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 2, -yOffset)
-    if banner.SetBackdrop then
-        banner:SetBackdrop(SUB_CONTAINER_BACKDROP)
-        banner:SetBackdropColor(0.12, 0.08, 0.03, 0.95)
-        banner:SetBackdropBorderColor(0.60, 0.42, 0.15, 0.90)
+    -- Banner de introdução da versão (criado uma única vez e reutilizado)
+    if not self._banner then
+        local banner = CreateFrame("Frame", nil, self._scrollChild, template)
+        banner:SetSize(446, 38)
+        if banner.SetBackdrop then
+            banner:SetBackdrop(SUB_CONTAINER_BACKDROP)
+            banner:SetBackdropColor(0.12, 0.08, 0.03, 0.95)
+            banner:SetBackdropBorderColor(0.60, 0.42, 0.15, 0.90)
+        end
+
+        local bTitle = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        bTitle:SetPoint("TOPLEFT", banner, "TOPLEFT", 10, -8)
+
+        local bDate = banner:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        bDate:SetPoint("BOTTOMLEFT", banner, "BOTTOMLEFT", 10, 6)
+
+        self._banner = banner
+        self._bannerTitle = bTitle
+        self._bannerDate = bDate
     end
 
-    local bTitle = banner:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    bTitle:SetPoint("TOPLEFT", banner, "TOPLEFT", 10, -8)
-    bTitle:SetText(string.format("|cffffd200%s|r", data.title or ("Guild Manager v" .. targetVersion)))
-
-    local bDate = banner:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bDate:SetPoint("BOTTOMLEFT", banner, "BOTTOMLEFT", 10, 6)
+    self._banner:ClearAllPoints()
+    self._banner:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 2, -yOffset)
+    self._bannerTitle:SetText(string.format("|cffffd200%s|r", data.title or ("Guild Manager v" .. targetVersion)))
     local dateFmt = data.dateFmt or (locale == "enUS" and "Update date: %s" or "Data da atualização: %s")
-    bDate:SetText(string.format("|cffaaaaaa" .. dateFmt .. "|r", data.date or "Recente"))
-
-    table.insert(self._entryFrames, banner)
+    self._bannerDate:SetText(string.format("|cffaaaaaa" .. dateFmt .. "|r", data.date or "Recente"))
+    self._banner:Show()
     yOffset = yOffset + 44
 
-    -- Seções do Changelog
-    for _, section in ipairs(data.sections or {}) do
+    -- Seções do Changelog (pool reutilizável de títulos, caixas e bullets)
+    if not self._sectionPool then
+        self._sectionPool = {}
+    end
+
+    local usedSections = 0
+    for sIdx, section in ipairs(data.sections or {}) do
+        usedSections = sIdx
+        local poolEntry = self._sectionPool[sIdx]
+        if not poolEntry then
+            local sTitle = self._scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            local box = CreateFrame("Frame", nil, self._scrollChild, template)
+            box:SetSize(446, 30)
+            if box.SetBackdrop then
+                box:SetBackdrop(SUB_CONTAINER_BACKDROP)
+                box:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
+                box:SetBackdropBorderColor(0.50, 0.35, 0.15, 0.80)
+            end
+            poolEntry = {
+                title = sTitle,
+                box = box,
+                bullets = {},
+            }
+            self._sectionPool[sIdx] = poolEntry
+        end
+
         -- Título da Seção
-        local sTitle = self._scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        local sTitle = poolEntry.title
+        sTitle:ClearAllPoints()
         sTitle:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 6, -yOffset)
         sTitle:SetText(string.format("%s▶ %s|r", section.color or "|cffffd200", section.category))
-        table.insert(self._entryFrames, sTitle)
+        sTitle:Show()
         yOffset = yOffset + 20
 
         -- Container dos Itens
-        local box = CreateFrame("Frame", nil, self._scrollChild, template)
-        box:SetSize(446, 30)
+        local box = poolEntry.box
+        box:ClearAllPoints()
         box:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 2, -yOffset)
-        if box.SetBackdrop then
-            box:SetBackdrop(SUB_CONTAINER_BACKDROP)
-            box:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
-            box:SetBackdropBorderColor(0.50, 0.35, 0.15, 0.80)
-        end
+        box:SetWidth(446)
+        box:Show()
 
         local currentY = -8
-        for _, itemText in ipairs(section.items or {}) do
-            local bullet = box:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        local usedBullets = 0
+        for iIdx, itemText in ipairs(section.items or {}) do
+            usedBullets = iIdx
+            local bullet = poolEntry.bullets[iIdx]
+            if not bullet then
+                bullet = box:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                bullet:SetJustifyH("LEFT")
+                bullet:SetWordWrap(true)
+                poolEntry.bullets[iIdx] = bullet
+            end
+            bullet:ClearAllPoints()
             bullet:SetPoint("TOPLEFT", box, "TOPLEFT", 10, currentY)
             bullet:SetPoint("RIGHT", box, "RIGHT", -10, 0)
-            bullet:SetJustifyH("LEFT")
-            bullet:SetWordWrap(true)
             bullet:SetText(string.format("|cffffd200•|r  |cffffffff%s|r", itemText))
+            bullet:Show()
             local strHeight = bullet:GetStringHeight()
             if not strHeight or strHeight < 14 then strHeight = 14 end
             currentY = currentY - (strHeight + 6)
         end
 
+        for iIdx = usedBullets + 1, #poolEntry.bullets do
+            poolEntry.bullets[iIdx]:Hide()
+        end
+
         local finalBoxHeight = math.abs(currentY) + 6
         box:SetHeight(finalBoxHeight)
-        table.insert(self._entryFrames, box)
         yOffset = yOffset + finalBoxHeight + 10
     end
 
-    -- Disclaimer (se houver)
-    if data.disclaimer then
-        local dCategory = data.disclaimerTitle or "DISCLAIMER"
-        local sTitle = self._scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        sTitle:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 6, -yOffset)
-        sTitle:SetText(string.format("|cffff9900▶ %s|r", dCategory))
-        table.insert(self._entryFrames, sTitle)
-        yOffset = yOffset + 20
+    for sIdx = usedSections + 1, #self._sectionPool do
+        local poolEntry = self._sectionPool[sIdx]
+        if poolEntry then
+            poolEntry.title:Hide()
+            poolEntry.box:Hide()
+        end
+    end
 
-        local box = CreateFrame("Frame", nil, self._scrollChild, template)
-        box:SetSize(446, 30)
-        box:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 2, -yOffset)
-        if box.SetBackdrop then
-            box:SetBackdrop(SUB_CONTAINER_BACKDROP)
-            box:SetBackdropColor(0.06, 0.035, 0.015, 0.90)
-            box:SetBackdropBorderColor(0.85, 0.55, 0.15, 0.85)
+    -- Disclaimer (criado sob demanda uma única vez e reutilizado/ocultado conforme a versão)
+    if data.disclaimer then
+        if not self._disclaimerBox then
+            local dTitle = self._scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            local dBox = CreateFrame("Frame", nil, self._scrollChild, template)
+            dBox:SetSize(446, 30)
+            if dBox.SetBackdrop then
+                dBox:SetBackdrop(SUB_CONTAINER_BACKDROP)
+                dBox:SetBackdropColor(0.06, 0.035, 0.015, 0.90)
+                dBox:SetBackdropBorderColor(0.85, 0.55, 0.15, 0.85)
+            end
+            local dText = dBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            dText:SetPoint("TOPLEFT", dBox, "TOPLEFT", 10, -8)
+            dText:SetPoint("RIGHT", dBox, "RIGHT", -10, 0)
+            dText:SetJustifyH("LEFT")
+            dText:SetWordWrap(true)
+
+            self._disclaimerTitle = dTitle
+            self._disclaimerBox = dBox
+            self._disclaimerText = dText
         end
 
-        local discText = box:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        discText:SetPoint("TOPLEFT", box, "TOPLEFT", 10, -8)
-        discText:SetPoint("RIGHT", box, "RIGHT", -10, 0)
-        discText:SetJustifyH("LEFT")
-        discText:SetWordWrap(true)
-        discText:SetText(string.format("|cffffffff%s|r", data.disclaimer))
+        local dCategory = data.disclaimerTitle or "DISCLAIMER"
+        self._disclaimerTitle:ClearAllPoints()
+        self._disclaimerTitle:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 6, -yOffset)
+        self._disclaimerTitle:SetText(string.format("|cffff9900▶ %s|r", dCategory))
+        self._disclaimerTitle:Show()
+        yOffset = yOffset + 20
 
-        local strHeight = discText:GetStringHeight()
+        self._disclaimerBox:ClearAllPoints()
+        self._disclaimerBox:SetPoint("TOPLEFT", self._scrollChild, "TOPLEFT", 2, -yOffset)
+        self._disclaimerBox:SetWidth(446)
+        self._disclaimerText:SetText(string.format("|cffffffff%s|r", data.disclaimer))
+        self._disclaimerBox:Show()
+
+        local strHeight = self._disclaimerText:GetStringHeight()
         if not strHeight or strHeight < 14 then strHeight = 14 end
         local finalBoxHeight = strHeight + 16
-        box:SetHeight(finalBoxHeight)
-        table.insert(self._entryFrames, box)
+        self._disclaimerBox:SetHeight(finalBoxHeight)
         yOffset = yOffset + finalBoxHeight + 10
+    elseif self._disclaimerBox then
+        self._disclaimerTitle:Hide()
+        self._disclaimerBox:Hide()
     end
 
     self._scrollChild:SetHeight(math.max(yOffset + 10, 10))
+    if self._scrollFrame then
+        if self._scrollFrame.UpdateScrollChildRect then
+            self._scrollFrame:UpdateScrollChildRect()
+        end
+        if self._scrollFrame.SetVerticalScroll then
+            self._scrollFrame:SetVerticalScroll(0)
+        end
+    end
+
+    self._populatedVersion = targetVersion
+    self._populatedLocale = locale
 end
 
 --- Exibe a janela de Changelog.
