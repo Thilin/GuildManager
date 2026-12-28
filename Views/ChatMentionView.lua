@@ -183,15 +183,8 @@ function ChatMentionView:createPickerUI()
     end)
 
     searchEB:SetScript("OnKeyDown", function(box, key)
-        if key == "DOWN" then
-            self:navigate(1)
-        elseif key == "UP" then
-            self:navigate(-1)
-        elseif key == "ENTER" or key == "TAB" then
-            self:confirmSelection()
-        elseif key == "ESCAPE" then
-            self:hidePicker()
-        elseif key == "BACKSPACE" then
+        -- UP/DOWN/ENTER/TAB/ESCAPE já são tratados pelos handlers dedicados acima (evita duplo disparo)
+        if key == "BACKSPACE" then
             local currentText = box:GetText() or ""
             if currentText == "" then
                 self:hidePicker()
@@ -418,6 +411,7 @@ function ChatMentionView:filterList(filterText)
 
     local items = {}
     for _, m in ipairs(self._fullMemberList) do
+        m._sortWeight = nil
         local name = m.name or ""
         local nameLower = name:lower()
 
