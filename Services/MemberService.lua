@@ -1202,7 +1202,7 @@ function MemberService:findDemotionInGuildEventLog(memberName, targetRank)
     return nil
 end
 
---- Retorna um membro pelo nome, resolvendo nome completo ou primeiro nome se necessário.
+--- Retorna um membro pelo nome em O(1) usando os índices em cache do MemberRepository (nome exato, lowercase e primeiro nome único).
 ---@param name string
 ---@return Member|nil
 function MemberService:getMember(name)
@@ -1210,26 +1210,11 @@ function MemberService:getMember(name)
     local member = self._repository:findByName(name)
     if member then return member end
 
-    -- Tenta resolver pelo nome completo
+    -- Tenta resolver pelo nome completo (com sobrenome) em O(1)
     local fullName = self:resolveFullName(name)
     if fullName and fullName ~= "" and fullName ~= name then
         member = self._repository:findByName(fullName)
         if member then return member end
-    end
-
-    -- Tenta busca insensível a maiúsculas/minúsculas ou primeiro nome
-    local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
-    local cleanLower = clean:lower()
-    for _, m in ipairs(self._repository:findAll()) do
-        local mName = m:getName() or ""
-        local mClean = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$") or mName
-        if mClean:lower() == cleanLower then
-            return m
-        end
-        local first = (mClean:match("^(%S+)") or mClean):lower()
-        if first == cleanLower and not name:find("%s") then
-            return m
-        end
     end
 
     return nil

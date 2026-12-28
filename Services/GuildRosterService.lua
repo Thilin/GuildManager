@@ -584,8 +584,9 @@ end
 function GuildRosterService:isMemberInRoster(name, guid)
     if not name or name == "" then return false end
 
-    -- 1. Verifica no cache ativo do roster
-    if self._activeRosterNames then
+    -- 1. Verifica no cache ativo do roster em O(1); quando o cache já está populado, evita fallback O(N) em GetGuildRosterInfo
+    local hasActiveCache = (type(self._activeRosterNames) == "table" and next(self._activeRosterNames) ~= nil)
+    if hasActiveCache then
         if self._activeRosterNames[name] or self._activeRosterNames[name:lower()] then
             return true
         end
@@ -597,12 +598,16 @@ function GuildRosterService:isMemberInRoster(name, guid)
         if self._activeRosterNames[first] or self._activeRosterNames[first:lower()] then
             return true
         end
+        if guid and guid ~= "" and self._activeRosterGuids and self._activeRosterGuids[guid] then
+            return true
+        end
+        return false
     end
     if guid and guid ~= "" and self._activeRosterGuids and self._activeRosterGuids[guid] then
         return true
     end
 
-    -- 2. Fallback: varre diretamente o GetGuildRosterInfo se a API estiver disponível
+    -- 2. Fallback: varre diretamente o GetGuildRosterInfo apenas quando o cache ativo ainda não foi populado
     if GetNumGuildMembers and GetGuildRosterInfo then
         local count = GetNumGuildMembers() or 0
         local lowerName = name:lower()

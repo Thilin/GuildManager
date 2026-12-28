@@ -49,7 +49,8 @@ end
 
 --- Inicializa os ganchos da View e comandos de barra (/gmgrupos).
 function GroupController:initHooks()
-    if not self._groupView then return end
+    if self._hooksInitialized or not self._groupView then return end
+    self._hooksInitialized = true
 
     -- Callback de atualização da View
     if self._groupView.setOnRefreshCallback then
@@ -248,7 +249,19 @@ function GroupController:initHooks()
     eventFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
     eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
     eventFrame:SetScript("OnEvent", function()
-        if self._groupView and self._groupView:isShown() then
+        if InCombatLockdown and InCombatLockdown() then return end
+        if not (self._groupView and self._groupView:isShown()) then return end
+        self._rosterRefreshToken = (self._rosterRefreshToken or 0) + 1
+        local tok = self._rosterRefreshToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.4, function()
+                if self._rosterRefreshToken == tok
+                    and not (InCombatLockdown and InCombatLockdown())
+                    and self._groupView and self._groupView:isShown() then
+                    self:refreshGroups()
+                end
+            end)
+        else
             self:refreshGroups()
         end
     end)
@@ -259,7 +272,7 @@ end
 function GroupController:refreshGroups()
     if not self._groupView then return end
 
-    if IsInGuild and IsInGuild() then
+    if IsInGuild and IsInGuild() and not (InCombatLockdown and InCombatLockdown()) then
         if self._guildRosterService and self._guildRosterService.scanRoster then
             self._guildRosterService:scanRoster()
         end

@@ -109,6 +109,34 @@ function ProfessionService:initHooks()
         end
     end
 
+    local function scheduleTradeSkillScan(delay)
+        self._tradeSkillScanToken = (self._tradeSkillScanToken or 0) + 1
+        local token = self._tradeSkillScanToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(delay or 0.5, function()
+                if self._tradeSkillScanToken == token and not (InCombatLockdown and InCombatLockdown()) then
+                    self:scanTradeSkillFrame()
+                end
+            end)
+        elseif not (InCombatLockdown and InCombatLockdown()) then
+            self:scanTradeSkillFrame()
+        end
+    end
+
+    local function scheduleCraftScan(delay)
+        self._craftScanToken = (self._craftScanToken or 0) + 1
+        local token = self._craftScanToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(delay or 0.5, function()
+                if self._craftScanToken == token and not (InCombatLockdown and InCombatLockdown()) then
+                    self:scanCraftFrame()
+                end
+            end)
+        elseif not (InCombatLockdown and InCombatLockdown()) then
+            self:scanCraftFrame()
+        end
+    end
+
     frame:SetScript("OnEvent", function(_, event, arg1, ...)
         if event == "PLAYER_ENTERING_WORLD" then
             if IsInInstance and IsInInstance() then
@@ -141,17 +169,17 @@ function ProfessionService:initHooks()
                 scheduleSkillScan(5.0)
             end
         elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
-            self:scanTradeSkillFrame()
+            scheduleTradeSkillScan(0.5)
         elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
-            self:scanCraftFrame()
+            scheduleCraftScan(0.5)
         elseif event == "ADDON_LOADED" then
             if (arg1 == "Blizzard_TradeSkillUI" or arg1 == "TradeSkillUI") and TradeSkillFrame and TradeSkillFrame.HookScript then
                 pcall(function()
-                    TradeSkillFrame:HookScript("OnShow", function() self:scanTradeSkillFrame() end)
+                    TradeSkillFrame:HookScript("OnShow", function() scheduleTradeSkillScan(0.5) end)
                 end)
             elseif (arg1 == "Blizzard_CraftUI" or arg1 == "CraftUI") and CraftFrame and CraftFrame.HookScript then
                 pcall(function()
-                    CraftFrame:HookScript("OnShow", function() self:scanCraftFrame() end)
+                    CraftFrame:HookScript("OnShow", function() scheduleCraftScan(0.5) end)
                 end)
             end
         end
@@ -160,12 +188,12 @@ function ProfessionService:initHooks()
     -- Hook adicional no TradeSkillFrame e CraftFrame se já existirem no momento da inicialização
     if TradeSkillFrame and TradeSkillFrame.HookScript then
         pcall(function()
-            TradeSkillFrame:HookScript("OnShow", function() self:scanTradeSkillFrame() end)
+            TradeSkillFrame:HookScript("OnShow", function() scheduleTradeSkillScan(0.5) end)
         end)
     end
     if CraftFrame and CraftFrame.HookScript then
         pcall(function()
-            CraftFrame:HookScript("OnShow", function() self:scanCraftFrame() end)
+            CraftFrame:HookScript("OnShow", function() scheduleCraftScan(0.5) end)
         end)
     end
 
@@ -639,15 +667,19 @@ function ProfessionService:scanTradeSkillFrame(member)
                         end
                     end
 
-                    -- Busca se já existe no catálogo padrão
+                    -- Busca O(1) no catálogo padrão via ProfessionData.getRecipeById + índice lazy por nome
                     local foundRecipe = ProfessionData.getRecipeById(rId, profKey)
                     if not foundRecipe then
-                        for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
-                            if r.name:lower() == rName:lower() or (r.namePT and r.namePT:lower() == rName:lower()) then
-                                foundRecipe = r
-                                break
+                        if not self._tsNameIndex or self._tsNameIndexProf ~= profKey then
+                            local idx = {}
+                            for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
+                                if r.name then idx[r.name:lower()] = r end
+                                if r.namePT then idx[r.namePT:lower()] = r end
                             end
+                            self._tsNameIndex = idx
+                            self._tsNameIndexProf = profKey
                         end
+                        foundRecipe = self._tsNameIndex[rName:lower()]
                     end
 
                     local finalId = (foundRecipe and foundRecipe.id) or rId
@@ -702,12 +734,16 @@ function ProfessionService:scanTradeSkillFrame(member)
                         foundRecipe = ProfessionData.getRecipeById(extractedId, profKey)
                     end
                     if not foundRecipe then
-                        for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
-                            if r.name:lower() == rName:lower() or (r.namePT and r.namePT:lower() == rName:lower()) then
-                                foundRecipe = r
-                                break
+                        if not self._tsNameIndex or self._tsNameIndexProf ~= profKey then
+                            local idx = {}
+                            for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
+                                if r.name then idx[r.name:lower()] = r end
+                                if r.namePT then idx[r.namePT:lower()] = r end
                             end
+                            self._tsNameIndex = idx
+                            self._tsNameIndexProf = profKey
                         end
+                        foundRecipe = self._tsNameIndex[rName:lower()]
                     end
 
                     local finalId = (foundRecipe and foundRecipe.id) or extractedId
@@ -762,13 +798,16 @@ function ProfessionService:scanTradeSkillFrame(member)
                     or cleanName == "Leather Belts" or cleanName == "Leather Legguards" or cleanName == "Leather Boots"
                     or cleanName == "Armor Kits" or cleanName == "Quivers" or cleanName == "Ammo Pouches"
                 if cleanName ~= "" and not isCategory then
-                    local foundRecipe = nil
-                    for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
-                        if r.name:lower() == cleanName:lower() or (r.namePT and r.namePT:lower() == cleanName:lower()) then
-                            foundRecipe = r
-                            break
+                    if not self._tsNameIndex or self._tsNameIndexProf ~= profKey then
+                        local idx = {}
+                        for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
+                            if r.name then idx[r.name:lower()] = r end
+                            if r.namePT then idx[r.namePT:lower()] = r end
                         end
+                        self._tsNameIndex = idx
+                        self._tsNameIndexProf = profKey
                     end
+                    local foundRecipe = ProfessionData.getRecipeById(cleanName, profKey) or self._tsNameIndex[cleanName:lower()]
 
                     local finalId = (foundRecipe and foundRecipe.id) or cleanName
                     ProfessionData.registerDynamicRecipe(profKey, {
@@ -872,6 +911,12 @@ function ProfessionService:scanCraftFrame(member)
     local learnedCount = 0
     local numCrafts = GetNumCrafts() or 0
 
+    local craftNameIndex = {}
+    for _, r in ipairs(ProfessionData.getRecipesForProfession("ENCHANTING")) do
+        if r.name then craftNameIndex[r.name:lower()] = r end
+        if r.namePT then craftNameIndex[r.namePT:lower()] = r end
+    end
+
     for i = 1, numCrafts do
         local craftName, craftSubSpellName, craftType = GetCraftInfo(i)
         if craftType ~= "header" and craftName and craftName ~= "" then
@@ -883,12 +928,7 @@ function ProfessionService:scanCraftFrame(member)
                 foundRecipe = ProfessionData.getRecipeById(extractedId, "ENCHANTING")
             end
             if not foundRecipe then
-                for _, r in ipairs(ProfessionData.getRecipesForProfession("ENCHANTING")) do
-                    if r.name:lower() == craftName:lower() or (r.namePT and r.namePT:lower() == craftName:lower()) then
-                        foundRecipe = r
-                        break
-                    end
-                end
+                foundRecipe = craftNameIndex[craftName:lower()]
             end
 
             local finalRecipeId = (foundRecipe and foundRecipe.id) or extractedId or craftName

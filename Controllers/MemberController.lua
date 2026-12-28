@@ -797,14 +797,8 @@ function MemberController:hookGameTooltip()
             return
         end
 
-        -- 3. Lê o nome diretamente do texto do Tooltip
-        local line1 = GameTooltipTextLeft1 and GameTooltipTextLeft1:GetText()
-        if line1 and line1 ~= "" then
-            local clean = line1:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^[^-]+")
-            if clean and clean ~= "" and not clean:find("\n") then
-                self:handleMemberHoverByName(clean)
-            end
-        end
+        -- Botões genéricos (abas, fechar, convidar, listas de Amigos/Quem) não possuem memberInfo nem guildIndex:
+        -- retorna imediatamente sem disparar scans O(N) em DB/Roster/C_Club.
     end)
 
     GameTooltip:HookScript("OnHide", function()
