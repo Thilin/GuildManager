@@ -447,17 +447,21 @@ local function TranslateCoordsToViewMap(sourceMapID, sourceX, sourceY, viewMapID
     return nil, nil
 end
 
---- Aplica a textura do ícone oficial circular da classe no pino
+local DEFAULT_WM_PIN_COLOR = { r = 0.2, g = 0.8, b = 1.0, hex = "|cffffffff" }
+
+--- Aplica a textura do ícone oficial circular da classe no pino (sem closure por chamada e com cache de estado)
 local function ApplyClassIcon(texture, classFile)
+    if not texture then return end
     classFile = classFile or "WARRIOR"
+    if texture._gmAppliedClass == classFile then
+        return
+    end
     local coords = CLASS_ICON_COORDS[classFile]
 
-    local ok = pcall(function()
-        texture:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
-        if coords then
-            texture:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
-        end
-    end)
+    local ok = pcall(texture.SetTexture, texture, "Interface\\TargetingFrame\\UI-Classes-Circles")
+    if ok and coords then
+        ok = pcall(texture.SetTexCoord, texture, coords[1], coords[2], coords[3], coords[4])
+    end
 
     if not ok or not texture:GetTexture() then
         texture:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
@@ -468,6 +472,7 @@ local function ApplyClassIcon(texture, classFile)
             texture:SetTexCoord(l + dx, r - dx, t + dy, b - dy)
         end
     end
+    texture._gmAppliedClass = classFile
 end
 
 --- Construtor da View do Mapa Mundi.
@@ -765,8 +770,17 @@ function WorldMapView:updateRealtimePins()
     local currentScale = FIXED_PIN_SCALE
 
     local peers = locService:getPeers() or {}
-    local renderedPins = {}
-    local seenPeers = {}
+    local renderedPins = self._renderedPinsScratch
+    local seenPeers = self._seenPeersScratch
+    if not renderedPins then renderedPins = {}; self._renderedPinsScratch = renderedPins end
+    if not seenPeers then seenPeers = {}; self._seenPeersScratch = seenPeers end
+    if wipe then
+        wipe(renderedPins)
+        wipe(seenPeers)
+    else
+        for k in pairs(renderedPins) do renderedPins[k] = nil end
+        for k in pairs(seenPeers) do seenPeers[k] = nil end
+    end
 
     -- 1. Renderiza os pinos de membros remotos que usam o AddOn
     for name, peer in pairs(peers) do
@@ -794,26 +808,50 @@ function WorldMapView:updateRealtimePins()
                     end
 
                     if rx and ry then
-                        pin:ClearAllPoints()
-                        pin:SetPoint("CENTER", canvas, "TOPLEFT", rx * cw, -ry * ch)
-
-                        local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
-                        local c = CLASS_COLORS[cls] or { r = 0.2, g = 0.8, b = 1.0, hex = "|cffffffff" }
-
-                        pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
-                        pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
-
-                        ApplyClassIcon(pin.classIcon, cls)
-
-                        if pin.arrow.SetRotation then
-                            pcall(pin.arrow.SetRotation, pin.arrow, peer.facing or 0)
+                        local px = rx * cw
+                        local py = -ry * ch
+                        local wasShown = pin:IsShown()
+                        if not wasShown or pin._gmLastCanvas ~= canvas
+                            or not pin._gmLastX
+                            or math.abs(px - pin._gmLastX) > 0.25
+                            or math.abs(py - pin._gmLastY) > 0.25 then
+                            pin:ClearAllPoints()
+                            pin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
+                            pin._gmLastCanvas = canvas
+                            pin._gmLastX = px
+                            pin._gmLastY = py
                         end
 
-                        pin.label:SetText(string.format("%s%s|r", c.hex or "|cffffffff", peerFullName))
-                        pin:Show()
+                        local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
+                        if pin._gmLastClass ~= cls then
+                            local c = CLASS_COLORS[cls] or DEFAULT_WM_PIN_COLOR
+                            pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
+                            pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
+                            ApplyClassIcon(pin.classIcon, cls)
+                            pin._gmLastClass = cls
+                            pin._gmLastHex = c.hex or "|cffffffff"
+                            pin._gmLastLabelName = nil -- força atualizar cor do label
+                        end
+
+                        local facing = peer.facing or 0
+                        if pin.arrow.SetRotation and (not pin._gmLastFacing or math.abs(facing - pin._gmLastFacing) > 0.01) then
+                            pcall(pin.arrow.SetRotation, pin.arrow, facing)
+                            pin._gmLastFacing = facing
+                        end
+
+                        if pin._gmLastLabelName ~= peerFullName then
+                            pin.label:SetText(string.format("%s%s|r", pin._gmLastHex or "|cffffffff", peerFullName))
+                            pin._gmLastLabelName = peerFullName
+                        end
+
+                        if not wasShown then
+                            pin:Show()
+                        end
                         renderedPins[peerFullName] = true
                     else
-                        pin:Hide()
+                        if pin:IsShown() then
+                            pin:Hide()
+                        end
                     end
                 end
             end
@@ -839,47 +877,73 @@ function WorldMapView:updateRealtimePins()
                 local _, myClass = UnitClass("player")
                 local cls = (myClass or "WARRIOR"):upper()
 
-                -- Resolve o nome completo (nome e sobrenome) do jogador local
+                -- Resolve o nome completo (nome e sobrenome) do jogador local sem varrer roster
                 local myFullName = nil
                 if _G.GM and _G.GM.memberService and _G.GM.memberService.resolvePlayerFullName then
-                    myFullName = _G.GM.memberService:resolvePlayerFullName()
-                elseif _G.GM and _G.GM.memberController and _G.GM.memberController.resolvePlayerFullName then
-                    myFullName = _G.GM.memberController:resolvePlayerFullName()
+                    myFullName = _G.GM.memberService:resolvePlayerFullName(true)
+                elseif _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalPlayerFullName then
+                    myFullName = _G.GM.locationService:getLocalPlayerFullName()
                 end
                 if not myFullName or myFullName == "" then
                     myFullName = UnitName("player") or "Você"
                 end
                 local myGuild = (GetGuildInfo and GetGuildInfo("player")) or ""
 
-                selfPin.peerData = {
-                    name = myFullName,
-                    displayName = myFullName,
-                    isSelf = true,
-                    mapID = myMapID,
-                    x = myX,
-                    y = myY,
-                    facing = myFacing or 0,
-                    classFile = cls,
-                    level = UnitLevel("player") or 1,
-                    race = select(1, UnitRace("player")) or "",
-                    guild = myGuild,
-                    zoneName = GetRealZoneText() or GetZoneText() or "Azeroth",
-                    lastSeen = GetTime and GetTime() or 0,
-                }
+                -- Reutiliza selfPin.peerData in-place (zero alocação de tabela por tick)
+                local spd = selfPin.peerData
+                if not spd then
+                    spd = {}
+                    selfPin.peerData = spd
+                end
+                spd.name = myFullName
+                spd.displayName = myFullName
+                spd.isSelf = true
+                spd.mapID = myMapID
+                spd.x = myX
+                spd.y = myY
+                spd.facing = myFacing or 0
+                spd.classFile = cls
+                spd.level = UnitLevel("player") or 1
+                spd.race = select(1, UnitRace("player")) or ""
+                spd.guild = myGuild
+                spd.zoneName = GetRealZoneText() or GetZoneText() or "Azeroth"
+                spd.lastSeen = GetTime and GetTime() or 0
 
-                selfPin:ClearAllPoints()
-                selfPin:SetPoint("CENTER", canvas, "TOPLEFT", rx * cw, -ry * ch)
-
-                selfPin.arrow:SetVertexColor(1.0, 0.85, 0.20, 1.0)
-                selfPin.glow:SetVertexColor(1.0, 0.85, 0.20, 0.95)
-
-                ApplyClassIcon(selfPin.classIcon, cls)
-                if selfPin.arrow.SetRotation then
-                    pcall(selfPin.arrow.SetRotation, selfPin.arrow, myFacing or 0)
+                local px = rx * cw
+                local py = -ry * ch
+                local wasShown = selfPin:IsShown()
+                if not wasShown or selfPin._gmLastCanvas ~= canvas
+                    or not selfPin._gmLastX
+                    or math.abs(px - selfPin._gmLastX) > 0.25
+                    or math.abs(py - selfPin._gmLastY) > 0.25 then
+                    selfPin:ClearAllPoints()
+                    selfPin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
+                    selfPin._gmLastCanvas = canvas
+                    selfPin._gmLastX = px
+                    selfPin._gmLastY = py
                 end
 
-                selfPin.label:SetText(string.format("|cffffd200%s (Você)|r", myFullName))
-                selfPin:Show()
+                if selfPin._gmLastClass ~= cls then
+                    selfPin.arrow:SetVertexColor(1.0, 0.85, 0.20, 1.0)
+                    selfPin.glow:SetVertexColor(1.0, 0.85, 0.20, 0.95)
+                    ApplyClassIcon(selfPin.classIcon, cls)
+                    selfPin._gmLastClass = cls
+                end
+
+                local sFacing = myFacing or 0
+                if selfPin.arrow.SetRotation and (not selfPin._gmLastFacing or math.abs(sFacing - selfPin._gmLastFacing) > 0.01) then
+                    pcall(selfPin.arrow.SetRotation, selfPin.arrow, sFacing)
+                    selfPin._gmLastFacing = sFacing
+                end
+
+                if selfPin._gmLastLabelName ~= myFullName then
+                    selfPin.label:SetText(string.format("|cffffd200%s (Você)|r", myFullName))
+                    selfPin._gmLastLabelName = myFullName
+                end
+
+                if not wasShown then
+                    selfPin:Show()
+                end
                 renderedPins[selfPinName] = true
             else
                 local p = self._pins and self._pins[selfPinName]

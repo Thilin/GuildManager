@@ -1088,15 +1088,31 @@ local MAP_PIN_SIZES = {
     },
 }
 
+local MAP_PIN_DEFAULT_COLOR = { r = 0.78, g = 0.61, b = 0.43, hex = "|cffffffff" }
+local MAP_PIN_SCRATCH_VEC = nil
+
 local function MapPinMakeVector2D(x, y)
-    if CreateVector2D then
-        return CreateVector2D(x, y)
-    elseif Vector2D_Create then
-        return Vector2D_Create(x, y)
+    if not MAP_PIN_SCRATCH_VEC then
+        if CreateVector2D then
+            MAP_PIN_SCRATCH_VEC = CreateVector2D(x, y)
+            return MAP_PIN_SCRATCH_VEC
+        elseif Vector2D_Create then
+            MAP_PIN_SCRATCH_VEC = Vector2D_Create(x, y)
+            return MAP_PIN_SCRATCH_VEC
+        else
+            local v = { x = x, y = y }
+            function v:GetXY() return self.x, self.y end
+            MAP_PIN_SCRATCH_VEC = v
+            return v
+        end
     end
-    local v = { x = x, y = y }
-    function v:GetXY() return self.x, self.y end
-    return v
+    if MAP_PIN_SCRATCH_VEC.SetXY then
+        MAP_PIN_SCRATCH_VEC:SetXY(x, y)
+    else
+        MAP_PIN_SCRATCH_VEC.x = x
+        MAP_PIN_SCRATCH_VEC.y = y
+    end
+    return MAP_PIN_SCRATCH_VEC
 end
 
 local function MapPinSafeGetWorldPos(sourceMapID, sourceX, sourceY)
@@ -1163,15 +1179,17 @@ local function MapPinExtractWorldCoords(worldPos)
 end
 
 local function MapPinApplyClassIcon(texture, classFile)
+    if not texture then return end
     classFile = (classFile or "WARRIOR"):upper()
+    if texture._gmAppliedClass == classFile then
+        return
+    end
     local coords = MAP_PIN_CLASS_COORDS[classFile]
 
-    local ok = pcall(function()
-        texture:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
-        if coords then
-            texture:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
-        end
-    end)
+    local ok = pcall(texture.SetTexture, texture, "Interface\\TargetingFrame\\UI-Classes-Circles")
+    if ok and coords then
+        ok = pcall(texture.SetTexCoord, texture, coords[1], coords[2], coords[3], coords[4])
+    end
 
     if not ok or not texture:GetTexture() then
         texture:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
@@ -1182,6 +1200,7 @@ local function MapPinApplyClassIcon(texture, classFile)
             texture:SetTexCoord(l + dx, r - dx, t + dy, b - dy)
         end
     end
+    texture._gmAppliedClass = classFile
 end
 
 --- Construtor do MinimapPinManager
@@ -1191,6 +1210,8 @@ function MinimapPinManager:new(parentButton)
     local instance = setmetatable({}, self)
     instance._parent = parentButton
     instance._pins = {}
+    instance._renderedPinsScratch = {}
+    instance._seenPeersScratch = {}
     instance._locService = nil
     instance._updateFrame = nil
     instance._lastThrottle = 0
@@ -1198,6 +1219,28 @@ function MinimapPinManager:new(parentButton)
     instance._showPins = true
     instance._clampToEdge = false
     return instance
+end
+
+--- Pausa ou reativa o OnUpdate conforme haja pins ativados e pelo menos 1 peer online (zero CPU ociosa).
+function MinimapPinManager:syncUpdateState()
+    if not self._updateFrame then return end
+    local locService = self._locService or (_G.GM and _G.GM.locationService)
+    local peers = locService and locService.getPeers and locService:getPeers() or nil
+    local hasPeers = (type(peers) == "table" and next(peers) ~= nil)
+    local shouldRun = (self._showPins == true) and hasPeers
+
+    if shouldRun then
+        if not self._updateFrame:IsShown() then
+            self._lastThrottle = 0
+            self._forceUpdate = true
+            self._updateFrame:Show()
+        end
+    else
+        if self._updateFrame:IsShown() then
+            self._updateFrame:Hide()
+        end
+        self:clearPins()
+    end
 end
 
 --- Inicia o loop de renderização do minimapa
@@ -1235,16 +1278,25 @@ function MinimapPinManager:start(locService)
         f:RegisterEvent("PLAYER_ENTERING_WORLD")
 
         f:SetScript("OnEvent", function(_, event, arg1)
+            if not self._showPins then return end
             if event == "CVAR_UPDATE" and (arg1 == "rotateMinimap" or arg1 == "ROTATE_MINIMAP") then
                 self._forceUpdate = true
-                self:updatePins()
+                if self._updateFrame and self._updateFrame:IsShown() then
+                    self:updatePins()
+                end
             elseif event == "MINIMAP_UPDATE_ZOOM" or event:find("ZONE_CHANGED") or event == "PLAYER_ENTERING_WORLD" then
                 self._forceUpdate = true
-                self:updatePins()
+                if self._updateFrame and self._updateFrame:IsShown() then
+                    self:updatePins()
+                end
             end
         end)
 
         f:SetScript("OnUpdate", function(_, elapsed)
+            if not self._showPins then
+                f:Hide()
+                return
+            end
             if InCombatLockdown and InCombatLockdown() then return end
             if IsInInstance and IsInInstance() then
                 if not self._pinsClearedInInstance then
@@ -1262,11 +1314,15 @@ function MinimapPinManager:start(locService)
             end
         end)
 
+        f:Hide()
         self._updateFrame = f
     end
 
     self._forceUpdate = true
-    self:updatePins()
+    self:syncUpdateState()
+    if self._updateFrame and self._updateFrame:IsShown() then
+        self:updatePins()
+    end
 end
 
 --- Atualiza as preferências do usuário para os pinos do minimapa
@@ -1280,9 +1336,8 @@ function MinimapPinManager:updateSettings(showPins, clampPins)
         self._clampToEdge = (clampPins == true)
     end
     self._forceUpdate = true
-    if not self._showPins then
-        self:clearPins()
-    else
+    self:syncUpdateState()
+    if self._showPins and self._updateFrame and self._updateFrame:IsShown() then
         self:updatePins()
     end
 end
@@ -1296,6 +1351,7 @@ function MinimapPinManager:onPeerEvent(event, peerName, peerData)
         self._pins[peerName]:Hide()
     end
     self._forceUpdate = true
+    self:syncUpdateState()
 end
 
 --- Limpa e oculta todos os pinos atualmente criados no Minimapa
@@ -1433,12 +1489,18 @@ function MinimapPinManager:updatePins()
     if IsInInstance and IsInInstance() then return end
 
     if not self._showPins then
-        self:clearPins()
+        self:syncUpdateState()
         return
     end
 
     local locService = self._locService or (_G.GM and _G.GM.locationService)
     if not locService then return end
+
+    local peers = locService:getPeers()
+    if not peers or next(peers) == nil then
+        self:syncUpdateState()
+        return
+    end
 
     local myMapID, myX, myY, myFacing = locService:getLocalPosition()
     if not myMapID or not myX or not myY then
@@ -1489,9 +1551,17 @@ function MinimapPinManager:updatePins()
     local rotateMinimap = (GetCVar("rotateMinimap") == "1")
     local playerFacing = GetPlayerFacing and GetPlayerFacing() or myFacing or 0
 
-    local peers = locService:getPeers() or {}
-    local renderedPins = {}
-    local seenPeers = {}
+    local renderedPins = self._renderedPinsScratch
+    local seenPeers = self._seenPeersScratch
+    if not renderedPins then renderedPins = {}; self._renderedPinsScratch = renderedPins end
+    if not seenPeers then seenPeers = {}; self._seenPeersScratch = seenPeers end
+    if wipe then
+        wipe(renderedPins)
+        wipe(seenPeers)
+    else
+        for k in pairs(renderedPins) do renderedPins[k] = nil end
+        for k in pairs(seenPeers) do seenPeers[k] = nil end
+    end
 
     for name, peer in pairs(peers) do
         if peer and not seenPeers[peer] then
@@ -1607,33 +1677,47 @@ function MinimapPinManager:updatePins()
                         pin.peerDistYards = distYards
                         pin.onEdge = onEdge
 
-                        pin:ClearAllPoints()
-                        pin:SetPoint("CENTER", Minimap, "CENTER", screenX, screenY)
+                        local wasShown = pin:IsShown()
+                        if not wasShown
+                            or not pin._gmScreenX
+                            or math.abs(screenX - pin._gmScreenX) > 0.25
+                            or math.abs(screenY - pin._gmScreenY) > 0.25 then
+                            pin:ClearAllPoints()
+                            pin:SetPoint("CENTER", Minimap, "CENTER", screenX, screenY)
+                            pin._gmScreenX = screenX
+                            pin._gmScreenY = screenY
+                        end
 
                         local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
-                        local c = MAP_PIN_CLASS_COLORS[cls] or { r = 0.78, g = 0.61, b = 0.43, hex = "|cffffffff" }
-
-                        MapPinApplyClassIcon(pin.classIcon, cls)
-                        pin.glow:SetVertexColor(c.r, c.g, c.b, onEdge and 0.55 or 0.85)
-                        pin.arrow:SetVertexColor(c.r, c.g, c.b, 1.0)
+                        if pin._gmLastClass ~= cls or pin._gmLastOnEdge ~= onEdge then
+                            local c = MAP_PIN_CLASS_COLORS[cls] or MAP_PIN_DEFAULT_COLOR
+                            MapPinApplyClassIcon(pin.classIcon, cls)
+                            pin.glow:SetVertexColor(c.r, c.g, c.b, onEdge and 0.55 or 0.85)
+                            pin.arrow:SetVertexColor(c.r, c.g, c.b, 1.0)
+                            pin:SetAlpha(onEdge and 0.88 or 1.0)
+                            pin._gmLastClass = cls
+                            pin._gmLastOnEdge = onEdge
+                        end
 
                         if pin.arrow and pin.arrow.SetRotation then
+                            local targetRot
                             if onEdge then
-                                -- Seta aponta radialmente em direção ao membro
-                                local bearing = math.atan2(screenY, screenX) - (math.pi / 2)
-                                pcall(pin.arrow.SetRotation, pin.arrow, bearing)
+                                targetRot = math.atan2(screenY, screenX) - (math.pi / 2)
                             else
-                                -- Seta aponta na orientação (facing) do membro
-                                local peerFacing = peer.facing or 0
+                                targetRot = peer.facing or 0
                                 if rotateMinimap and playerFacing then
-                                    peerFacing = peerFacing - playerFacing
+                                    targetRot = targetRot - playerFacing
                                 end
-                                pcall(pin.arrow.SetRotation, pin.arrow, peerFacing)
+                            end
+                            if not pin._gmLastRot or math.abs(targetRot - pin._gmLastRot) > 0.01 then
+                                pcall(pin.arrow.SetRotation, pin.arrow, targetRot)
+                                pin._gmLastRot = targetRot
                             end
                         end
 
-                        pin:SetAlpha(onEdge and 0.88 or 1.0)
-                        pin:Show()
+                        if not wasShown then
+                            pin:Show()
+                        end
                         renderedPins[peerFullName] = true
                     end
                 end
