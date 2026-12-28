@@ -787,6 +787,10 @@ end
 ---@param author string
 ---@return boolean, string, string, ...
 function ChatMentionController:onGuildChatMessage(chatFrame, event, msg, author, ...)
+    if (_G.GM_DB and _G.GM_DB.settings and _G.GM_DB.settings.enableChatMentions == false)
+        or (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("enableChatMentions") == false) then
+        return false, msg, author, ...
+    end
     if not msg or isSecretValue(msg) or (author and isSecretValue(author)) then
         return false, msg, author, ...
     end
@@ -913,9 +917,9 @@ function ChatMentionController:onGuildChatMessage(chatFrame, event, msg, author,
         return false, msg, author, ...
     end
 
-    -- Se o jogador logado foi mencionado, ativa o efeito de piscar o chat e o som
+    -- Se o jogador logado foi mencionado, ativa o efeito de piscar apenas em janelas de chat visíveis
     if isPlayerMentioned then
-        if self._view and self._view.flashChatFrame then
+        if chatFrame and chatFrame.IsVisible and chatFrame:IsVisible() and self._view and self._view.flashChatFrame then
             self._view:flashChatFrame(chatFrame)
         end
     end

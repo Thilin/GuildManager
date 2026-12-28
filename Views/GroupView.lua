@@ -432,6 +432,18 @@ function GroupView:createUI()
     local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local frame = CreateFrame("Frame", "GM_GroupViewFrame", UIParent, template)
     self._frame = frame
+    if UISpecialFrames then
+        local registered = false
+        for _, name in ipairs(UISpecialFrames) do
+            if name == "GM_GroupViewFrame" then
+                registered = true
+                break
+            end
+        end
+        if not registered then
+            table.insert(UISpecialFrames, "GM_GroupViewFrame")
+        end
+    end
 
     frame:SetSize(1180, 614)
     frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)

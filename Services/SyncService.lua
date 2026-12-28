@@ -4655,12 +4655,16 @@ function SyncService:simulateTestPeerAck()
     self:touchPeer(testPeer)
 
     local count = 0
+    local toRemove = {}
     for id, update in pairs(self._pendingOutbox) do
         update.acknowledgedPeers[testPeer:lower()] = true
         count = count + 1
         if self:isUpdateFullyAcknowledged(update) then
-            self._pendingOutbox[id] = nil
+            toRemove[#toRemove + 1] = id
         end
+    end
+    for i = 1, #toRemove do
+        self:_removeOutboxEntry(toRemove[i])
     end
 
     self:printSyncNotification(L("SYNC_LOG_TEST_ACK", testPeer, count))
@@ -4674,7 +4678,7 @@ function SyncService:getStatus()
     for _ in pairs(self._pendingOutbox) do
         pendingCount = pendingCount + 1
     end
-    local queueCount = #self._sendQueue
+    local queueCount = self:getSendQueueSize()
     local activePeers = self:getActivePeers()
     return {
         pendingCount = pendingCount,
