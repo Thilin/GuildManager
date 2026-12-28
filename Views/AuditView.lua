@@ -1,3 +1,6 @@
+local addonName, addonTable = ...
+local ADDON_TEXTURES = "Interface\\AddOns\\" .. (addonName or "GuildManagerForever") .. "\\Textures\\"
+
 ---@class AuditView
 ---@field private _frame table
 ---@field private _members Member[]
@@ -542,7 +545,7 @@ function AuditView:createUI()
     local bgTex = frame:CreateTexture(nil, "BACKGROUND", nil, -7)
     bgTex:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
     bgTex:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -8, 8)
-    bgTex:SetTexture("Interface\\AddOns\\GuildManager\\Textures\\background.tga")
+    bgTex:SetTexture(ADDON_TEXTURES .. "background.tga")
     bgTex:SetAlpha(0.45)
 
     -- Moldura e borda temática Blizzard / WoW Forever
@@ -609,9 +612,9 @@ function AuditView:createUI()
     factionIcon:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -14)
     local faction = UnitFactionGroup and UnitFactionGroup("player")
     if faction == "Horde" then
-        factionIcon:SetTexture("Interface\\AddOns\\GuildManager\\Textures\\Horde-Logo.tga")
+        factionIcon:SetTexture(ADDON_TEXTURES .. "Horde-Logo.tga")
     else
-        factionIcon:SetTexture("Interface\\AddOns\\GuildManager\\Textures\\Alliance-Logo.tga")
+        factionIcon:SetTexture(ADDON_TEXTURES .. "Alliance-Logo.tga")
     end
     self._factionIcon = factionIcon
 

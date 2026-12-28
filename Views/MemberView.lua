@@ -1,4 +1,5 @@
 local addonName, addonTable = ...
+local ADDON_TEXTURES = "Interface\\AddOns\\" .. (addonName or "GuildManagerForever") .. "\\Textures\\"
 local L = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
 
 local RACE_TRANSLATION_PT = {
@@ -339,7 +340,7 @@ function MemberView:createUI()
     local bgTex = frame:CreateTexture(nil, "BACKGROUND", nil, -7)
     bgTex:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
     bgTex:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -8, 8)
-    bgTex:SetTexture("Interface\\AddOns\\GuildManager\\Textures\\background.tga")
+    bgTex:SetTexture(ADDON_TEXTURES .. "background.tga")
     bgTex:SetHorizTile(false)
     bgTex:SetVertTile(false)
     bgTex:SetAlpha(0.50) -- Opacidade ajustada para 50%
@@ -1975,9 +1976,9 @@ function MemberView:showMember(member, isLocked)
         end
 
         if faction == "Horde" then
-            return "Interface\\AddOns\\GuildManager\\Textures\\Horde-Logo.tga"
+            return ADDON_TEXTURES .. "Horde-Logo.tga"
         else
-            return "Interface\\AddOns\\GuildManager\\Textures\\Alliance-Logo.tga"
+            return ADDON_TEXTURES .. "Alliance-Logo.tga"
         end
     end
 
