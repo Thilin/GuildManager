@@ -248,7 +248,7 @@ function GroupView:show()
         if _G.GM and _G.GM.restoreWindowPosition then
             _G.GM.restoreWindowPosition(self._frame)
         end
-        self:updateLocale()
+        self:updateLocale(true)
         if self._frame:IsShown() then
             self:renderLFGDashboard()
             self:renderCreatedGroups()
@@ -2563,9 +2563,6 @@ function GroupView:updateLocale(skipRender)
         local sub = curL["GROUP_VIEW_SUBTITLE"] or "Mural de grupos e jogadores da guilda"
         self._subtitleText:SetText("|cffaaaaaa" .. sub .. "|r")
     end
-
-    -- Abas Laterais
-    self:createSideTabs()
 
     -- Painel LFG
     if self._hTitle then
