@@ -208,6 +208,7 @@ function MemberView:new()
     instance._recruiterBtn = nil
     instance._recruiterBtnText = nil
     instance._recruiterPickerFrame = nil
+    instance._roleDropdownFrame = nil
     instance._pickerRows = {}
     instance._pickerFilteredList = {}
     instance._pickerOffset = 0
@@ -324,6 +325,9 @@ function MemberView:createUI()
         self:saveCurrentMember()
         if self._recruiterPickerFrame then
             self._recruiterPickerFrame:Hide()
+        end
+        if self._roleDropdownFrame then
+            self._roleDropdownFrame:Hide()
         end
         if self._altManagerFrame then
             self._altManagerFrame:Hide()
@@ -1026,6 +1030,9 @@ function MemberView:createUI()
             recruiterBtn:GetScript("OnLeave")(recruiterBtn)
         end
     end)
+    recruiterLabelHit:SetScript("OnClick", function()
+        self:toggleRecruiterPicker()
+    end)
 
     local recruiterBtnText = recruiterBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     recruiterBtnText:SetPoint("LEFT", recruiterBtn, "LEFT", 6, 0)
@@ -1038,6 +1045,64 @@ function MemberView:createUI()
     recruiterArrow:SetPoint("RIGHT", recruiterBtn, "RIGHT", -4, 0)
     recruiterArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
     self._recruiterArrow = recruiterArrow
+
+    local function canOfficerEditRecruiter()
+        if _G.GM and _G.GM.guildRosterService and _G.GM.guildRosterService.isPlayerOfficerOrLeader then
+            return _G.GM.guildRosterService:isPlayerOfficerOrLeader() == true
+        elseif IsGuildLeader and IsGuildLeader() then
+            return true
+        elseif CanEditOfficerNote and CanEditOfficerNote() then
+            return true
+        elseif C_GuildInfo and C_GuildInfo.CanEditOfficerNote and C_GuildInfo.CanEditOfficerNote() then
+            return true
+        end
+        return false
+    end
+
+    recruiterBtn:SetScript("OnEnter", function(btn)
+        local canOfficer = canOfficerEditRecruiter()
+        if canOfficer then
+            if btn.SetBackdropBorderColor then
+                btn:SetBackdropBorderColor(PALETTE.FOCUS_BORDER[1], PALETTE.FOCUS_BORDER[2], PALETTE.FOCUS_BORDER[3], PALETTE.FOCUS_BORDER[4])
+                btn:SetBackdropColor(PALETTE.FOCUS_BG[1], PALETTE.FOCUS_BG[2], PALETTE.FOCUS_BG[3], PALETTE.FOCUS_BG[4])
+            end
+            if recruiterArrow and recruiterArrow.SetTexture and not (self._recruiterPickerFrame and self._recruiterPickerFrame:IsShown()) then
+                recruiterArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Down")
+            end
+        end
+        if GameTooltip then
+            local curL = (_G.GM and _G.GM.L) or _G.L or L
+            local isEn = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale() == "enUS") or (not (_G.GM and _G.GM.GetLocale) and GetLocale and GetLocale() ~= "ptBR")
+            local rawLabel = (curL["MEMBER_RECRUITER"] or (isEn and "Recruiter" or "Recrutador")):gsub(":%s*$", "")
+            GameTooltip:SetOwner(btn, "ANCHOR_TOP")
+            GameTooltip:AddLine(string.format("|cffffd200%s|r", rawLabel), 1, 1, 1)
+            local curRec = (self._currentMember and self._currentMember.getRecruiter and self._currentMember:getRecruiter()) or ""
+            local curDisplay = (curRec ~= "") and self:formatColoredMemberName(curRec) or (curL["MEMBER_NOT_INFORMED"] or (isEn and "(Not informed)" or "(Não informado)"))
+            GameTooltip:AddLine(string.format(curL["MEMBER_CURRENT_VAL_FMT"] or (isEn and "Current: %s" or "Valor atual: %s"), curDisplay), 0.85, 0.85, 0.85)
+            GameTooltip:AddLine(" ")
+            if canOfficer then
+                GameTooltip:AddLine(curL["AUDIT_CELL_CLICK_EDIT_TT"] or (isEn and "Click to select recruiter" or "Clique para selecionar o recrutador"), 0.2, 1.0, 0.2)
+            else
+                GameTooltip:AddLine(curL["AUDIT_CELL_NO_PERM_TT"] or (isEn and "Only Officers or Guild Master can edit." or "Apenas Oficiais ou o Líder podem editar."), 1, 0.3, 0.3, true)
+            end
+            GameTooltip:Show()
+        end
+    end)
+
+    recruiterBtn:SetScript("OnLeave", function(btn)
+        if btn.SetBackdropBorderColor then
+            btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], PALETTE.SUB_BOX_BORDER[4])
+            btn:SetBackdropColor(PALETTE.SUB_BOX_BG[1], PALETTE.SUB_BOX_BG[2], PALETTE.SUB_BOX_BG[3], PALETTE.SUB_BOX_BG[4])
+        end
+        if recruiterArrow and recruiterArrow.SetTexture and not (self._recruiterPickerFrame and self._recruiterPickerFrame:IsShown()) then
+            recruiterArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+        end
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+
+    recruiterBtn:SetScript("OnClick", function()
+        self:toggleRecruiterPicker()
+    end)
 
     -- 2. Drop box de Role / Função (Posicionado abaixo de Recrutador: y = 8)
     local roleBtn = CreateFrame("Button", nil, inset2, template)
@@ -2092,6 +2157,9 @@ function MemberView:showMember(member, isLocked)
     if self._recruiterPickerFrame then
         self._recruiterPickerFrame:Hide()
     end
+    if self._roleDropdownFrame then
+        self._roleDropdownFrame:Hide()
+    end
     if self._altManagerFrame and self._altManagerFrame:IsShown() then
         self:refreshAltManager()
     end
@@ -2176,10 +2244,12 @@ function MemberView:isLocked()
 end
 
 --- Oculta a janela se não estiver travada (dispara salvamento automático via OnHide).
---- Oculta a janela se não estiver travada (dispara salvamento automático via OnHide).
 function MemberView:hide()
     if self._recruiterPickerFrame then
         self._recruiterPickerFrame:Hide()
+    end
+    if self._roleDropdownFrame then
+        self._roleDropdownFrame:Hide()
     end
     if self._altManagerFrame then
         self._altManagerFrame:Hide()
@@ -2194,6 +2264,9 @@ function MemberView:forceHide()
     self:setLocked(false)
     if self._recruiterPickerFrame then
         self._recruiterPickerFrame:Hide()
+    end
+    if self._roleDropdownFrame then
+        self._roleDropdownFrame:Hide()
     end
     if self._altManagerFrame then
         self._altManagerFrame:Hide()
@@ -2305,6 +2378,11 @@ function MemberView:createRecruiterPickerUI()
     picker:SetToplevel(true)
     picker:SetClampedToScreen(true)
     picker:EnableMouse(true)
+    picker:SetScript("OnHide", function()
+        if self._recruiterArrow and self._recruiterArrow.SetTexture then
+            self._recruiterArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+        end
+    end)
     picker:Hide()
 
     if picker.SetBackdrop then
@@ -2485,11 +2563,14 @@ end
 --- Seleciona uma função/role específica (TANK, HEALER, DPS), atualiza a interface e salva.
 ---@param role string
 function MemberView:selectRole(role)
-    self._selectedRole = role or ""
-    self:updateRoleButtonVisual(self._selectedRole)
     if self._roleDropdownFrame then
         self._roleDropdownFrame:Hide()
     end
+    if not self._currentMember or (self._frame and not self._frame:IsShown()) then
+        return
+    end
+    self._selectedRole = role or ""
+    self:updateRoleButtonVisual(self._selectedRole)
     if self._roleArrow and self._roleArrow.SetTexture then
         self._roleArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
     end
@@ -2504,6 +2585,11 @@ function MemberView:toggleRoleDropdown()
         drop:SetFrameStrata("TOOLTIP")
         drop:SetFrameLevel(200)
         drop:SetClampedToScreen(true)
+        drop:SetScript("OnHide", function()
+            if self._roleArrow and self._roleArrow.SetTexture then
+                self._roleArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+            end
+        end)
         if drop.SetBackdrop then
             drop:SetBackdrop(CONTAINER_BACKDROP)
             drop:SetBackdropColor(PALETTE.FRAME_BG[1], PALETTE.FRAME_BG[2], PALETTE.FRAME_BG[3], 0.98)
@@ -2560,6 +2646,9 @@ function MemberView:toggleRoleDropdown()
             self._roleArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
         end
     else
+        if self._recruiterPickerFrame then
+            self._recruiterPickerFrame:Hide()
+        end
         self._roleDropdownFrame:ClearAllPoints()
         self._roleDropdownFrame:SetPoint("TOPLEFT", self._roleBtn, "BOTTOMLEFT", 0, -2)
         self._roleDropdownFrame:SetPoint("RIGHT", self._roleBtn, "RIGHT", 0, 0)
@@ -2580,12 +2669,18 @@ function MemberView:toggleRecruiterPicker()
         canOfficer = true
     elseif CanEditOfficerNote and CanEditOfficerNote() then
         canOfficer = true
+    elseif C_GuildInfo and C_GuildInfo.CanEditOfficerNote and C_GuildInfo.CanEditOfficerNote() then
+        canOfficer = true
     end
 
     if not canOfficer then
         local curL = (_G.GM and _G.GM.L) or _G.L or L
         print(curL["MEMBER_RECRUITER_NO_PERM_MSG"])
         return
+    end
+
+    if self._roleDropdownFrame then
+        self._roleDropdownFrame:Hide()
     end
 
     self:createRecruiterPickerUI()
@@ -2604,6 +2699,9 @@ function MemberView:toggleRecruiterPicker()
         self._pickerOffset = 0
         self:refreshRecruiterPickerList("")
         self._recruiterPickerFrame:Show()
+        if self._recruiterArrow and self._recruiterArrow.SetTexture then
+            self._recruiterArrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Down")
+        end
     end
 end
 
