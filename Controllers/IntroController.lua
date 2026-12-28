@@ -109,8 +109,9 @@ function IntroController:setupCallbacks()
     end)
 
     view:setOnOpenWorldMapCallback(function()
+        if InCombatLockdown and InCombatLockdown() then return end
         if ToggleWorldMap then
-            ToggleWorldMap()
+            pcall(ToggleWorldMap)
         end
     end)
 

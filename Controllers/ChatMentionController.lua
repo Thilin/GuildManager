@@ -41,7 +41,7 @@ function ChatMentionController:new(memberService, guildRosterService, chatMentio
     instance._activeEditBox = nil
     instance._mentionPreText = ""
     instance._isInsertingMention = false
-    instance._hookedEditBoxes = {}
+    instance._hookedEditBoxes = setmetatable({}, { __mode = "k" })
     instance._completedMentions = {}
     instance._justCompletedMember = nil
 
@@ -129,7 +129,7 @@ end
 
 --- Inicializa os ganchos (hooks) na interface de chat da Blizzard.
 function ChatMentionController:initHooks()
-    self._hookedEditBoxes = self._hookedEditBoxes or {}
+    self._hookedEditBoxes = self._hookedEditBoxes or setmetatable({}, { __mode = "k" })
 
     -- 1. Hook direto em todas as caixas de chat disponíveis (ChatFrame1EditBox a ChatFrame10EditBox)
     local maxWindows = NUM_CHAT_WINDOWS or 10

@@ -655,14 +655,16 @@ function ChatMentionView:flashChatFrame(chatFrame)
         overlay:SetPoint("BOTTOMRIGHT", target, "BOTTOMRIGHT", 6, -6)
         overlay:Show()
 
-        -- Pisca a aba do chat também se disponível
-        local tab = _G[target:GetName() .. "Tab"]
-        if FCF_StartAlertFlash then
-            pcall(FCF_StartAlertFlash, target)
-        elseif tab and tab.StartFlashing then
-            pcall(tab.StartFlashing, tab)
-        elseif UIFrameFlash and tab then
-            pcall(UIFrameFlash, tab, 0.25, 0.25, 2.5, true, 0.1, 0.1)
+        -- Pisca a aba do chat também se disponível (evita UIFrameFlash em combate por risco de taint na aba da Blizzard)
+        if not (InCombatLockdown and InCombatLockdown()) then
+            local tab = _G[target:GetName() .. "Tab"]
+            if FCF_StartAlertFlash then
+                pcall(FCF_StartAlertFlash, target)
+            elseif tab and tab.StartFlashing then
+                pcall(tab.StartFlashing, tab)
+            elseif UIFrameFlash and tab then
+                pcall(UIFrameFlash, tab, 0.25, 0.25, 2.5, true, 0.1, 0.1)
+            end
         end
 
         -- Animação de pulso senoidal suave (4 pulsos vibrantes ao longo de 2.4s)

@@ -1288,8 +1288,9 @@ function IntroView:createStep6UI(parent)
     openBtn:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 16, 14)
     openBtn:SetText(curL["INTRO_STEP7_OPEN_MAP"] or "Abrir Mapa Mundial (M)")
     openBtn:SetScript("OnClick", function()
+        if InCombatLockdown and InCombatLockdown() then return end
         if ToggleWorldMap then
-            ToggleWorldMap()
+            pcall(ToggleWorldMap)
         end
     end)
     p.openBtn = openBtn
