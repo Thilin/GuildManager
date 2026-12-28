@@ -92,9 +92,10 @@ function LogController:show()
     elseif QueryGuildEventLog then
         pcall(QueryGuildEventLog)
     end
-    self:refreshLogs()
     if self._logView then
         self._logView:show()
+    else
+        self:refreshLogs()
     end
 end
 

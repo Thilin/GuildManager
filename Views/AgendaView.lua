@@ -870,8 +870,19 @@ function AgendaView:createLeftPanel()
             return
         end
         self._currentSearchText = txt
-        self:renderCalendar()
-        self:renderSelectedDayEvents()
+        self._agendaSearchToken = (self._agendaSearchToken or 0) + 1
+        local tok = self._agendaSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.18, function()
+                if self._agendaSearchToken == tok then
+                    self:renderCalendar()
+                    self:renderSelectedDayEvents()
+                end
+            end)
+        else
+            self:renderCalendar()
+            self:renderSelectedDayEvents()
+        end
     end)
     searchEB:SetScript("OnEscapePressed", function(box)
         box:SetText("")
@@ -3093,7 +3104,17 @@ function AgendaView:createInviteeModal()
         else
             addSearchHint:Show()
         end
-        self:filterInviteeCandidates(txt)
+        self._inviteeSearchToken = (self._inviteeSearchToken or 0) + 1
+        local tok = self._inviteeSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                if self._inviteeSearchToken == tok then
+                    self:filterInviteeCandidates(txt)
+                end
+            end)
+        else
+            self:filterInviteeCandidates(txt)
+        end
     end)
 
     addEB:SetScript("OnKeyDown", function(box, key)

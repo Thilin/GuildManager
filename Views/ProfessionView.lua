@@ -847,7 +847,17 @@ function ProfessionView:createBrowserContainer()
         end
         self._recipeSearchText = text
         self._recipeOffset = 0
-        self:refreshRecipeList()
+        self._recipeSearchToken = (self._recipeSearchToken or 0) + 1
+        local tok = self._recipeSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.18, function()
+                if self._recipeSearchToken == tok then
+                    self:refreshRecipeList()
+                end
+            end)
+        else
+            self:refreshRecipeList()
+        end
     end)
     searchBox:SetScript("OnEscapePressed", function(eb) eb:ClearFocus() end)
     self._searchBox = searchBox
@@ -3472,14 +3482,27 @@ function ProfessionView:createOrderModal()
         self._modalSuggestRows[i] = sRow
     end
 
-    -- Eventos de digitação e navegação do EditBox do Artesão (reutiliza candidates entre sugestões e feedback)
+    -- Eventos de digitação e navegação do EditBox do Artesão (com debounce de 0.15s e reutilização de candidates)
     cBox:SetScript("OnTextChanged", function(box, userInput)
         if userInput then
             local text = box:GetText() or ""
-            local clean = (text:match("^[^-]+") or text):match("^%s*(.-)%s*$") or ""
-            local candidates = (clean ~= "") and self:getCrafterCandidates(clean, self._modalTargetRecipe) or nil
-            self:updateCrafterSuggestions(text, candidates)
-            self:updateCrafterFeedback(text, self._modalTargetRecipe, candidates)
+            self._crafterSearchToken = (self._crafterSearchToken or 0) + 1
+            local tok = self._crafterSearchToken
+            local function runCrafterSearch()
+                local clean = (text:match("^[^-]+") or text):match("^%s*(.-)%s*$") or ""
+                local candidates = (clean ~= "") and self:getCrafterCandidates(clean, self._modalTargetRecipe) or nil
+                self:updateCrafterSuggestions(text, candidates)
+                self:updateCrafterFeedback(text, self._modalTargetRecipe, candidates)
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.15, function()
+                    if self._crafterSearchToken == tok then
+                        runCrafterSearch()
+                    end
+                end)
+            else
+                runCrafterSearch()
+            end
         end
     end)
     cBox:SetScript("OnEnterPressed", function(box)

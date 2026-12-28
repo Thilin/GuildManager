@@ -249,9 +249,13 @@ function GroupView:show()
             _G.GM.restoreWindowPosition(self._frame)
         end
         self:updateLocale()
-        self._frame:Show()
-        self:renderLFGDashboard()
-        self:renderCreatedGroups()
+        if self._frame:IsShown() then
+            self:renderLFGDashboard()
+            self:renderCreatedGroups()
+        else
+            -- OnShow já dispara renderLFGDashboard() e renderCreatedGroups() uma única vez
+            self._frame:Show()
+        end
     end
 end
 
@@ -276,6 +280,8 @@ end
 function GroupView:setGuildMembers(members)
     self._guildMembers = members or {}
     self._guildMembersByLower = {}
+    self._resolvedClassCache = {}
+    self._rosterClassByLower = nil
     for _, m in ipairs(self._guildMembers) do
         local mName = m and m.getName and m:getName() or ""
         if mName ~= "" then
@@ -314,31 +320,23 @@ function GroupView:setLFGCards(cards)
     end
 end
 
---- Busca um membro na lista de membros da guilda por nome (valida nome e sobrenome).
+--- Busca um membro na lista de membros da guilda em O(1) usando _guildMembersByLower (valida nome e sobrenome).
 function GroupView:findGuildMember(name)
     if not name or name == "" then return nil end
-    local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$")
+    local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or ""
+    if clean == "" then return nil end
     local cleanLower = clean:lower()
 
-    for _, m in ipairs(self._guildMembers or {}) do
-        local mName = m:getName() or ""
-        local mClean = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$") or mName
-        if mClean:lower() == cleanLower then
-            return m
-        end
+    if self._guildMembersByLower then
+        local hit = self._guildMembersByLower[cleanLower]
+        if hit then return hit end
     end
 
     if not clean:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
         local full = _G.GM.memberService:resolveFullName(clean)
-        if full and full ~= "" and full:find("%s") then
-            local fullLower = full:lower()
-            for _, m in ipairs(self._guildMembers or {}) do
-                local mName = m:getName() or ""
-                local mClean = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$") or mName
-                if mClean:lower() == fullLower then
-                    return m
-                end
-            end
+        if full and full ~= "" and full:find("%s") and self._guildMembersByLower then
+            local hit = self._guildMembersByLower[full:lower()]
+            if hit then return hit end
         end
     end
     return nil
@@ -353,57 +351,70 @@ function GroupView:resolveMemberClass(name, fallbackClass)
 
     if not name or name == "" then return "" end
 
+    self._resolvedClassCache = self._resolvedClassCache or {}
     local clean = name:match("^[^-]+") or name
     clean = clean:match("^%s*(.-)%s*$") or clean
+    if clean == "" then return "" end
+    local cacheKey = clean:lower()
+    local cached = self._resolvedClassCache[cacheKey]
+    if cached ~= nil then
+        return cached
+    end
+
+    local lookupLower = cacheKey
     if not clean:find("%s") and _G.GM and _G.GM.memberService and _G.GM.memberService.resolveFullName then
         local full = _G.GM.memberService:resolveFullName(clean)
         if full and full ~= "" and full:find("%s") then
-            clean = full
+            lookupLower = full:lower()
         end
     end
-    local cleanLower = clean:lower()
 
-    for _, m in ipairs(self._guildMembers or {}) do
-        if type(m) == "table" then
-            local mName = (m.getName and m:getName()) or m.name or ""
-            local mClean = (mName:match("^[^-]+") or mName):match("^%s*(.-)%s*$") or mName
-            if mClean:lower() == cleanLower then
-                local c = (m.getClass and m:getClass()) or m.class
-                if c and c ~= "" then
-                    local tok = CLASS_NAME_TO_TOKEN[c:upper()] or c:upper()
-                    if CLASS_ICON_COORDS[tok] then return tok end
-                end
-                local cDisp = (m.getClassDisplayName and m:getClassDisplayName()) or m.classDisplayName
-                if cDisp and cDisp ~= "" then
-                    local tok = CLASS_NAME_TO_TOKEN[cDisp:upper()]
-                    if tok and CLASS_ICON_COORDS[tok] then return tok end
-                end
+    local resolvedTok = ""
+    local m = self._guildMembersByLower and (self._guildMembersByLower[lookupLower] or self._guildMembersByLower[cacheKey])
+    if type(m) == "table" then
+        local c = (m.getClass and m:getClass()) or m.class
+        if c and c ~= "" then
+            local tok = CLASS_NAME_TO_TOKEN[c:upper()] or c:upper()
+            if CLASS_ICON_COORDS[tok] then resolvedTok = tok end
+        end
+        if resolvedTok == "" then
+            local cDisp = (m.getClassDisplayName and m:getClassDisplayName()) or m.classDisplayName
+            if cDisp and cDisp ~= "" then
+                local tok = CLASS_NAME_TO_TOKEN[cDisp:upper()]
+                if tok and CLASS_ICON_COORDS[tok] then resolvedTok = tok end
             end
         end
     end
 
-    if GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        for i = 1, num do
-            local gName, _, _, _, gClassDisp, _, _, _, _, _, gClass = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gName
-                if gClean:lower() == cleanLower then
+    if resolvedTok == "" and GetNumGuildMembers and GetGuildRosterInfo then
+        if not self._rosterClassByLower then
+            local map = {}
+            local num = GetNumGuildMembers() or 0
+            for i = 1, num do
+                local gName, _, _, _, gClassDisp, _, _, _, _, _, gClass = GetGuildRosterInfo(i)
+                if gName then
+                    local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gName
+                    local tok = nil
                     if gClass and gClass ~= "" then
-                        local tok = CLASS_NAME_TO_TOKEN[gClass:upper()] or gClass:upper()
-                        if CLASS_ICON_COORDS[tok] then return tok end
+                        local cand = CLASS_NAME_TO_TOKEN[gClass:upper()] or gClass:upper()
+                        if CLASS_ICON_COORDS[cand] then tok = cand end
                     end
-                    if gClassDisp and gClassDisp ~= "" then
-                        local tok = CLASS_NAME_TO_TOKEN[gClassDisp:upper()]
-                        if tok and CLASS_ICON_COORDS[tok] then return tok end
+                    if not tok and gClassDisp and gClassDisp ~= "" then
+                        local cand = CLASS_NAME_TO_TOKEN[gClassDisp:upper()]
+                        if cand and CLASS_ICON_COORDS[cand] then tok = cand end
                     end
-                    break
+                    if tok then
+                        map[gClean:lower()] = tok
+                    end
                 end
             end
+            self._rosterClassByLower = map
         end
+        resolvedTok = self._rosterClassByLower[lookupLower] or self._rosterClassByLower[cacheKey] or ""
     end
 
-    return ""
+    self._resolvedClassCache[cacheKey] = resolvedTok
+    return resolvedTok
 end
 
 --- Obtém o nome completo do jogador logado.
@@ -732,7 +743,17 @@ function GroupView:createLFGDashboardPanel()
             placeholder:Hide()
         end
         self._lfgSearchText = txt:lower():match("^%s*(.-)%s*$") or ""
-        self:renderLFGDashboard()
+        self._lfgSearchToken = (self._lfgSearchToken or 0) + 1
+        local tok = self._lfgSearchToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.18, function()
+                if self._lfgSearchToken == tok then
+                    self:renderLFGDashboard()
+                end
+            end)
+        else
+            self:renderLFGDashboard()
+        end
     end)
     searchBox:SetScript("OnEscapePressed", function(box)
         box:SetText("")
@@ -795,6 +816,9 @@ function GroupView:_acquireLFGCardFrame(index)
     local cardFrame = CreateFrame("Frame", nil, self._lfgContentFrame, template)
     cardFrame:SetSize(360, 92)
     cardFrame:SetFrameLevel(self._lfgContentFrame:GetFrameLevel() + 2)
+    if cardFrame.SetBackdrop then
+        cardFrame:SetBackdrop(SUB_CONTAINER_BACKDROP)
+    end
 
     -- Ícone da Classe
     local classIcon = cardFrame:CreateTexture(nil, "ARTWORK")
@@ -831,26 +855,58 @@ function GroupView:_acquireLFGCardFrame(index)
     descText:SetWordWrap(true)
     cardFrame.descText = descText
 
-    -- Botões de dono/líder: Editar e Excluir
+    -- Botões de dono/líder: Editar e Excluir (handlers fixos na criação do pool)
     local editBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
     editBtn:SetSize(66, 18)
     editBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -6)
+    editBtn:SetScript("OnClick", function()
+        if cardFrame._card then
+            self:openCreateLFGModal(cardFrame._card)
+        end
+    end)
     cardFrame.editBtn = editBtn
 
     local delBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
     delBtn:SetSize(66, 18)
     delBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -26)
+    delBtn:SetScript("OnClick", function()
+        if cardFrame._cardId and self._onDeleteLFGCardCallback then
+            self._onDeleteLFGCardCallback(cardFrame._cardId)
+        end
+    end)
     cardFrame.delBtn = delBtn
 
-    -- Botões de terceiros: Sussurrar e Convidar
+    -- Botões de terceiros: Sussurrar e Convidar (handlers fixos na criação do pool)
     local whisperBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
     whisperBtn:SetSize(66, 18)
     whisperBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -6)
+    whisperBtn:SetScript("OnClick", function()
+        local cr = cardFrame._creator
+        if cr and cr ~= "" then
+            local cleanTarget = cr:match("^[^-]+") or cr
+            cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
+            if ChatFrame_OpenChat then
+                ChatFrame_OpenChat("/w " .. cleanTarget .. " ")
+            end
+        end
+    end)
     cardFrame.whisperBtn = whisperBtn
 
     local inviteBtn = CreateFrame("Button", nil, cardFrame, "UIPanelButtonTemplate")
     inviteBtn:SetSize(66, 18)
     inviteBtn:SetPoint("TOPRIGHT", cardFrame, "TOPRIGHT", -8, -26)
+    inviteBtn:SetScript("OnClick", function()
+        local cr = cardFrame._creator
+        if cr and cr ~= "" then
+            local cleanTarget = cr:match("^[^-]+") or cr
+            cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
+            if C_PartyInfo and C_PartyInfo.InviteUnit then
+                pcall(C_PartyInfo.InviteUnit, cleanTarget)
+            elseif InviteUnit then
+                pcall(InviteUnit, cleanTarget)
+            end
+        end
+    end)
     cardFrame.inviteBtn = inviteBtn
 
     self._lfgCardPool[index] = cardFrame
@@ -938,11 +994,13 @@ function GroupView:renderLFGDashboard()
             local isOnline = self:isMemberOnline(creator, isMyCard)
 
             local cardFrame = self:_acquireLFGCardFrame(i)
+            cardFrame._card = card
+            cardFrame._cardId = cardId
+            cardFrame._creator = creator
             cardFrame:ClearAllPoints()
             cardFrame:SetPoint("TOPLEFT", self._lfgContentFrame, "TOPLEFT", xOffset, -yOffset)
 
-            if cardFrame.SetBackdrop then
-                cardFrame:SetBackdrop(SUB_CONTAINER_BACKDROP)
+            if cardFrame.SetBackdropColor then
                 if isMyCard then
                     cardFrame:SetBackdropColor(0.12, 0.08, 0.02, 0.95)
                     cardFrame:SetBackdropBorderColor(1.0, 0.75, 0.20, 0.95)
@@ -974,48 +1032,24 @@ function GroupView:renderLFGDashboard()
                 cardFrame.descText:SetText(curL["LFG_NO_DESC"] or "|cff666666💬 Sem descrição adicional.|r")
             end
 
-            -- Ações à Direita
+            -- Ações à Direita (sem recriar closures OnClick a cada render)
             if isMyCard or isGuildLeader then
                 cardFrame.whisperBtn:Hide()
                 cardFrame.inviteBtn:Hide()
 
                 cardFrame.editBtn:SetText(curL["LFG_BTN_EDIT"] or "Editar")
-                cardFrame.editBtn:SetScript("OnClick", function()
-                    self:openCreateLFGModal(card)
-                end)
                 cardFrame.editBtn:Show()
 
                 cardFrame.delBtn:SetText(curL["LFG_BTN_DELETE"] or "Excluir")
-                cardFrame.delBtn:SetScript("OnClick", function()
-                    if self._onDeleteLFGCardCallback then
-                        self._onDeleteLFGCardCallback(cardId)
-                    end
-                end)
                 cardFrame.delBtn:Show()
             else
                 cardFrame.editBtn:Hide()
                 cardFrame.delBtn:Hide()
 
                 cardFrame.whisperBtn:SetText(curL["LFG_BTN_WHISPER"] or "Sussurrar")
-                cardFrame.whisperBtn:SetScript("OnClick", function()
-                    local cleanTarget = creator:match("^[^-]+") or creator
-                    cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
-                    if ChatFrame_OpenChat then
-                        ChatFrame_OpenChat("/w " .. cleanTarget .. " ")
-                    end
-                end)
                 cardFrame.whisperBtn:Show()
 
                 cardFrame.inviteBtn:SetText(curL["LFG_BTN_INVITE"] or "Convidar")
-                cardFrame.inviteBtn:SetScript("OnClick", function()
-                    local cleanTarget = creator:match("^[^-]+") or creator
-                    cleanTarget = cleanTarget:match("^(%S+)") or cleanTarget
-                    if C_PartyInfo and C_PartyInfo.InviteUnit then
-                        pcall(C_PartyInfo.InviteUnit, cleanTarget)
-                    elseif InviteUnit then
-                        pcall(InviteUnit, cleanTarget)
-                    end
-                end)
                 cardFrame.inviteBtn:Show()
             end
 
@@ -1146,6 +1180,11 @@ function GroupView:_acquireGroupCardFrame(index)
             btn:SetBackdropColor(0.04, 0.025, 0.01, 0.85)
         end
     end)
+    cardFrame:SetScript("OnClick", function(btn)
+        if btn._group then
+            self:openDetailModal(btn._group)
+        end
+    end)
 
     local titleText = cardFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     titleText:SetPoint("TOPLEFT", cardFrame, "TOPLEFT", 10, -8)
@@ -1228,11 +1267,9 @@ function GroupView:renderCreatedGroups()
             local onlineDot = isLeaderOnline and "|cff00ff00●|r " or "|cff777777●|r "
 
             local cardFrame = self:_acquireGroupCardFrame(i)
+            cardFrame._group = group
             cardFrame:ClearAllPoints()
             cardFrame:SetPoint("TOPLEFT", self._createdGroupsContentFrame, "TOPLEFT", 0, -yOffset)
-            cardFrame:SetScript("OnClick", function()
-                self:openDetailModal(group)
-            end)
 
             cardFrame.titleText:SetText("|cffffd200" .. gName .. "|r")
             cardFrame.badgeText:SetText((typeDef.color or "|cffffffff") .. "[" .. (typeDef.label or "Grupo") .. "]|r")

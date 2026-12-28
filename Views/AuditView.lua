@@ -783,8 +783,18 @@ function AuditView:createUI()
         self._filterText = txt or ""
         self._currentPage = 1
         self._offset = 0
+        self._searchDebounceToken = (self._searchDebounceToken or 0) + 1
         if not self._suppressFilterUpdate then
-            self:applyFilters()
+            local tok = self._searchDebounceToken
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.18, function()
+                    if self._searchDebounceToken == tok and not self._suppressFilterUpdate then
+                        self:applyFilters()
+                    end
+                end)
+            else
+                self:applyFilters()
+            end
         end
     end)
     searchEB:SetScript("OnEscapePressed", function(box)
@@ -3188,10 +3198,18 @@ function AuditView:setPage(page)
     if targetPage ~= self._currentPage or self._offset ~= 0 then
         self._currentPage = targetPage
         self._offset = 0
+        local _, _, _, _, pageCount = self:getPageInfo()
+        local maxOffset = math.max(0, pageCount - self._numVisibleRows)
         if self._scrollBar then
+            self._scrollBar:SetMinMaxValues(0, maxOffset)
             self._scrollBar:SetValue(0)
+            if maxOffset == 0 then
+                self._scrollBar:Hide()
+            else
+                self._scrollBar:Show()
+            end
         end
-        self:applyFilters()
+        self:renderRows()
     end
 end
 

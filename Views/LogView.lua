@@ -318,7 +318,17 @@ function LogView:createUI()
         self._currentPage = 1
         self._offset = 0
         if self._scrollBar then self._scrollBar:SetValue(0) end
-        self:applyFilters()
+        self._searchDebounceToken = (self._searchDebounceToken or 0) + 1
+        local tok = self._searchDebounceToken
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.18, function()
+                if self._searchDebounceToken == tok then
+                    self:applyFilters()
+                end
+            end)
+        else
+            self:applyFilters()
+        end
     end)
     searchEB:SetScript("OnEscapePressed", function(box)
         box:SetText("")
@@ -737,6 +747,8 @@ end
 ---@param logs Log[]
 function LogView:setLogs(logs)
     self._logs = logs or {}
+    self._coloredNameCache = {}
+    self._rosterClassByLower = nil
 
     -- Ordena em ordem decrescente (mais recente primeiro)
     table.sort(self._logs, function(a, b)
@@ -890,30 +902,38 @@ function LogView:formatColoredName(name, guid, fallbackClass)
         return ""
     end
 
+    self._coloredNameCache = self._coloredNameCache or {}
+    local cacheKey = tostring(name) .. "|" .. tostring(guid or "") .. "|" .. tostring(fallbackClass or "")
+    local cached = self._coloredNameCache[cacheKey]
+    if cached then
+        return cached
+    end
+
     local clean = name:match("^[^-]+") or name
     clean = clean:match("^%s*(.-)%s*$") or clean
+    local result = nil
 
     -- 1. Verifica se a classe foi informada diretamente ou já armazenada
     if fallbackClass and fallbackClass ~= "" then
         local hex = getClassColorHex(fallbackClass)
         if hex then
-            return hex .. clean .. "|r"
+            result = hex .. clean .. "|r"
         end
     end
 
     -- 2. Tenta obter pelo GUID via API da Blizzard
-    if guid and guid ~= "" and GetPlayerInfoByGUID then
+    if not result and guid and guid ~= "" and GetPlayerInfoByGUID then
         local _, classToken = GetPlayerInfoByGUID(guid)
         if classToken and classToken ~= "" then
             local hex = getClassColorHex(classToken)
             if hex then
-                return hex .. clean .. "|r"
+                result = hex .. clean .. "|r"
             end
         end
     end
 
-    -- 3. Tenta obter pelo MemberService do GuildManager
-    if _G.GM and _G.GM.memberService then
+    -- 3. Tenta obter pelo MemberService do GuildManager em O(1) (sem varrer getAllMembers)
+    if not result and _G.GM and _G.GM.memberService then
         if not clean:find("%s") and _G.GM.memberService.resolveFullName then
             local full = _G.GM.memberService:resolveFullName(clean)
             if full and full ~= "" and full:find("%s") then
@@ -922,46 +942,43 @@ function LogView:formatColoredName(name, guid, fallbackClass)
         end
 
         local member = _G.GM.memberService:getMember(clean)
-        if not member then
-            local cleanLower = clean:lower()
-            local all = _G.GM.memberService:getAllMembers()
-            for _, m in ipairs(all) do
-                local mName = m:getName() or ""
-                if mName:lower() == cleanLower then
-                    member = m
-                    break
-                end
-            end
-        end
         if member and member.getClass then
             local hex = getClassColorHex(member:getClass())
             if hex then
-                return hex .. clean .. "|r"
+                result = hex .. clean .. "|r"
             end
         end
     end
 
-    -- 4. Tenta obter pelo Roster da guilda da Blizzard
-    if GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        local cleanLower = clean:lower()
-        for i = 1, num do
-            local gName, _, _, _, _, _, _, _, _, _, gClass = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = gName:match("^[^-]+") or gName
-                gClean = gClean:match("^%s*(.-)%s*$") or gClean
-                if gClean:lower() == cleanLower then
-                    local hex = getClassColorHex(gClass)
-                    if hex then
-                        return hex .. clean .. "|r"
-                    end
-                    break
+    -- 4. Índice lazy do Roster da Blizzard (construído no máximo 1x por setLogs, lookup O(1))
+    if not result and GetNumGuildMembers and GetGuildRosterInfo then
+        if not self._rosterClassByLower then
+            local map = {}
+            local num = GetNumGuildMembers() or 0
+            for i = 1, num do
+                local gName, _, _, _, _, _, _, _, _, _, gClass = GetGuildRosterInfo(i)
+                if gName and gClass and gClass ~= "" then
+                    local gClean = gName:match("^[^-]+") or gName
+                    gClean = gClean:match("^%s*(.-)%s*$") or gClean
+                    map[gClean:lower()] = gClass
                 end
             end
+            self._rosterClassByLower = map
+        end
+        local gClass = self._rosterClassByLower[clean:lower()]
+        if gClass then
+            local hex = getClassColorHex(gClass)
+            if hex then
+                result = hex .. clean .. "|r"
+            end
         end
     end
 
-    return "|cffffffff" .. clean .. "|r"
+    if not result then
+        result = "|cffffffff" .. clean .. "|r"
+    end
+    self._coloredNameCache[cacheKey] = result
+    return result
 end
 
 --- Formata a mensagem do log aplicando as cores de classe aos personagens e cores temáticas
@@ -1272,10 +1289,18 @@ function LogView:setPage(page)
     if targetPage ~= self._currentPage or self._offset ~= 0 then
         self._currentPage = targetPage
         self._offset = 0
+        local _, _, _, _, pageCount = self:getPageInfo()
+        local maxOffset = math.max(0, pageCount - self._numVisibleRows)
         if self._scrollBar then
+            self._scrollBar:SetMinMaxValues(0, maxOffset)
             self._scrollBar:SetValue(0)
+            if maxOffset == 0 then
+                self._scrollBar:Hide()
+            else
+                self._scrollBar:Show()
+            end
         end
-        self:applyFilters()
+        self:renderRows()
     end
 end
 
@@ -1367,7 +1392,7 @@ function LogView:scroll(delta)
 end
 
 --- Atualiza dinamicamente todos os textos da interface para o idioma ativo.
-function LogView:updateLocale()
+function LogView:updateLocale(skipRender)
     local L = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
     if not self._frame then return end
 
@@ -1410,9 +1435,11 @@ function LogView:updateLocale()
         end
     end
 
-    -- Re-aplica filtros para atualizar mensagens formatadas e rodapé
-    self:applyFilters()
-    self:updatePaginationControls()
+    if not skipRender then
+        -- Re-aplica filtros para atualizar mensagens formatadas e rodapé
+        self:applyFilters()
+        self:updatePaginationControls()
+    end
 end
 
 --- Exibe a janela de logs.
@@ -1421,12 +1448,20 @@ function LogView:show()
         return
     end
     self:createUI()
-    self:updateLocale()
+    self:updateLocale(true)
     if self._frame then
         if _G.GM and _G.GM.restoreWindowPosition then
             _G.GM.restoreWindowPosition(self._frame)
         end
-        self._frame:Show()
+        if self._frame:IsShown() then
+            if self._onRefreshCallback then
+                self._onRefreshCallback()
+            else
+                self:applyFilters()
+            end
+        else
+            self._frame:Show()
+        end
     end
 end
 
