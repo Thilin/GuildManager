@@ -745,8 +745,12 @@ function SyncService:processBulkSyncStep()
                     local existingId = self._outboxByCustomMember and self._outboxByCustomMember[memberLower]
                     local existingUpdate = existingId and self._pendingOutbox[existingId]
                     if existingUpdate then
-                        for pLow in pairs(job.peers) do
-                            existingUpdate.acknowledgedPeers[pLow] = nil
+                        if job.force then
+                            existingUpdate.acknowledgedPeers = {}
+                        else
+                            for pLow in pairs(job.peers) do
+                                existingUpdate.acknowledgedPeers[pLow] = nil
+                            end
                         end
                         self:sendUpdatePacket(existingUpdate, false)
                     else
@@ -763,8 +767,12 @@ function SyncService:processBulkSyncStep()
                             local existingProfId = self._outboxByProfKey and self._outboxByProfKey[pk]
                             local existingProfUpdate = existingProfId and self._pendingOutbox[existingProfId]
                             if existingProfUpdate then
-                                for pLow in pairs(job.peers) do
-                                    existingProfUpdate.acknowledgedPeers[pLow] = nil
+                                if job.force then
+                                    existingProfUpdate.acknowledgedPeers = {}
+                                else
+                                    for pLow in pairs(job.peers) do
+                                        existingProfUpdate.acknowledgedPeers[pLow] = nil
+                                    end
                                 end
                                 self:sendUpdatePacket(existingProfUpdate, false)
                             else
@@ -789,6 +797,8 @@ function SyncService:processBulkSyncStep()
             job.phase = "META"
         end
     elseif job.phase == "META" then
+        local suppressSec = job.force and 0 or 45
+
         if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
             pcall(function()
                 local orders = _G.GM.craftOrderRepository:findAll()
@@ -802,16 +812,33 @@ function SyncService:processBulkSyncStep()
 
         -- Retransmissão P2P de Catálogo de Rewards (Ganhos e Despesas + tombstones)
         pcall(function()
-            self:broadcastKnownRewardsP2P(true, 45)
+            self:broadcastKnownRewardsP2P(true, suppressSec)
         end)
 
-        -- Retransmissão P2P de Grupos e LFG: qualquer membro online compartilha grupos/cards ativos e tombstones (com supressão de duplicatas)
+        -- Retransmissão P2P de Grupos e LFG: qualquer membro online compartilha grupos/cards ativos e tombstones
         pcall(function()
-            self:broadcastKnownGroupsP2P(true, 45)
+            self:broadcastKnownGroupsP2P(true, suppressSec)
         end)
         pcall(function()
-            self:broadcastKnownLFGCardsP2P(true, 45)
+            if job.force and self.broadcastAllLFGCards then
+                self:broadcastAllLFGCards()
+            else
+                self:broadcastKnownLFGCardsP2P(true, suppressSec)
+            end
         end)
+
+        if job.force then
+            pcall(function()
+                self:broadcastKnownDungeonRunsP2P(true, 0)
+                if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
+                    local gbSnap = _G.GM.guildBankService:getSnapshot()
+                    if gbSnap and (tonumber(gbSnap.updatedAt) or 0) > 0 then
+                        self:broadcastGuildBankSnapshot(gbSnap)
+                    end
+                end
+                self:broadcastKnownGuildQuestsP2P(true, 0)
+            end)
+        end
 
         job.done = true
         self._bulkSyncJob = nil
@@ -4440,8 +4467,65 @@ end
 --- Pergunta via popup ao jogador local sobre remoção de cards LFG e adição de colegas de party ao grupo do addon.
 function SyncService:onGroupRosterUpdate()
     if (InCombatLockdown and InCombatLockdown()) or not IsInGuild or not IsInGuild() then return end
+    if UnitInBattleground and UnitInBattleground("player") then return end
+    if IsInInstance then
+        local inInst, instType = IsInInstance()
+        if inInst and (instType == "pvp" or instType == "arena") then
+            return
+        end
+    end
 
-    local currentMembers = self:getCurrentPartyOrRaidMembers()
+    -- Coleta membros atuais do grupo e mapeia unitToken por nome em passada única O(P)
+    local currentMembers = {}
+    local unitByLower = {}
+    local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
+    if myName ~= "" then
+        currentMembers[myName:lower()] = myName
+        unitByLower[myName:lower()] = "player"
+    end
+
+    local numGroup = (GetNumGroupMembers and GetNumGroupMembers()) or 0
+    if numGroup > 0 then
+        local isRaid = IsInRaid and IsInRaid()
+        local prefix = isRaid and "raid" or "party"
+        local count = isRaid and numGroup or (numGroup - 1)
+        for i = 1, count do
+            local u = prefix .. i
+            local uName = UnitName and UnitName(u)
+            if uName and uName ~= "" and uName ~= "Unknown" then
+                local low = uName:lower()
+                currentMembers[low] = uName
+                unitByLower[low] = u
+            end
+        end
+    else
+        local numRaid = (GetNumRaidMembers and GetNumRaidMembers()) or 0
+        if numRaid > 0 then
+            for i = 1, numRaid do
+                local u = "raid" .. i
+                local uName = UnitName and UnitName(u)
+                if uName and uName ~= "" and uName ~= "Unknown" then
+                    local low = uName:lower()
+                    currentMembers[low] = uName
+                    unitByLower[low] = u
+                end
+            end
+        else
+            local numParty = (GetNumPartyMembers and GetNumPartyMembers()) or 0
+            if numParty > 0 then
+                for i = 1, numParty do
+                    local u = "party" .. i
+                    local uName = UnitName and UnitName(u)
+                    if uName and uName ~= "" and uName ~= "Unknown" then
+                        local low = uName:lower()
+                        currentMembers[low] = uName
+                        unitByLower[low] = u
+                    end
+                end
+            end
+        end
+    end
+
     local groupCount = 0
     for _ in pairs(currentMembers) do groupCount = groupCount + 1 end
 
@@ -4459,7 +4543,7 @@ function SyncService:onGroupRosterUpdate()
     local newlyJoined = {}
     for lowerName, originalName in pairs(currentMembers) do
         if not self._previousGroupMembers[lowerName] then
-            table.insert(newlyJoined, originalName)
+            newlyJoined[#newlyJoined + 1] = { name = originalName, unit = unitByLower[lowerName] }
         end
     end
 
@@ -4469,63 +4553,69 @@ function SyncService:onGroupRosterUpdate()
         return
     end
 
-    local myFullName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName()) or self._myFullName or ""
-    local myName = self._myPlayerName or (UnitName and UnitName("player")) or ""
+    local myFullName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName(true)) or self._myFullName or ""
+    local myDisplayName = (myFullName ~= "") and myFullName or myName
     local myGuid = (UnitGUID and UnitGUID("player")) or ""
 
     -- 1. Se o jogador local entrou em um grupo e possui cards de LFG ativos, pergunta via popup se deseja removê-los
     if not self._lfgPartyPopupPrompted and _G.GM and _G.GM.groupService and _G.GM.groupService.getMyActiveLFGCards then
-        local myCards = _G.GM.groupService:getMyActiveLFGCards(myFullName ~= "" and myFullName or myName, myGuid)
+        local myCards = _G.GM.groupService:getMyActiveLFGCards(myDisplayName, myGuid)
         if myCards and #myCards > 0 then
             self._lfgPartyPopupPrompted = true
-            self:promptRemoveLFGCardsOnPartyJoin(#myCards, myFullName ~= "" and myFullName or myName, myGuid)
+            self:promptRemoveLFGCardsOnPartyJoin(#myCards, myDisplayName, myGuid)
         end
     end
 
-    -- 2. Se o jogador local é criador/líder de um grupo do addon, pergunta via popup se deseja adicionar o novo colega da party
-    self._partyGroupAddPrompted = self._partyGroupAddPrompted or {}
-    local promptedThisUpdate = false
-    for _, newMemberName in ipairs(newlyJoined) do
-        if promptedThisUpdate then break end
-        if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll then
-            local resolvedMember = newMemberName
-            if self._memberService and self._memberService.resolveFullName then
-                local r = self._memberService:resolveFullName(newMemberName)
-                if r and r ~= "" then resolvedMember = r end
+    -- 2. Pré-filtra os grupos gerenciados pelo jogador local uma única vez (O(1) quando não lidera nenhum grupo)
+    local manageableGroups = nil
+    if _G.GM and _G.GM.groupRepository and _G.GM.groupRepository.findAll then
+        for _, g in ipairs(_G.GM.groupRepository:findAll()) do
+            local canManageGroup = (g.canEdit and g:canEdit(myDisplayName, false, myGuid)) or false
+            if canManageGroup then
+                manageableGroups = manageableGroups or {}
+                manageableGroups[#manageableGroups + 1] = g
             end
+        end
+    end
 
+    if manageableGroups and #manageableGroups > 0 then
+        self._partyGroupAddPrompted = self._partyGroupAddPrompted or {}
+        local promptedThisUpdate = false
+        for i = 1, #newlyJoined do
+            if promptedThisUpdate then break end
+            local entry = newlyJoined[i]
+            local newMemberName = entry.name
+            local unit = entry.unit
+
+            -- Verifica UnitIsInMyGuild(unit) ANTES de consultar memberService (evita scans desnecessários para pugs)
             local isGuildMember = false
-            if self._memberService and self._memberService.getMember then
-                isGuildMember = (self._memberService:getMember(resolvedMember) ~= nil)
-                    or (self._memberService:getMember(newMemberName) ~= nil)
-            end
-            if not isGuildMember and UnitIsInMyGuild then
-                for i = 1, 40 do
-                    local u = (IsInRaid and IsInRaid() and ("raid" .. i)) or ("party" .. i)
-                    if UnitName(u) == newMemberName then
-                        isGuildMember = UnitIsInMyGuild(u)
-                        break
-                    end
-                end
+            if unit and UnitIsInMyGuild then
+                isGuildMember = (UnitIsInMyGuild(unit) == true)
+            elseif self._memberService and self._memberService.getMember then
+                isGuildMember = (self._memberService:getMember(newMemberName) ~= nil)
             end
 
             if isGuildMember then
-                for _, g in ipairs(_G.GM.groupRepository:findAll()) do
-                    local canManageGroup = (g.canEdit and g:canEdit(myFullName ~= "" and myFullName or myName, false, myGuid)) or false
-                    if canManageGroup then
-                        if not g:hasMember(newMemberName) and not g:hasMember(resolvedMember) then
-                            local promptKey = g:getId() .. ":" .. resolvedMember:lower()
-                            if not self._partyGroupAddPrompted[promptKey] then
-                                self._partyGroupAddPrompted[promptKey] = true
-                                local role = "DPS"
-                                if UnitGroupRolesAssigned then
-                                    local r = UnitGroupRolesAssigned(newMemberName)
-                                    if r and r ~= "NONE" then role = r end
-                                end
-                                self:promptAddPartyMemberToAddonGroup(g:getId(), g:getName(), resolvedMember, role, myFullName ~= "" and myFullName or myName)
-                                promptedThisUpdate = true
-                                break
+                local resolvedMember = newMemberName
+                if self._memberService and self._memberService.resolveFullName then
+                    local r = self._memberService:resolveFullName(newMemberName)
+                    if r and r ~= "" then resolvedMember = r end
+                end
+
+                for gi = 1, #manageableGroups do
+                    local g = manageableGroups[gi]
+                    if not g:hasMember(newMemberName) and not g:hasMember(resolvedMember) then
+                        local promptKey = g:getId() .. ":" .. resolvedMember:lower()
+                        if not self._partyGroupAddPrompted[promptKey] then
+                            self._partyGroupAddPrompted[promptKey] = true
+                            local role = "DPS"
+                            if UnitGroupRolesAssigned then
+                                local r = UnitGroupRolesAssigned(unit or newMemberName)
+                                if r and r ~= "NONE" then role = r end
                             end
+                            self:promptAddPartyMemberToAddonGroup(g:getId(), g:getName(), resolvedMember, role, myDisplayName)
+                            promptedThisUpdate = true
+                            break
                         end
                     end
                 end
@@ -4536,97 +4626,70 @@ function SyncService:onGroupRosterUpdate()
     self:refreshActiveViews()
 end
 
---- Força manualmente a sincronização de todos os dados customizados de todos os membros da guilda.
---- Enfileira todos os pacotes, reinicia as confirmações esperadas dos pares online e transmite na hora.
---- Também envia um SYNC_REQ solicitando aos outros colegas que transmitam suas informações.
----@return number @Quantidade de membros com dados customizados enfileirados
+--- Força manualmente a sincronização de todos os dados da guilda de forma incremental.
+--- Limpa assinaturas em cache e agenda _bulkSyncJob reaproveitando processBulkSyncStep() e o backpressure de 30,
+--- evitando congelamento de frame e descarte na outbox/fila em guildas grandes.
+---@return number @Quantidade de membros agendados no job incremental
 function SyncService:forceSyncAll()
     if not self._memberService then return 0 end
 
-    local members = self._memberService:getAllMembers()
-    local count = 0
-    local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
+    -- Limpa assinaturas em cache para permitir reenvio completo dos dados
+    self._lastMemberSignatures = {}
+    self._lastProfSignatures = {}
 
-    -- 1. Sincroniza dados customizados (Entrada, Aniversário, Recrutador, Alts, Função)
-    for _, m in ipairs(members) do
-        local dateJoin = m:getDateJoin() or ""
-        local bday = m:getBirthday() or ""
-        local rec = m:getRecruiter() or ""
-        local alts = m:getAlts() or {}
-        local role = (m.getRole and m:getRole()) or ""
-        local roleShouldSync = (role ~= "")
-        if dateJoin ~= "" or bday ~= "" or rec ~= "" or #alts > 0 or (role ~= "" and roleShouldSync) then
-            -- Limpa assinatura em cache para permitir reenvio forçado
-            local mLower = cleanName(m:getName()):lower()
-            self._lastMemberSignatures[mLower] = nil
-
-            if self:broadcastMemberCustomData(m, true, true) then
-                count = count + 1
-            end
-        end
-    end
-
-    -- 2. Sincroniza profissões e receitas de todos os membros cadastrados (via fila compassada)
-    for _, m in ipairs(members) do
-        local profs = m.getProfessions and m:getProfessions()
-        if type(profs) == "table" then
-            local mLower = cleanName(m:getName()):lower()
-            for profKey, pData in pairs(profs) do
-                if (pData.rank or 0) > 0 or (pData.recipes and next(pData.recipes) ~= nil) then
-                    if self._lastProfSignatures then
-                        self._lastProfSignatures[mLower .. "_" .. profKey] = nil
-                    end
-                    if self:broadcastMemberProfessions(m, profKey, true, true) then
-                        count = count + 1
+    local members = self._memberService:getAllMembers() or {}
+    local snapshot = {}
+    for i = 1, #members do
+        local m = members[i]
+        if m then
+            local dateJoin = m:getDateJoin() or ""
+            local bday = m:getBirthday() or ""
+            local rec = m:getRecruiter() or ""
+            local alts = m:getAlts() or {}
+            local role = (m.getRole and m:getRole()) or ""
+            local hasProfs = false
+            local profs = m.getProfessions and m:getProfessions()
+            if type(profs) == "table" then
+                for _, pData in pairs(profs) do
+                    if (pData.rank or 0) > 0 or (pData.recipes and next(pData.recipes) ~= nil) then
+                        hasProfs = true
+                        break
                     end
                 end
             end
-        end
-    end
-
-    -- 3. Sincroniza pedidos de fabricação ativos
-    if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
-        pcall(function()
-            local orders = _G.GM.craftOrderRepository:findAll()
-            for _, ord in ipairs(orders) do
-                if ord:getStatus() ~= "CANCELLED" then
-                    self:broadcastCraftOrder(ord, "UPDATE", false)
-                end
-            end
-        end)
-    end
-
-    -- 4. Sincroniza catálogo e multiplicadores de Rewards (Ganhos/Despesas)
-    pcall(function()
-        self:broadcastKnownRewardsP2P(true, 0)
-        for _, m in ipairs(members) do
-            if m.getRewards and m.getRewardsTimestamp then
+            local hasRewards = false
+            if m.getRewards and m.getRewardsTimestamp and (not m.isMain or m:isMain() ~= false) then
                 local rTs = m:getRewardsTimestamp() or 0
                 local rMap = m:getRewards()
                 if rTs > 0 or (type(rMap) == "table" and next(rMap) ~= nil) then
-                    self:broadcastMemberRewards(m, false)
+                    hasRewards = true
                 end
             end
-        end
-    end)
 
-    -- 5. Sincroniza grupos e cards de Procurando Grupo (P2P por qualquer membro, sem supressão)
-    pcall(function()
-        self:broadcastKnownGroupsP2P(true, 0)
-        self:broadcastAllLFGCards()
-        self:broadcastKnownDungeonRunsP2P(true, 0)
-        if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
-            local gbSnap = _G.GM.guildBankService:getSnapshot()
-            if gbSnap and (tonumber(gbSnap.updatedAt) or 0) > 0 then
-                self:broadcastGuildBankSnapshot(gbSnap)
+            if dateJoin ~= "" or bday ~= "" or rec ~= "" or #alts > 0 or role ~= "" or hasProfs or hasRewards then
+                snapshot[#snapshot + 1] = m
             end
         end
-        self:broadcastKnownGuildQuestsP2P(true, 0)
-    end)
+    end
+
+    local count = #snapshot
+
+    -- Agenda o job incremental reaproveitando processBulkSyncStep() e QUEUE_BACKPRESSURE_LIMIT (30)
+    self._bulkSyncJob = {
+        peers = {},
+        force = true,
+        members = snapshot,
+        index = 1,
+        phase = (count > 0) and "MEMBERS" or "META",
+        done = false,
+    }
 
     -- Envia uma solicitação para os colegas também transmitirem o que eles possuem
     local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
-    self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
+    self:enqueuePacket(string.format("SYNC_REQ~%s", sanitizeAddonText(myName)), "GUILD")
+
+    -- Executa o primeiro lote imediatamente se fora de combate/instância e abaixo do limite de backpressure
+    self:processBulkSyncStep()
 
     local activePeers = self:getActivePeers()
     if #activePeers > 0 then
