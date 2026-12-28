@@ -683,6 +683,28 @@ function Member:setProfessions(professions)
     self._professions = type(professions) == "table" and professions or {}
 end
 
+--- Resolve um identificador de receita para seu canonId numérico único (evita quadruplicação em prof.recipes).
+---@param profKey string
+---@param recipeId number|string
+---@return number|nil
+local function resolveCanonicalRecipeId(profKey, recipeId)
+    if not recipeId then return nil end
+    if ProfessionData and ProfessionData.getRecipeById then
+        local rDef = ProfessionData.getRecipeById(recipeId, profKey)
+        if rDef and rDef.id then
+            local defNum = tonumber(rDef.id)
+            if defNum then
+                return defNum
+            end
+        end
+    end
+    local numId = tonumber(recipeId)
+    if numId then
+        return numId
+    end
+    return nil
+end
+
 --- Define ou atualiza uma profissão específica do membro
 ---@param profKey string @"ALCHEMY", "TAILORING", "LEATHERWORKING", "ENCHANTING", "BLACKSMITHING", "ENGINEERING", "MINING", "HERBALISM", "SKINNING", "COOKING", "FIRST_AID", "FISHING"
 ---@param rank number|nil
@@ -714,10 +736,27 @@ function Member:setProfession(profKey, rank, maxRank, recipes, updatedAt)
     if r ~= nil then prof.rank = r end
     if maxRank ~= nil then prof.maxRank = tonumber(maxRank) or 300 end
     if type(recipes) == "table" then
-        prof.recipes = prof.recipes or {}
-        for rId, v in pairs(recipes) do
-            prof.recipes[rId] = (v == true)
+        -- Persiste exclusivamente canonId numérico (limpando chaves redundantes string/itemId/texto legadas)
+        local normalized = {}
+        if type(prof.recipes) == "table" and prof.recipes ~= recipes then
+            for existingId, ev in pairs(prof.recipes) do
+                if ev == true then
+                    local cid = resolveCanonicalRecipeId(uKey, existingId)
+                    if cid then
+                        normalized[cid] = true
+                    end
+                end
+            end
         end
+        for rId, v in pairs(recipes) do
+            if v == true then
+                local cid = resolveCanonicalRecipeId(uKey, rId)
+                if cid then
+                    normalized[cid] = true
+                end
+            end
+        end
+        prof.recipes = normalized
     end
     local ts = tonumber(updatedAt)
     if not ts or ts == 0 then
@@ -843,7 +882,6 @@ function Member:knowsRecipe(profKey, recipeId)
     if isLocalPlayer and recipeDef and recipeDef.id and type(recipeDef.id) == "number" then
         if (IsSpellKnown and IsSpellKnown(recipeDef.id)) or (IsPlayerSpell and IsPlayerSpell(recipeDef.id)) then
             self:addRecipe(profKey, recipeDef.id)
-            if recipeDef.itemId then self:addRecipe(profKey, recipeDef.itemId) end
             return true
         end
     end
@@ -861,7 +899,7 @@ function Member:knowsRecipe(profKey, recipeId)
     return false
 end
 
---- Adiciona uma receita aprendida ao registro da profissão do membro
+--- Adiciona uma receita aprendida ao registro da profissão do membro (persiste apenas canonId numérico).
 ---@param profKey string
 ---@param recipeId number|string
 ---@param preserveTimestamp boolean|nil @Se true, preserva o updatedAt atual da profissão (usado em recebimento via Sync P2P)
@@ -871,31 +909,16 @@ function Member:addRecipe(profKey, recipeId, preserveTimestamp)
         self._professions = {}
     end
     local uKey = tostring(profKey):upper()
+    local canonId = resolveCanonicalRecipeId(uKey, recipeId)
+    if not canonId then return end
+
     self._professions[uKey] = self._professions[uKey] or self._professions[profKey] or { rank = 0, maxRank = 300, recipes = {} }
     if uKey ~= profKey then
         self._professions[profKey] = nil
     end
     local prof = self._professions[uKey]
     prof.recipes = prof.recipes or {}
-    prof.recipes[recipeId] = true
-    local numId = tonumber(recipeId)
-    if numId then
-        prof.recipes[numId] = true
-        prof.recipes[tostring(numId)] = true
-    end
-    if ProfessionData and ProfessionData.getRecipeById then
-        local rDef = ProfessionData.getRecipeById(recipeId, uKey)
-        if rDef then
-            if rDef.id then
-                prof.recipes[rDef.id] = true
-                prof.recipes[tostring(rDef.id)] = true
-            end
-            if rDef.itemId then
-                prof.recipes[rDef.itemId] = true
-                prof.recipes[tostring(rDef.itemId)] = true
-            end
-        end
-    end
+    prof.recipes[canonId] = true
 
     if not preserveTimestamp then
         local ts = nil

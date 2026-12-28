@@ -682,35 +682,26 @@ function ProfessionService:scanTradeSkillFrame(member)
                         foundRecipe = self._tsNameIndex[rName:lower()]
                     end
 
-                    local finalId = (foundRecipe and foundRecipe.id) or rId
+                    local finalId = tonumber((foundRecipe and foundRecipe.id) or rId)
 
-                    ProfessionData.registerDynamicRecipe(profKey, {
-                        id = finalId,
-                        name = rName,
-                        namePT = rName,
-                        prof = profKey,
-                        skill = minSkill,
-                        category = categoryName,
-                        categoryPT = categoryName,
-                        quality = (info and info.quality) or 1,
-                        icon = iconTex or ProfessionData.PROFESSIONS[profKey].icon,
-                        reagents = {},
-                    })
+                    if finalId then
+                        ProfessionData.registerDynamicRecipe(profKey, {
+                            id = finalId,
+                            name = rName,
+                            namePT = rName,
+                            prof = profKey,
+                            skill = minSkill,
+                            category = categoryName,
+                            categoryPT = categoryName,
+                            quality = (info and info.quality) or 1,
+                            icon = iconTex or ProfessionData.PROFESSIONS[profKey].icon,
+                            reagents = {},
+                        })
 
-                    if not knownRecipes[finalId] then
-                        knownRecipes[finalId] = true
-                        if type(finalId) == "number" then
-                            knownRecipes[tostring(finalId)] = true
+                        if not knownRecipes[finalId] then
+                            knownRecipes[finalId] = true
+                            learnedCount = learnedCount + 1
                         end
-                        if foundRecipe and foundRecipe.id then
-                            knownRecipes[foundRecipe.id] = true
-                            knownRecipes[tostring(foundRecipe.id)] = true
-                        end
-                        if foundRecipe and foundRecipe.itemId then
-                            knownRecipes[foundRecipe.itemId] = true
-                            knownRecipes[tostring(foundRecipe.itemId)] = true
-                        end
-                        learnedCount = learnedCount + 1
                     end
                 end
             end
@@ -746,8 +737,8 @@ function ProfessionService:scanTradeSkillFrame(member)
                         foundRecipe = self._tsNameIndex[rName:lower()]
                     end
 
-                    local finalId = (foundRecipe and foundRecipe.id) or extractedId
-                    if type(finalId) == "number" then
+                    local finalId = tonumber((foundRecipe and foundRecipe.id) or extractedId)
+                    if finalId then
                         ProfessionData.registerDynamicRecipe(profKey, {
                             id = finalId,
                             name = rName,
@@ -760,22 +751,11 @@ function ProfessionService:scanTradeSkillFrame(member)
                             icon = iconTex or ProfessionData.PROFESSIONS[profKey].icon,
                             reagents = {},
                         })
-                    end
 
-                    if not knownRecipes[finalId] then
-                        knownRecipes[finalId] = true
-                        if type(finalId) == "number" then
-                            knownRecipes[tostring(finalId)] = true
+                        if not knownRecipes[finalId] then
+                            knownRecipes[finalId] = true
+                            learnedCount = learnedCount + 1
                         end
-                        if foundRecipe and foundRecipe.id then
-                            knownRecipes[foundRecipe.id] = true
-                            knownRecipes[tostring(foundRecipe.id)] = true
-                        end
-                        if foundRecipe and foundRecipe.itemId then
-                            knownRecipes[foundRecipe.itemId] = true
-                            knownRecipes[tostring(foundRecipe.itemId)] = true
-                        end
-                        learnedCount = learnedCount + 1
                     end
                 end
             end
@@ -783,50 +763,44 @@ function ProfessionService:scanTradeSkillFrame(member)
     end
 
     -- 3. Fallback: Leitura direta dos botões visíveis na interface do TradeSkillFrame
+    -- Ignora cabeçalhos de categoria em qualquer idioma e NUNCA registra textos de UI em GM_DB.dynamicRecipes
     for i = 1, 50 do
         local btn = _G["TradeSkillSkill" .. i]
         if btn and btn.IsShown and btn:IsShown() then
-            local bText = (btn.GetText and btn:GetText())
-                or (btn.Text and btn.Text.GetText and btn.Text:GetText())
-                or (_G["TradeSkillSkill" .. i .. "Text"] and _G["TradeSkillSkill" .. i .. "Text"].GetText and _G["TradeSkillSkill" .. i .. "Text"]:GetText())
-            if bText and bText ~= "" then
-                local cleanName = bText:match("^[+-]?%s*(.-)%s*%[?%d*%]?$") or bText
-                cleanName = cleanName:match("^%s*(.-)%s*$")
-                -- Ignora cabeçalhos comuns de categorias
-                local isCategory = cleanName == "Camping" or cleanName == "Reagents" or cleanName == "Cloaks"
-                    or cleanName == "Leather Chestguards" or cleanName == "Leather Bracers" or cleanName == "Leather Gauntlets"
-                    or cleanName == "Leather Belts" or cleanName == "Leather Legguards" or cleanName == "Leather Boots"
-                    or cleanName == "Armor Kits" or cleanName == "Quivers" or cleanName == "Ammo Pouches"
-                if cleanName ~= "" and not isCategory then
-                    if not self._tsNameIndex or self._tsNameIndexProf ~= profKey then
-                        local idx = {}
-                        for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
-                            if r.name then idx[r.name:lower()] = r end
-                            if r.namePT then idx[r.namePT:lower()] = r end
-                        end
-                        self._tsNameIndex = idx
-                        self._tsNameIndexProf = profKey
+            local isHeader = false
+            if GetTradeSkillInfo and btn.GetID then
+                local slotIdx = btn:GetID()
+                if slotIdx and slotIdx > 0 then
+                    local _, sType = GetTradeSkillInfo(slotIdx)
+                    if sType == "header" or sType == "subheader" then
+                        isHeader = true
                     end
-                    local foundRecipe = ProfessionData.getRecipeById(cleanName, profKey) or self._tsNameIndex[cleanName:lower()]
-
-                    local finalId = (foundRecipe and foundRecipe.id) or cleanName
-                    ProfessionData.registerDynamicRecipe(profKey, {
-                        id = finalId,
-                        name = cleanName,
-                        namePT = cleanName,
-                        prof = profKey,
-                        skill = currentLevel or 1,
-                        category = "Geral",
-                        categoryPT = "Geral",
-                        quality = 1,
-                        icon = ProfessionData.PROFESSIONS[profKey].icon,
-                        reagents = {},
-                    })
-
-                    if not knownRecipes[finalId] then
-                        knownRecipes[finalId] = true
-                        knownRecipes[cleanName] = true
-                        learnedCount = learnedCount + 1
+                end
+            end
+            if not isHeader then
+                local bText = (btn.GetText and btn:GetText())
+                    or (btn.Text and btn.Text.GetText and btn.Text:GetText())
+                    or (_G["TradeSkillSkill" .. i .. "Text"] and _G["TradeSkillSkill" .. i .. "Text"].GetText and _G["TradeSkillSkill" .. i .. "Text"]:GetText())
+                if bText and bText ~= "" then
+                    local cleanName = bText:match("^[+-]?%s*(.-)%s*%[?%d*%]?$") or bText
+                    cleanName = cleanName:match("^%s*(.-)%s*$") or ""
+                    if cleanName ~= "" then
+                        if not self._tsNameIndex or self._tsNameIndexProf ~= profKey then
+                            local idx = {}
+                            for _, r in ipairs(ProfessionData.getRecipesForProfession(profKey)) do
+                                if r.name then idx[r.name:lower()] = r end
+                                if r.namePT then idx[r.namePT:lower()] = r end
+                            end
+                            self._tsNameIndex = idx
+                            self._tsNameIndexProf = profKey
+                        end
+                        -- Só contabiliza receitas reais já catalogadas com ID numérico (evita poluir dynamicRecipes com cabeçalhos ptBR/enUS)
+                        local foundRecipe = self._tsNameIndex[cleanName:lower()]
+                        local finalId = foundRecipe and tonumber(foundRecipe.id)
+                        if finalId and not knownRecipes[finalId] then
+                            knownRecipes[finalId] = true
+                            learnedCount = learnedCount + 1
+                        end
                     end
                 end
             end
@@ -846,24 +820,33 @@ function ProfessionService:scanTradeSkillFrame(member)
                 end
                 if known and not knownRecipes[r.id] then
                     knownRecipes[r.id] = true
-                    knownRecipes[tostring(r.id)] = true
                     learnedCount = learnedCount + 1
                 end
             end
         end
     end
 
-    -- Sanitiza chaves de texto legadas em knownRecipes
-    for k in pairs(knownRecipes) do
-        if type(k) == "string" and not tonumber(k) then
-            local matched = ProfessionData.getRecipeById(k, profKey)
-            if matched and matched.id then
-                knownRecipes[matched.id] = true
-                knownRecipes[tostring(matched.id)] = true
+    -- Limpa eventuais cabeçalhos textuais legados em GM_DB.dynamicRecipes[profKey]
+    if _G.GM_DB and _G.GM_DB.dynamicRecipes and type(_G.GM_DB.dynamicRecipes[profKey]) == "table" then
+        for dKey in pairs(_G.GM_DB.dynamicRecipes[profKey]) do
+            if not tonumber(dKey) then
+                _G.GM_DB.dynamicRecipes[profKey][dKey] = nil
             end
-            knownRecipes[k] = nil
         end
     end
+
+    -- Compacta knownRecipes mantendo apenas canonId numérico (remove duplicatas string/itemId/texto)
+    local compacted = {}
+    for k, v in pairs(knownRecipes) do
+        if v == true then
+            local matched = ProfessionData.getRecipeById(k, profKey)
+            local canonId = (matched and tonumber(matched.id)) or tonumber(k)
+            if canonId then
+                compacted[canonId] = true
+            end
+        end
+    end
+    knownRecipes = compacted
 
     -- Atualiza e salva com todas as receitas conhecidas
     member:setProfession(profKey, currentLevel or existingProf.rank or 1, maxLevel or existingProf.maxRank or 150, knownRecipes)
@@ -931,51 +914,43 @@ function ProfessionService:scanCraftFrame(member)
                 foundRecipe = craftNameIndex[craftName:lower()]
             end
 
-            local finalRecipeId = (foundRecipe and foundRecipe.id) or extractedId or craftName
+            local finalRecipeId = tonumber((foundRecipe and foundRecipe.id) or extractedId)
 
-            if not foundRecipe then
-                local iconTex = GetCraftIcon and GetCraftIcon(i)
-                ProfessionData.registerDynamicRecipe("ENCHANTING", {
-                    id = finalRecipeId,
-                    name = craftName,
-                    namePT = craftName,
-                    prof = "ENCHANTING",
-                    skill = craftRank or 1,
-                    category = "Enchant",
-                    categoryPT = "Encantamentos",
-                    quality = 2,
-                    icon = iconTex or "Interface\\Icons\\Trade_Engraving",
-                    reagents = {},
-                })
-            end
+            if finalRecipeId then
+                if not foundRecipe then
+                    local iconTex = GetCraftIcon and GetCraftIcon(i)
+                    ProfessionData.registerDynamicRecipe("ENCHANTING", {
+                        id = finalRecipeId,
+                        name = craftName,
+                        namePT = craftName,
+                        prof = "ENCHANTING",
+                        skill = craftRank or 1,
+                        category = "Enchant",
+                        categoryPT = "Encantamentos",
+                        quality = 2,
+                        icon = iconTex or "Interface\\Icons\\Trade_Engraving",
+                        reagents = {},
+                    })
+                end
 
-            knownRecipes[finalRecipeId] = true
-            if type(finalRecipeId) == "number" then
-                knownRecipes[tostring(finalRecipeId)] = true
+                knownRecipes[finalRecipeId] = true
+                learnedCount = learnedCount + 1
             end
-            if foundRecipe and foundRecipe.id then
-                knownRecipes[foundRecipe.id] = true
-                knownRecipes[tostring(foundRecipe.id)] = true
-            end
-            if foundRecipe and foundRecipe.itemId then
-                knownRecipes[foundRecipe.itemId] = true
-                knownRecipes[tostring(foundRecipe.itemId)] = true
-            end
-            learnedCount = learnedCount + 1
         end
     end
 
-    -- Sanitiza chaves de texto legadas em knownRecipes
-    for k in pairs(knownRecipes) do
-        if type(k) == "string" and not tonumber(k) then
+    -- Compacta knownRecipes mantendo apenas canonId numérico
+    local compactedCraft = {}
+    for k, v in pairs(knownRecipes) do
+        if v == true then
             local matched = ProfessionData.getRecipeById(k, "ENCHANTING")
-            if matched and matched.id then
-                knownRecipes[matched.id] = true
-                knownRecipes[tostring(matched.id)] = true
+            local canonId = (matched and tonumber(matched.id)) or tonumber(k)
+            if canonId then
+                compactedCraft[canonId] = true
             end
-            knownRecipes[k] = nil
         end
     end
+    knownRecipes = compactedCraft
 
     member:setProfession("ENCHANTING", tonumber(craftRank) or existingProf.rank or 1, tonumber(craftMaxRank) or existingProf.maxRank or 300, knownRecipes)
     if self._memberService then

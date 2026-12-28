@@ -5,6 +5,39 @@
 CraftOrderRepository = {}
 CraftOrderRepository.__index = CraftOrderRepository
 
+-- Pedidos concluídos (COMPLETED) expiram automaticamente após 7 dias
+local COMPLETED_EXPIRATION_SECONDS = 7 * 86400
+
+local function getCurrentTimestamp()
+    if GetServerTime then
+        local st = GetServerTime()
+        if st and st > 0 then return st end
+    end
+    if time then
+        local t = time()
+        if t and t > 0 then return t end
+    end
+    if os and os.time then
+        return os.time()
+    end
+    return 0
+end
+
+local function shouldPurgeRawOrder(raw, now)
+    if type(raw) ~= "table" then return true end
+    local status = raw.status or raw._status
+    if status == "CANCELLED" then
+        return true
+    end
+    if status == "COMPLETED" then
+        local ts = tonumber(raw.updatedAt or raw._updatedAt or raw.createdAt or raw._createdAt) or 0
+        if now > 0 and ts > 0 and (now - ts) >= COMPLETED_EXPIRATION_SECONDS then
+            return true
+        end
+    end
+    return false
+end
+
 ---@param db table @Tabela raiz GM_DB
 ---@return CraftOrderRepository
 function CraftOrderRepository:new(db)
@@ -14,6 +47,7 @@ function CraftOrderRepository:new(db)
         instance._db.craftOrders = {}
     end
     instance._cache = {}
+    instance:purgeExpired()
     return instance
 end
 
@@ -25,6 +59,23 @@ function CraftOrderRepository:setDatabase(db)
         self._db.craftOrders = {}
     end
     self._cache = {}
+    self:purgeExpired()
+end
+
+--- Remove pedidos cancelados e pedidos COMPLETED expirados (mais antigos que 7 dias).
+---@return number @Quantidade de pedidos removidos
+function CraftOrderRepository:purgeExpired()
+    if type(self._db.craftOrders) ~= "table" then return 0 end
+    local now = getCurrentTimestamp()
+    local removed = 0
+    for id, raw in pairs(self._db.craftOrders) do
+        if shouldPurgeRawOrder(raw, now) then
+            self._db.craftOrders[id] = nil
+            self._cache[id] = nil
+            removed = removed + 1
+        end
+    end
+    return removed
 end
 
 --- Salva ou atualiza um pedido no banco de dados
@@ -51,15 +102,24 @@ end
 ---@return CraftOrder|nil
 function CraftOrderRepository:findById(id)
     if not id or id == "" or type(self._db.craftOrders) ~= "table" then return nil end
-    if self._cache[id] then return self._cache[id] end
 
     local raw = self._db.craftOrders[id]
-    if raw then
-        local order = CraftOrder:new(raw)
-        self._cache[id] = order
-        return order
+    if not raw then
+        self._cache[id] = nil
+        return nil
     end
-    return nil
+
+    if shouldPurgeRawOrder(raw, getCurrentTimestamp()) then
+        self._db.craftOrders[id] = nil
+        self._cache[id] = nil
+        return nil
+    end
+
+    if self._cache[id] then return self._cache[id] end
+
+    local order = CraftOrder:new(raw)
+    self._cache[id] = order
+    return order
 end
 
 --- Retorna todos os pedidos de fabricação cadastrados
@@ -71,9 +131,10 @@ function CraftOrderRepository:findAll()
         return result
     end
 
+    local now = getCurrentTimestamp()
     for id, raw in pairs(self._db.craftOrders) do
-        if raw.status == "CANCELLED" or (type(raw) == "table" and raw._status == "CANCELLED") then
-            -- Remove pedidos cancelados do banco persistente
+        if shouldPurgeRawOrder(raw, now) then
+            -- Remove pedidos cancelados e COMPLETED expirados (> 7 dias) do banco persistente
             self._db.craftOrders[id] = nil
             self._cache[id] = nil
         else
