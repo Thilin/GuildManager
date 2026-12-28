@@ -273,9 +273,10 @@ function ProfessionService:scanFromProfessionsAPI(member)
     local count = 0
     if not member then return 0 end
     if GetProfessions and GetProfessionInfo then
-        local profs = { GetProfessions() }
+        local p1, p2, p3, p4, p5 = GetProfessions()
+        local profs = { p1, p2, p3, p4, p5 }
         local foundAPI = {}
-        for i = 1, #profs do
+        for i = 1, 5 do
             local idx = profs[i]
             if idx then
                 local name, icon, skillLevel, maxSkillLevel = GetProfessionInfo(idx)
@@ -1036,8 +1037,9 @@ function ProfessionService:playerHasProfession(profKey)
 
     -- 3. Fallback via GetProfessions (API moderna se disponível)
     if GetProfessions and GetProfessionInfo then
-        local profs = { GetProfessions() }
-        for i = 1, #profs do
+        local p1, p2, p3, p4, p5 = GetProfessions()
+        local profs = { p1, p2, p3, p4, p5 }
+        for i = 1, 5 do
             local idx = profs[i]
             if idx then
                 local name, _, rank = GetProfessionInfo(idx)

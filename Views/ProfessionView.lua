@@ -1944,6 +1944,7 @@ function ProfessionView:createOrdersContainer()
         fBtn.id = fDef.id
         fBtn:SetScript("OnClick", function()
             self._orderFilter = fDef.id
+            self._orderOffset = 0
             self:refreshOrders()
         end)
         self._orderFilterBtns[fDef.id] = fBtn
@@ -1984,6 +1985,49 @@ function ProfessionView:createOrdersContainer()
     hSep:SetPoint("RIGHT", tableInset, "RIGHT", -6, 0)
     hSep:SetHeight(1)
     hSep:SetColorTexture(PALETTE.SEPARATOR[1], PALETTE.SEPARATOR[2], PALETTE.SEPARATOR[3], 0.6)
+
+    tableInset.SetVerticalScroll = tableInset.SetVerticalScroll or function() end
+
+    -- ScrollBar vertical da tabela de pedidos
+    local orderScrollBar = CreateFrame("Slider", "GM_ProfOrdersScrollBar", tableInset, "UIPanelScrollBarTemplate")
+    orderScrollBar:SetPoint("TOPRIGHT", tableInset, "TOPRIGHT", -4, -44)
+    orderScrollBar:SetPoint("BOTTOMRIGHT", tableInset, "BOTTOMRIGHT", -4, 22)
+    orderScrollBar:SetWidth(16)
+    orderScrollBar:SetScript("OnValueChanged", function(_, val)
+        local newOffset = math.floor(val + 0.5)
+        if newOffset ~= self._orderOffset then
+            self._orderOffset = newOffset
+            self:renderOrderRows()
+        end
+    end)
+    orderScrollBar:SetMinMaxValues(0, 0)
+    orderScrollBar:SetValueStep(1)
+    if orderScrollBar.SetObeyStepOnDrag then orderScrollBar:SetObeyStepOnDrag(true) end
+    orderScrollBar:SetValue(0)
+    orderScrollBar:Hide()
+    self._orderScrollBar = orderScrollBar
+
+    local orderUpBtn = _G["GM_ProfOrdersScrollBarScrollUpButton"] or orderScrollBar.ScrollUpButton
+    if orderUpBtn then
+        orderUpBtn:SetScript("OnClick", function()
+            local minV = orderScrollBar:GetMinMaxValues()
+            local cur = math.floor((orderScrollBar:GetValue() or 0) + 0.5)
+            orderScrollBar:SetValue(math.max(minV or 0, cur - 1))
+        end)
+    end
+    local orderDownBtn = _G["GM_ProfOrdersScrollBarScrollDownButton"] or orderScrollBar.ScrollDownButton
+    if orderDownBtn then
+        orderDownBtn:SetScript("OnClick", function()
+            local _, maxV = orderScrollBar:GetMinMaxValues()
+            local cur = math.floor((orderScrollBar:GetValue() or 0) + 0.5)
+            orderScrollBar:SetValue(math.min(maxV or 0, cur + 1))
+        end)
+    end
+
+    tableInset:EnableMouseWheel(true)
+    tableInset:SetScript("OnMouseWheel", function(_, delta)
+        self:scrollOrders(-delta * 2)
+    end)
 
     -- Linhas de Pedidos (12 linhas visíveis)
     self._orderRows = {}
@@ -2628,6 +2672,18 @@ function ProfessionView:refreshOrders()
 
     self._filteredOrders = filtered
 
+    local maxOffset = math.max(0, #filtered - 12)
+    self._orderOffset = math.max(0, math.min(maxOffset, self._orderOffset or 0))
+    if self._orderScrollBar then
+        self._orderScrollBar:SetMinMaxValues(0, maxOffset)
+        self._orderScrollBar:SetValue(self._orderOffset)
+        if maxOffset > 0 then
+            self._orderScrollBar:Show()
+        else
+            self._orderScrollBar:Hide()
+        end
+    end
+
     -- Atualiza botões de filtro com destaque ativo
     for fId, btn in pairs(self._orderFilterBtns or {}) do
         local isActive = (fId == self._orderFilter)
@@ -2647,14 +2703,29 @@ function ProfessionView:refreshOrders()
     self:renderOrderRows()
 end
 
+--- Rola a tabela de pedidos respeitando os limites de paginação
+---@param delta number
+function ProfessionView:scrollOrders(delta)
+    local total = self._filteredOrders and #self._filteredOrders or 0
+    local maxOffset = math.max(0, total - 12)
+    local target = math.max(0, math.min(maxOffset, (self._orderOffset or 0) + (delta or 0)))
+    self._orderOffset = target
+    if self._orderScrollBar then
+        self._orderScrollBar:SetValue(target)
+    else
+        self:renderOrderRows()
+    end
+end
+
 --- Renderiza as linhas visíveis do mural de pedidos
 function ProfessionView:renderOrderRows()
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local myName, myFullName = self:getLocalPlayerNames()
+    local offset = self._orderOffset or 0
 
     for i = 1, 12 do
         local row = self._orderRows[i]
-        local order = self._filteredOrders[i]
+        local order = self._filteredOrders[offset + i]
         if order then
             row.orderData = order
 

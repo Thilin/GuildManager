@@ -660,6 +660,8 @@ function SettingsView:createSettingsColumns()
     rChild:SetWidth(colWidth - 30)
     rChild:SetHeight(1170)
     rScroll:SetScrollChild(rChild)
+    self._widgets.rScroll = rScroll
+    self._widgets.rChild = rChild
 
     -- --- SEÇÃO 5: AGENDA & EVENTOS DA GUILDA ---
     local s5Header = rChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -1512,6 +1514,7 @@ function SettingsView:renderRankPromotionRows(settings)
     if #eligibleRanks == 0 then
         self._hasRenderedRankRows = false
         container:SetHeight(20)
+        self:updateRightColumnHeight()
         return
     end
     self._hasRenderedRankRows = true
@@ -1587,6 +1590,35 @@ function SettingsView:renderRankPromotionRows(settings)
     end
 
     container:SetHeight(math.max(yOffset + 4, 20))
+    self:updateRightColumnHeight()
+end
+
+--- Recalcula dinamicamente a altura de rChild para acomodar todos os cargos e botões inferiores sem corte.
+function SettingsView:updateRightColumnHeight()
+    local rChild = self._widgets and self._widgets.rChild
+    if not rChild then return end
+
+    local container = self._widgets.rankPromoContainer
+    local rankH = (container and container.GetHeight and container:GetHeight()) or 20
+    local computed = 1170 + math.max(0, rankH - 10)
+
+    local bottomBtn = self._widgets.changelogBtn
+    if rChild.GetTop and bottomBtn and bottomBtn.GetBottom then
+        local top = rChild:GetTop()
+        local bot = bottomBtn:GetBottom()
+        if top and bot and top > bot then
+            local measured = math.ceil((top - bot) + 24)
+            if measured > computed then
+                computed = measured
+            end
+        end
+    end
+
+    rChild:SetHeight(computed)
+    local rScroll = self._widgets.rScroll
+    if rScroll and rScroll.UpdateScrollChildRect then
+        rScroll:UpdateScrollChildRect()
+    end
 end
 
 --- Coleta os dias configurados para promoção por cargo.
@@ -1675,11 +1707,15 @@ function SettingsView:showStatus(text, isError)
     if not self._widgets.statusMsg then return end
     local color = isError and "|cffff4444" or "|cff00ff00"
     self._widgets.statusMsg:SetText(color .. text .. "|r")
-    C_Timer.After(4, function()
-        if self._widgets.statusMsg then
-            self._widgets.statusMsg:SetText("")
-        end
-    end)
+    self._statusToken = (self._statusToken or 0) + 1
+    local token = self._statusToken
+    if C_Timer and C_Timer.After then
+        C_Timer.After(4, function()
+            if self._statusToken == token and self._widgets and self._widgets.statusMsg then
+                self._widgets.statusMsg:SetText("")
+            end
+        end)
+    end
 end
 
 function SettingsView:show()
