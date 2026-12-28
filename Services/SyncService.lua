@@ -223,6 +223,55 @@ function SyncService:new(memberService, locationService, settingsService, guildR
     return instance
 end
 
+--- Limpa todo o estado de sessão específico da guilda (fila de envio, outbox, peers, assinaturas e jobs)
+--- ao trocar de guilda ou sair da guilda, impedindo que pacotes da Guilda A sejam transmitidos na Guilda B.
+function SyncService:resetGuildState()
+    self._peers = {}
+    self._lastLoginDetected = {}
+    self._pendingOutbox = {}
+    self._outboxByCustomMember = {}
+    self._outboxByProfKey = {}
+    self._outboxCount = 0
+    self._lastCounterBroadcast = {}
+    self._cachedGuildLeaderLower = nil
+    self._cachedGuildLeaderTime = 0
+    self._bulkSyncJob = nil
+    self._sendQueue = {}
+    self._queueHead = 1
+    self._queueTail = 0
+    self._processedUpdateIds = {}
+    self._lastMemberSignatures = {}
+    self._lastProfSignatures = {}
+    self._resolvedLeaderRoleConflicts = {}
+    self._deferredLeaderConflicts = {}
+    self._combatDeferredAddonMsgs = {}
+    self._combatDeferredHead = 1
+    self._combatDeferredTail = 0
+    self._combatFlushScheduled = false
+    self._deferredPeerSyncs = {}
+    self._lastFullSyncWithPeer = {}
+    self._notifiedGroupIds = {}
+    self._notifiedLFGIds = {}
+    self._recentLFGSeen = {}
+    self._recentGroupSeen = {}
+    self._incomingGroupChunks = {}
+    self._recentRewardSeen = {}
+    self._incomingRewardChunks = {}
+    self._incomingProfTimestamps = {}
+    self._lastOrderSeenBroadcastAt = {}
+    self._lastOrderSeenCount = 0
+    self._orderReqResponseScheduled = false
+    self._lastOrderReqAnsweredAt = 0
+    self._lastUserPingSent = {}
+    self._partyGroupAddPrompted = {}
+    self._lfgP2PResponseScheduled = false
+    self._groupP2PResponseScheduled = false
+    self._rewardP2PResponseScheduled = false
+    self._dungeonP2PResponseScheduled = false
+    self._guildBankP2PResponseScheduled = false
+    self._guildQuestP2PResponseScheduled = false
+end
+
 --- Vincula a view de conflito de sincronização para decisões do Líder da Guilda.
 ---@param view SyncConflictView
 function SyncService:setSyncConflictView(view)
@@ -2856,7 +2905,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
         end
 
         if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
-            self._notifiedGroupIds[groupId] = true
+            self._notifiedGroupIds[groupId] = (GetTime and GetTime()) or 1
             local author = (gCreator ~= "" and gCreator) or (gLeader ~= "" and gLeader) or senderClean
             self:dispatchGroupOrLFGNotification("GROUP", gName, author, {
                 groupType = gType,
@@ -2965,7 +3014,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
         end
 
         if saved and action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedLFGIds[cardId] then
-            self._notifiedLFGIds[cardId] = true
+            self._notifiedLFGIds[cardId] = (GetTime and GetTime()) or 1
             local author = (cCreator ~= "" and cCreator) or senderClean
             self:dispatchGroupOrLFGNotification("LFG", nil, author, {
                 groupType = cType,
@@ -4013,7 +4062,7 @@ function SyncService:_tryAssembleIncomingGroup(groupId)
     self._incomingGroupChunks[groupId] = nil
 
     if saved and h.action == "CREATE" and not self:isSelf(senderClean) and not self._notifiedGroupIds[groupId] then
-        self._notifiedGroupIds[groupId] = true
+        self._notifiedGroupIds[groupId] = (GetTime and GetTime()) or 1
         local author = (h.creator ~= "" and h.creator) or (h.leader ~= "" and h.leader) or senderClean
         self:dispatchGroupOrLFGNotification("GROUP", h.name, author, {
             groupType = h.type,
@@ -5035,6 +5084,84 @@ function SyncService:initHooks()
                 for uId, entry in pairs(self._incomingProfTimestamps) do
                     if (now - (entry.createdAt or 0)) > 60.0 then
                         self._incomingProfTimestamps[uId] = nil
+                    end
+                end
+            end
+            -- Poda por TTL de peers offline há mais de 15 min, detecções de login e cooldowns de full sync
+            if self._peers then
+                for pLow, pInfo in pairs(self._peers) do
+                    if (now - (pInfo and pInfo.lastSeen or 0)) > 900.0 then
+                        self._peers[pLow] = nil
+                    end
+                end
+            end
+            if self._lastLoginDetected then
+                for pLow, ts in pairs(self._lastLoginDetected) do
+                    if (now - (tonumber(ts) or 0)) > 3600.0 then
+                        self._lastLoginDetected[pLow] = nil
+                    end
+                end
+            end
+            if self._lastFullSyncWithPeer then
+                for pLow, ts in pairs(self._lastFullSyncWithPeer) do
+                    if (now - (tonumber(ts) or 0)) > (PEER_SYNC_COOLDOWN * 2) then
+                        self._lastFullSyncWithPeer[pLow] = nil
+                    end
+                end
+            end
+            -- Poda por TTL/cap de notificações de grupos/LFG (2h) e conflitos de role resolvidos (24h)
+            if self._notifiedGroupIds then
+                local gCount = 0
+                for gId, ts in pairs(self._notifiedGroupIds) do
+                    if type(ts) == "number" and (now - ts) > 7200.0 then
+                        self._notifiedGroupIds[gId] = nil
+                    else
+                        gCount = gCount + 1
+                    end
+                end
+                if gCount > 500 then self._notifiedGroupIds = {} end
+            end
+            if self._notifiedLFGIds then
+                local lCount = 0
+                for cId, ts in pairs(self._notifiedLFGIds) do
+                    if type(ts) == "number" and (now - ts) > 7200.0 then
+                        self._notifiedLFGIds[cId] = nil
+                    else
+                        lCount = lCount + 1
+                    end
+                end
+                if lCount > 500 then self._notifiedLFGIds = {} end
+            end
+            if self._resolvedLeaderRoleConflicts then
+                local serverNow = getCurrentTimestamp()
+                local cCount = 0
+                for cKey, ts in pairs(self._resolvedLeaderRoleConflicts) do
+                    if serverNow > 0 and (serverNow - (tonumber(ts) or 0)) > 86400 then
+                        self._resolvedLeaderRoleConflicts[cKey] = nil
+                    else
+                        cCount = cCount + 1
+                    end
+                end
+                if cCount > 500 then self._resolvedLeaderRoleConflicts = {} end
+            end
+            -- Cap de segurança nas assinaturas de membros e profissões (evita crescimento ilimitado em sessões longas)
+            if self._lastMemberSignatures then
+                local mSigCount = 0
+                for _ in pairs(self._lastMemberSignatures) do
+                    mSigCount = mSigCount + 1
+                    if mSigCount > 1500 then
+                        self._lastMemberSignatures = {}
+                        break
+                    end
+                end
+            end
+            if self._lastProfSignatures then
+                local pSigCount = 0
+                for _ in pairs(self._lastProfSignatures) do
+                    pSigCount = pSigCount + 1
+                    if pSigCount > 2000 then
+                        self._lastProfSignatures = {}
+                        break
                     end
                 end
             end

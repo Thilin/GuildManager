@@ -379,19 +379,36 @@ function GM.switchActiveGuild(guildName, realmName, force)
     end
 
     if GM.database and GM.database.switchGuild then
+        local rName = realmName or (GetRealmName and GetRealmName()) or ""
         local currentKey = GM.database:getCurrentGuildKey()
-        local newKey = GM.database:getGuildKey(gName, realmName)
+        local newKey = GM.database:getGuildKey(gName, rName)
 
-        -- Se a guilda não mudou e já está devidamente vinculada, não há necessidade de resetar caches
-        if not force and currentKey and newKey and currentKey == newKey and GM.database:getActiveDatabase() then
-            return GM.database:getActiveDatabase(), currentKey
+        -- Fast-path: se (guildName, realmName) e a chave da guilda não mudaram (incluindo personagem sem guilda),
+        -- evita reset completo de repositórios e serviços em todo PLAYER_ENTERING_WORLD / GUILD_ROSTER_UPDATE
+        if not force and GM._guildSwitchInitialized then
+            if newKey == nil and GM._lastSwitchedGuildKey == nil and (GM._lastSwitchedRealm or "") == rName then
+                return GM._isolatedEmptyDb, nil
+            end
+            if newKey ~= nil and currentKey == newKey and GM._lastSwitchedGuildKey == newKey and GM.database:getActiveDatabase() then
+                return GM.database:getActiveDatabase(), currentKey
+            end
         end
 
-        local guildDb, key = GM.database:switchGuild(gName, realmName)
+        local guildDb, key = GM.database:switchGuild(gName, rName)
+        GM._guildSwitchInitialized = true
+        GM._lastSwitchedGuildKey = key
+        GM._lastSwitchedRealm = rName
 
         local targetDb = guildDb
         if not targetDb then
-            targetDb = { members = {}, logs = {}, groups = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {}, guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }, guildQuests = {} }
+            targetDb = { members = {}, logs = {}, groups = {}, groupsDeleted = {}, lfgCards = {}, lfgDeleted = {}, events = {}, craftOrders = {}, professions = {}, rewards = {}, rewardsDeleted = {}, rewardsHistory = {}, addonUsers = {}, dungeonRuns = {}, guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }, guildQuests = {}, rosterInitialized = false }
+            GM._isolatedEmptyDb = targetDb
+        else
+            GM._isolatedEmptyDb = nil
+        end
+
+        if GM.syncService and GM.syncService.resetGuildState then
+            GM.syncService:resetGuildState()
         end
 
         if GM.memberRepository and GM.memberRepository.setDatabase then

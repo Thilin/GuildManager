@@ -205,6 +205,8 @@ local function getPlayerName()
 end
 
 local NORMALIZE_SORT_CACHE = {}
+local NORMALIZE_SORT_CACHE_COUNT = 0
+local MAX_NORMALIZE_SORT_CACHE = 2000
 
 --- Normaliza texto removendo caracteres especiais e acentuações para ordenação e busca natural.
 ---@param txt string|nil
@@ -225,7 +227,12 @@ local function normalizeForSort(txt)
         s = s:gsub("ú", "u"):gsub("ù", "u"):gsub("û", "u"):gsub("ü", "u")
         s = s:gsub("ç", "c"):gsub("ñ", "n"):gsub("ß", "ss")
     end
+    if NORMALIZE_SORT_CACHE_COUNT >= MAX_NORMALIZE_SORT_CACHE then
+        if wipe then wipe(NORMALIZE_SORT_CACHE) else NORMALIZE_SORT_CACHE = {} end
+        NORMALIZE_SORT_CACHE_COUNT = 0
+    end
     NORMALIZE_SORT_CACHE[txt] = s
+    NORMALIZE_SORT_CACHE_COUNT = NORMALIZE_SORT_CACHE_COUNT + 1
     return s
 end
 

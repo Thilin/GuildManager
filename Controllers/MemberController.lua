@@ -327,7 +327,6 @@ function MemberController:new(memberService, guildRosterService, memberView, log
     instance._communitiesHooked = false
     instance._guildFrameHooked = false
     instance._pendingInvites = {}
-    instance._recentRecruits = {}
     instance._awaitingRecruiterFromEventLog = {}
     instance._latestEventLogInvite = {}
     instance._lastPlayerInvite = nil
@@ -1358,10 +1357,6 @@ function MemberController:clearStaleRecruiterCache(memberName)
             end
         end
     end
-    if self._recentRecruits then
-        self._recentRecruits[lowerName] = nil
-        if firstLower then self._recentRecruits[firstLower] = nil end
-    end
     if self._awaitingRecruiterFromEventLog then
         self._awaitingRecruiterFromEventLog[lowerName] = nil
         if firstLower then self._awaitingRecruiterFromEventLog[firstLower] = nil end
@@ -1435,6 +1430,20 @@ function MemberController:recordPendingInvite(targetName, recruiterName)
     end
 
     local currentTime = getNow()
+    -- Poda convites pendentes expirados (TTL 5 min) para manter a tabela estritamente limitada
+    if self._pendingInvites then
+        local pCount = 0
+        for k, v in pairs(self._pendingInvites) do
+            if type(v) ~= "table" or (currentTime - (v.time or 0)) > 300 then
+                self._pendingInvites[k] = nil
+            else
+                pCount = pCount + 1
+            end
+        end
+        if pCount > 200 then
+            self._pendingInvites = {}
+        end
+    end
     local targetLower = cleanTarget:lower()
     local targetFirst = extractFirstNameLower(cleanTarget)
     local entry = {
@@ -1934,9 +1943,8 @@ function MemberController:handleGuildJoin(newMemberName)
         recruiter = self._memberService:resolveRecruiterFullName(recruiter)
     end
 
-    -- Registra no histórico recente e no serviço somente quando recrutador atual foi identificado
+    -- Registra no serviço somente quando recrutador atual foi identificado
     if recruiter ~= "" then
-        self._recentRecruits[lowerName] = recruiter
         if self._memberService and self._memberService.setPendingRecruiter then
             self._memberService:setPendingRecruiter(cleanName, recruiter)
         end

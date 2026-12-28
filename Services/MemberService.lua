@@ -152,6 +152,12 @@ function MemberService:recordRecentJoin(memberName)
     self._recentlyJoinedMembers = self._recentlyJoinedMembers or {}
     local lower = memberName:lower()
     local now = (GetTime and GetTime()) or (time and time()) or (os and os.time and os.time()) or 0
+    -- Poda entradas expiradas (TTL 180s) para evitar crescimento ilimitado em sessões longas
+    for k, ts in pairs(self._recentlyJoinedMembers) do
+        if (now - (tonumber(ts) or 0)) >= 180 then
+            self._recentlyJoinedMembers[k] = nil
+        end
+    end
     self._recentlyJoinedMembers[lower] = now
 end
 
@@ -168,6 +174,7 @@ function MemberService:isRecentlyJoined(memberName)
         if (now - joinTime) < 180 then -- 3 minutos de carência
             return true
         end
+        self._recentlyJoinedMembers[lower] = nil
     end
 
     local member = self:getMember(memberName)
@@ -1841,6 +1848,7 @@ end
 --- Limpa o cache de ausências e cache de repositório em memória
 function MemberService:clearRosterCache()
     self._missingRosterScans = {}
+    self._recentlyJoinedMembers = {}
     if self._repository and self._repository.clearCache then
         self._repository:clearCache()
     end

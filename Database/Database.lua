@@ -907,28 +907,10 @@ function Database:switchGuild(guildName, realmName)
     end
 end
 
---- Retorna o banco ativo (ou a raiz se nenhuma guilda estiver vinculada ainda)
----@return table
+--- Retorna o banco ativo (ou nil se nenhuma guilda estiver vinculada, sem alocar tabela fantasma)
+---@return table|nil
 function Database:getActiveDatabase()
-    return self._activeDb or {
-        members = {},
-        logs = {},
-        groups = {},
-        groupsDeleted = {},
-        lfgCards = {},
-        lfgDeleted = {},
-        events = {},
-        craftOrders = {},
-        professions = {},
-        rewards = {},
-        rewardsDeleted = {},
-        rewardsHistory = {},
-        addonUsers = {},
-        dungeonRuns = {},
-        guildBank = { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} },
-        guildQuests = {},
-        rosterInitialized = false,
-    }
+    return self._activeDb
 end
 
 --- Retorna a chave da guilda atualmente ativa
