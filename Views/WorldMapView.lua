@@ -627,7 +627,7 @@ function WorldMapView:getOrCreateNamedPin(name, canvas)
         return pin
     end
 
-    pin = CreateFrame("Button", "GM_RealtimePin_" .. name, canvas)
+    pin = CreateFrame("Button", nil, canvas)
     pin:SetSize(26, 26)
     pin:SetFrameStrata("HIGH")
     pin:SetFrameLevel(2500)
@@ -800,57 +800,55 @@ function WorldMapView:updateRealtimePins()
             if not (locService and locService.isSelf and locService:isSelf(name, peerFullName)) then
                 if peer.x and peer.y and (peer.x > 0 or peer.y > 0) then
                     local rx, ry = TranslateCoordsToViewMap(peer.mapID, peer.x, peer.y, viewMapID)
-                    local pin = self:getOrCreateNamedPin(peerFullName, canvas)
-                    peer.displayName = peerFullName
-                    pin.peerData = peer
-                    if pin._gmPinScale ~= currentScale then
-                        self:applyPinScale(pin, currentScale)
-                    end
-
                     if rx and ry then
-                        local px = rx * cw
-                        local py = -ry * ch
-                        local wasShown = pin:IsShown()
-                        if not wasShown or pin._gmLastCanvas ~= canvas
-                            or not pin._gmLastX
-                            or math.abs(px - pin._gmLastX) > 0.25
-                            or math.abs(py - pin._gmLastY) > 0.25 then
-                            pin:ClearAllPoints()
-                            pin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
-                            pin._gmLastCanvas = canvas
-                            pin._gmLastX = px
-                            pin._gmLastY = py
-                        end
+                        local pin = self:getOrCreateNamedPin(peerFullName, canvas)
+                        if pin then
+                            peer.displayName = peerFullName
+                            pin.peerData = peer
+                            if pin._gmPinScale ~= currentScale then
+                                self:applyPinScale(pin, currentScale)
+                            end
 
-                        local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
-                        if pin._gmLastClass ~= cls then
-                            local c = CLASS_COLORS[cls] or DEFAULT_WM_PIN_COLOR
-                            pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
-                            pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
-                            ApplyClassIcon(pin.classIcon, cls)
-                            pin._gmLastClass = cls
-                            pin._gmLastHex = c.hex or "|cffffffff"
-                            pin._gmLastLabelName = nil -- força atualizar cor do label
-                        end
+                            local px = rx * cw
+                            local py = -ry * ch
+                            local wasShown = pin:IsShown()
+                            if not wasShown or pin._gmLastCanvas ~= canvas
+                                or not pin._gmLastX
+                                or math.abs(px - pin._gmLastX) > 0.25
+                                or math.abs(py - pin._gmLastY) > 0.25 then
+                                pin:ClearAllPoints()
+                                pin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
+                                pin._gmLastCanvas = canvas
+                                pin._gmLastX = px
+                                pin._gmLastY = py
+                            end
 
-                        local facing = peer.facing or 0
-                        if pin.arrow.SetRotation and (not pin._gmLastFacing or math.abs(facing - pin._gmLastFacing) > 0.01) then
-                            pcall(pin.arrow.SetRotation, pin.arrow, facing)
-                            pin._gmLastFacing = facing
-                        end
+                            local cls = (peer.classFile or peer.class or "WARRIOR"):upper()
+                            if pin._gmLastClass ~= cls then
+                                local c = CLASS_COLORS[cls] or DEFAULT_WM_PIN_COLOR
+                                pin.arrow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.95)
+                                pin.glow:SetVertexColor(c.r or 1, c.g or 1, c.b or 1, 0.75)
+                                ApplyClassIcon(pin.classIcon, cls)
+                                pin._gmLastClass = cls
+                                pin._gmLastHex = c.hex or "|cffffffff"
+                                pin._gmLastLabelName = nil -- força atualizar cor do label
+                            end
 
-                        if pin._gmLastLabelName ~= peerFullName then
-                            pin.label:SetText(string.format("%s%s|r", pin._gmLastHex or "|cffffffff", peerFullName))
-                            pin._gmLastLabelName = peerFullName
-                        end
+                            local facing = peer.facing or 0
+                            if pin.arrow.SetRotation and (not pin._gmLastFacing or math.abs(facing - pin._gmLastFacing) > 0.01) then
+                                pcall(pin.arrow.SetRotation, pin.arrow, facing)
+                                pin._gmLastFacing = facing
+                            end
 
-                        if not wasShown then
-                            pin:Show()
-                        end
-                        renderedPins[peerFullName] = true
-                    else
-                        if pin:IsShown() then
-                            pin:Hide()
+                            if pin._gmLastLabelName ~= peerFullName then
+                                pin.label:SetText(string.format("%s%s|r", pin._gmLastHex or "|cffffffff", peerFullName))
+                                pin._gmLastLabelName = peerFullName
+                            end
+
+                            if not wasShown then
+                                pin:Show()
+                            end
+                            renderedPins[peerFullName] = true
                         end
                     end
                 end
@@ -961,7 +959,7 @@ function WorldMapView:updateRealtimePins()
     -- Esconde pinos que não foram renderizados nesta passada
     if self._pins then
         for name, pin in pairs(self._pins) do
-            if not renderedPins[name] then
+            if not renderedPins[name] and pin:IsShown() then
                 pin:Hide()
             end
         end

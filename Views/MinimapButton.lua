@@ -1347,8 +1347,57 @@ end
 ---@param peerName string|nil
 ---@param peerData table|nil
 function MinimapPinManager:onPeerEvent(event, peerName, peerData)
-    if event == "PEER_EXPIRED" and peerName and self._pins[peerName] then
-        self._pins[peerName]:Hide()
+    if event == "PEER_EXPIRED" then
+        local hidden = false
+        local key1 = peerData and peerData.displayName
+        local key2 = peerData and peerData.fullName
+        local key3 = peerData and peerData.name
+
+        if key1 and self._pins[key1] then
+            self._pins[key1]:Hide()
+            hidden = true
+        end
+        if key2 and key2 ~= key1 and self._pins[key2] then
+            self._pins[key2]:Hide()
+            hidden = true
+        end
+        if key3 and key3 ~= key1 and key3 ~= key2 and self._pins[key3] then
+            self._pins[key3]:Hide()
+            hidden = true
+        end
+        if peerName and peerName ~= key1 and peerName ~= key2 and peerName ~= key3 and self._pins[peerName] then
+            self._pins[peerName]:Hide()
+            hidden = true
+        end
+
+        if not hidden and (peerData or peerName) then
+            local targetLower = peerName and peerName:lower() or nil
+            local targetClean = targetLower and (targetLower:match("^[^-]+") or targetLower) or nil
+            for key, pin in pairs(self._pins) do
+                if pin then
+                    local pd = pin.peerData
+                    local matched = (peerData ~= nil and pd == peerData)
+                    if not matched and targetLower then
+                        local keyLower = key:lower()
+                        if keyLower == targetLower or keyLower == targetClean then
+                            matched = true
+                        elseif pd then
+                            local pdName = pd.name and pd.name:lower()
+                            local pdFull = pd.fullName and pd.fullName:lower()
+                            local pdDisp = pd.displayName and pd.displayName:lower()
+                            if pdName == targetLower or pdName == targetClean
+                                or pdFull == targetLower or pdFull == targetClean
+                                or pdDisp == targetLower or pdDisp == targetClean then
+                                matched = true
+                            end
+                        end
+                    end
+                    if matched then
+                        pin:Hide()
+                    end
+                end
+            end
+        end
     end
     self._forceUpdate = true
     self:syncUpdateState()
@@ -1367,9 +1416,6 @@ end
 ---@param name string
 ---@return table
 function MinimapPinManager:getOrCreatePin(name)
-    local safeName = (name or "unknown"):gsub("%s+", "_"):gsub("[^%w_]", "")
-    if safeName == "" then safeName = "Member" end
-
     local pin = self._pins[name]
     if pin then
         if pin:GetParent() ~= Minimap then
@@ -1378,7 +1424,7 @@ function MinimapPinManager:getOrCreatePin(name)
         return pin
     end
 
-    pin = CreateFrame("Button", "GM_MinimapPin_" .. safeName, Minimap)
+    pin = CreateFrame("Button", nil, Minimap)
     pin:SetSize(14, 14)
     pin:SetFrameStrata("HIGH")
     pin:SetFrameLevel((Minimap:GetFrameLevel() or 8) + 10)
