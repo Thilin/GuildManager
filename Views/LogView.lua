@@ -101,8 +101,7 @@ function LogView:new()
     instance._nextPageBtn = nil
     instance._lastPageBtn = nil
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -766,6 +765,9 @@ function LogView:setLogs(logs)
         self._scrollBar:SetValue(0)
     end
 
+    if not self._frame then
+        return
+    end
     self:applyFilters()
 end
 

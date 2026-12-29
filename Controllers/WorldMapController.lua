@@ -506,7 +506,8 @@ function WorldMapController:initHooks()
         end
 
         if showBtn then
-            self._worldMapView:showPanel()
+            -- Passa skipScan = true para respeitar autoScanWorldMap e evitar scanCurrentZone() duplicado no mesmo frame
+            self._worldMapView:showPanel(true)
         else
             self._worldMapView:hidePanel()
         end
@@ -516,21 +517,11 @@ function WorldMapController:initHooks()
                 self:scanCurrentZone()
             end
             self:startPeriodicUpdate()
+        elseif self._mapPinsEnabled then
+            self._worldMapView:updateRealtimePins()
+        end
 
-            if C_Timer and C_Timer.After then
-                C_Timer.After(0.15, function()
-                    if InCombatLockdown and InCombatLockdown() then return end
-                    if WorldMapFrame and WorldMapFrame:IsShown() then
-                        if self._mapPinsEnabled then
-                            if self._locationService and self._locationService.requestPositions then
-                                self._locationService:requestPositions()
-                            end
-                            self._worldMapView:updateRealtimePins()
-                        end
-                    end
-                end)
-            end
-        elseif self._mapPinsEnabled and C_Timer and C_Timer.After then
+        if self._mapPinsEnabled and C_Timer and C_Timer.After then
             C_Timer.After(0.15, function()
                 if InCombatLockdown and InCombatLockdown() then return end
                 if WorldMapFrame and WorldMapFrame:IsShown() then
@@ -604,7 +595,10 @@ function WorldMapController:initHooks()
         end
     end
 
-    eventFrame:SetScript("OnEvent", function(_, event)
+    eventFrame:SetScript("OnEvent", function(_, event, arg1)
+        if event == "PLAYER_GUILD_UPDATE" and arg1 and arg1 ~= "player" then
+            return
+        end
         if event == "PLAYER_GUILD_UPDATE" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_LOGIN" then
             if _G.GM and _G.GM.switchActiveGuild then
                 _G.GM.switchActiveGuild()
@@ -663,7 +657,7 @@ function WorldMapController:startPeriodicUpdate()
             if WorldMapFrame and WorldMapFrame:IsShown() then
                 if IsInGuild and not IsInGuild() then
                     self._worldMapView:renderNoGuild()
-                else
+                elseif self._worldMapView and self._worldMapView:isPanelShown() then
                     self:scanCurrentZone()
                 end
             else
@@ -804,13 +798,17 @@ function WorldMapController:scanCurrentZone()
         return false
     end
 
-    -- Obter todos os membros do roster da guilda
-    local allRosterMembers = self._memberService:getAllMembers()
+    -- Busca O(1) do jogador local (evita varrer getAllMembers() + 19 gsub por membro a cada 2.5s)
     local myMember = nil
-    for _, m in ipairs(allRosterMembers) do
-        if isLocalPlayer(m:getName(), m:getGuid()) then
-            myMember = m
-            break
+    if self._memberService then
+        if myGUID and myGUID ~= "" and self._memberService.getMemberByGuid then
+            myMember = self._memberService:getMemberByGuid(myGUID)
+        end
+        if not myMember and myFullName ~= "" and self._memberService.getMemberExact then
+            myMember = self._memberService:getMemberExact(myFullName)
+        end
+        if not myMember and myFullName ~= "" and self._memberService.getMember then
+            myMember = self._memberService:getMember(myFullName)
         end
     end
 
@@ -839,9 +837,11 @@ function WorldMapController:scanCurrentZone()
         if _G.GM and _G.GM.settingsService and _G.GM.settingsService:get("highlightSelfOnMap") == false then
             highlightSelf = false
         end
-        local rankDisplay = (myRank and myRank ~= "") and myRank or "Membro"
+        local isPtLoc = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale() == "ptBR")
+        local selfTag = isPtLoc and "Você" or "You"
+        local rankDisplay = (myRank and myRank ~= "") and myRank or (isPtLoc and "Membro" or "Member")
         if highlightSelf then
-            rankDisplay = (myRank and myRank ~= "") and (myRank .. " (Você)") or "Você"
+            rankDisplay = (myRank and myRank ~= "") and (myRank .. " (" .. selfTag .. ")") or selfTag
         end
         local myLevel = (myMember and myMember:getLevel() and myMember:getLevel() > 0) and myMember:getLevel() or (UnitLevel("player") or 1)
         local myClass = (myMember and myMember:getClass() and myMember:getClass() ~= "") and myMember:getClass() or (unitClassToken or "")

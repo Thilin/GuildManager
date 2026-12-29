@@ -684,7 +684,7 @@ function ChangelogView:new()
     instance._disclaimerTitle = nil
     instance._disclaimerBox = nil
     instance._disclaimerText = nil
-    instance:createUI()
+    -- Lazy UI: createUI() só é executado na primeira abertura de show()
     return instance
 end
 

@@ -85,8 +85,7 @@ function SettingsView:new()
     instance._onForceScanCallback = nil
     instance._onForceSyncCallback = nil
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -1338,7 +1337,14 @@ end
 ---@param settings GMSettings
 ---@param stats table
 function SettingsView:renderSettings(settings, stats)
-    if not self._frame or not settings then return end
+    if not settings then return end
+    if not self._frame then
+        self._pendingSettings = settings
+        self._pendingStats = stats
+        return
+    end
+    self._pendingSettings = nil
+    self._pendingStats = nil
 
     -- Idioma
     local lang = settings.getLanguage and settings:getLanguage() or "enUS"
@@ -1720,6 +1726,9 @@ end
 
 function SettingsView:show()
     if not self._frame then self:createUI() end
+    if self._pendingSettings then
+        self:renderSettings(self._pendingSettings, self._pendingStats)
+    end
     if _G.GM and _G.GM.restoreWindowPosition then
         _G.GM.restoreWindowPosition(self._frame)
     end
@@ -1729,8 +1738,9 @@ function SettingsView:show()
 end
 
 function SettingsView:hide()
+    local wasShown = self._frame and self._frame:IsShown()
     if self._frame then self._frame:Hide() end
-    if PlaySound then pcall(PlaySound, SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_CLOSE or 840) end
+    if wasShown and PlaySound then pcall(PlaySound, SOUNDKIT and SOUNDKIT.IG_CHARACTER_INFO_CLOSE or 840) end
 end
 
 function SettingsView:toggle()

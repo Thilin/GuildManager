@@ -85,12 +85,14 @@ function ProfessionService:initHooks()
         if self._suppressSkillEventUntil and now < self._suppressSkillEventUntil then
             return
         end
+        local waitSec = delay or 0.8
         if self._lastAutoSkillScan and (now - self._lastAutoSkillScan) < 10.0 then
-            return
+            -- Agenda varredura final (trailing) ao fim da janela de 10s para não perder skill-ups consecutivos
+            waitSec = math.max(waitSec, (10.0 - (now - self._lastAutoSkillScan)) + 0.2)
         end
         if C_Timer and C_Timer.After then
             self._skillScanPending = true
-            C_Timer.After(delay or 0.8, function()
+            C_Timer.After(waitSec, function()
                 self._skillScanPending = false
                 if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
                     self._pendingSkillScanAfterCombat = true
@@ -197,9 +199,15 @@ function ProfessionService:initHooks()
         end)
     end
 
-    -- Escaneamento inicial imediato
+    -- Fallback de escaneamento inicial caso PLAYER_ENTERING_WORLD já tenha passado (protegido contra combate e instâncias)
     if C_Timer and C_Timer.After then
         C_Timer.After(1.5, function()
+            if self._initialScanDone then return end
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                self._pendingSkillScanAfterCombat = true
+                return
+            end
+            self._initialScanDone = true
             self:scanAll()
         end)
     end
@@ -250,12 +258,17 @@ function ProfessionService:getLocalPlayerMember()
         end
     end
 
-    -- Se o membro existe mas seu nome ainda não possui o sobrenome, atualiza para o nome completo!
+    -- Se o membro existe mas seu nome ainda não possui o sobrenome, renomeia corretamente (evita duplicar chave no GM_DB)
     if member and myFullName and myFullName ~= "" and myFullName:find("%s") then
-        if not member:getName() or not member:getName():find("%s") or member:getName() ~= myFullName then
-            member:setName(myFullName)
-            if self._memberService then
-                self._memberService:saveMember(member, false)
+        local oldName = member:getName() or ""
+        if oldName == "" or not oldName:find("%s") or oldName ~= myFullName then
+            if self._memberService and self._memberService.renameMember and oldName ~= "" then
+                self._memberService:renameMember(member, oldName, myFullName)
+            else
+                member:setName(myFullName)
+                if self._memberService then
+                    self._memberService:saveMember(member, false)
+                end
             end
         end
     end
@@ -421,6 +434,7 @@ function ProfessionService:scanPlayerSkills(member, skipExpand)
     local detectedCount = 0
     local foundPrimary = {}
     local anySkillLinesFound = 0
+    local hasCollapsedHeader = false
     local changed = false
 
     if GetNumSkillLines and GetSkillLineInfo then
@@ -432,6 +446,10 @@ function ProfessionService:scanPlayerSkills(member, skipExpand)
                 -- No WoW Classic C API, isHeader pode retornar 0 (número) que é truthy em Lua!
                 -- Por isso comparamos explicitamente com 1 ou true.
                 local isH = (isHeader == 1 or isHeader == true or isHeader == "1")
+                local isExp = (isExpanded == 1 or isExpanded == true or isExpanded == "1")
+                if isH and not isExp then
+                    hasCollapsedHeader = true
+                end
                 if not isH and skillName and skillName ~= "" then
                     local profKey = ProfessionData.getProfessionKey(skillName)
                     if profKey then
@@ -452,10 +470,8 @@ function ProfessionService:scanPlayerSkills(member, skipExpand)
         end
     end
 
-    -- Limpa profissões primárias que o jogador possa ter desaprendido
-    -- Todo personagem de WoW Classic possui no mínimo perícias de armas/classe (>= 3 linhas).
-    -- Se a lista de perícias foi lida, qualquer profissão primária ausente foi desaprendida!
-    if anySkillLinesFound >= 3 and ProfessionData and ProfessionData.PRIMARY_KEYS then
+    -- Só limpa profissões primárias ausentes se TODOS os cabeçalhos estavam expandidos (evita wipe se ExpandSkillHeader falhou ou skipExpand == true)
+    if not skipExpand and not hasCollapsedHeader and anySkillLinesFound >= 3 and ProfessionData and ProfessionData.PRIMARY_KEYS then
         for _, pKey in ipairs(ProfessionData.PRIMARY_KEYS) do
             local uKey = pKey:upper()
             if not foundPrimary[uKey] and member:hasProfession(uKey) then
@@ -488,10 +504,12 @@ function ProfessionService:scanPlayerKnownRecipes(member)
         if c1 == c2 then isLocal = true end
     end
 
+    local anyProfChanged = false
     for _, profKey in ipairs(ProfessionData.ORDER) do
         local prof = member:getProfession(profKey)
         if prof and (prof.rank or 0) > 0 then
             local knownRecipes = prof.recipes or {}
+            local profChanged = false
             local catRecipes = ProfessionData.getRecipesForProfession(profKey)
             for _, r in ipairs(catRecipes) do
                 local learns = false
@@ -509,36 +527,37 @@ function ProfessionService:scanPlayerKnownRecipes(member)
                     learns = true
                 end
 
-                if learns then
-                    knownRecipes[r.id] = true
-                    if type(r.id) == "number" then
-                        knownRecipes[tostring(r.id)] = true
-                    end
-                    if r.itemId then
-                        knownRecipes[r.itemId] = true
-                        knownRecipes[tostring(r.itemId)] = true
+                if learns and r.id then
+                    local canonId = tonumber(r.id) or r.id
+                    if knownRecipes[canonId] ~= true then
+                        knownRecipes[canonId] = true
+                        profChanged = true
                     end
                     count = count + 1
                 end
             end
 
-            -- Sanitiza chaves de texto legadas em knownRecipes
+            -- Sanitiza chaves redundantes/legadas (strings e itemIds) mantendo apenas canonId numérico
             for k in pairs(knownRecipes) do
-                if type(k) == "string" and not tonumber(k) then
+                if type(k) == "string" then
                     local matched = ProfessionData.getRecipeById(k, profKey)
-                    if matched and matched.id then
-                        knownRecipes[matched.id] = true
-                        knownRecipes[tostring(matched.id)] = true
+                    local canonId = (matched and tonumber(matched.id)) or tonumber(k)
+                    if canonId and knownRecipes[canonId] ~= true then
+                        knownRecipes[canonId] = true
                     end
                     knownRecipes[k] = nil
+                    profChanged = true
                 end
             end
 
-            member:setProfession(profKey, prof.rank, prof.maxRank, knownRecipes)
+            if profChanged then
+                member:setProfession(profKey, prof.rank, prof.maxRank, knownRecipes)
+                anyProfChanged = true
+            end
         end
     end
 
-    if count > 0 and self._memberService then
+    if anyProfChanged and self._memberService then
         self._memberService:saveMember(member, false)
     end
     return count
@@ -835,33 +854,55 @@ function ProfessionService:scanTradeSkillFrame(member)
         end
     end
 
-    -- Compacta knownRecipes mantendo apenas canonId numérico (remove duplicatas string/itemId/texto)
+    -- Compacta knownRecipes mantendo apenas canonId numérico e compara com o estado anterior
+    -- (evita saveMember / bump de timestamp / broadcast P2P em todo clique ou busca na janela TradeSkill)
+    local prevRecipes = (existingProf and type(existingProf.recipes) == "table") and existingProf.recipes or {}
     local compacted = {}
+    local hasRecipeDiff = false
+    local newCount, prevCount = 0, 0
+    for k, v in pairs(prevRecipes) do
+        if v == true then
+            prevCount = prevCount + 1
+        end
+    end
     for k, v in pairs(knownRecipes) do
         if v == true then
             local matched = ProfessionData.getRecipeById(k, profKey)
             local canonId = (matched and tonumber(matched.id)) or tonumber(k)
             if canonId then
-                compacted[canonId] = true
+                if not compacted[canonId] then
+                    compacted[canonId] = true
+                    newCount = newCount + 1
+                    if prevRecipes[canonId] ~= true then
+                        hasRecipeDiff = true
+                    end
+                end
             end
         end
     end
-    knownRecipes = compacted
-
-    -- Atualiza e salva com todas as receitas conhecidas
-    member:setProfession(profKey, currentLevel or existingProf.rank or 1, maxLevel or existingProf.maxRank or 150, knownRecipes)
-    if self._memberService then
-        self._memberService:saveMember(member, false)
+    if newCount ~= prevCount then
+        hasRecipeDiff = true
     end
 
-    self:notifyChanged()
+    local finalRank = currentLevel or existingProf.rank or 1
+    local finalMaxRank = maxLevel or existingProf.maxRank or 150
+    local hasRankDiff = (existingProf.rank ~= finalRank) or (existingProf.maxRank ~= finalMaxRank)
 
-    local sync = self._syncService or (_G.GM and _G.GM.syncService)
-    if sync then
-        if sync.broadcastMemberProfessions then
-            sync:broadcastMemberProfessions(member, profKey)
-        elseif sync.broadcastPlayerProfessions then
-            sync:broadcastPlayerProfessions(member, profKey)
+    if hasRankDiff or hasRecipeDiff then
+        member:setProfession(profKey, finalRank, finalMaxRank, compacted)
+        if self._memberService then
+            self._memberService:saveMember(member, false)
+        end
+
+        self:notifyChanged()
+
+        local sync = self._syncService or (_G.GM and _G.GM.syncService)
+        if sync then
+            if sync.broadcastMemberProfessions then
+                sync:broadcastMemberProfessions(member, profKey)
+            elseif sync.broadcastPlayerProfessions then
+                sync:broadcastPlayerProfessions(member, profKey)
+            end
         end
     end
 
@@ -888,8 +929,11 @@ function ProfessionService:scanCraftFrame(member)
     end
 
     local existingProf = member:getProfession("ENCHANTING") or {}
-    local knownRecipes = existingProf.recipes or {}
-    member:setProfession("ENCHANTING", tonumber(craftRank) or existingProf.rank or 1, tonumber(craftMaxRank) or existingProf.maxRank or 300, knownRecipes)
+    local prevCraftRecipes = (type(existingProf.recipes) == "table") and existingProf.recipes or {}
+    local knownRecipes = {}
+    for k, v in pairs(prevCraftRecipes) do
+        if v == true then knownRecipes[k] = true end
+    end
 
     local learnedCount = 0
     local numCrafts = GetNumCrafts() or 0
@@ -939,32 +983,49 @@ function ProfessionService:scanCraftFrame(member)
         end
     end
 
-    -- Compacta knownRecipes mantendo apenas canonId numérico
+    -- Compacta knownRecipes mantendo apenas canonId numérico e só salva/transmite se algo mudou
     local compactedCraft = {}
+    local hasCraftDiff = false
+    local newCraftCount, prevCraftCount = 0, 0
+    for _, v in pairs(prevCraftRecipes) do
+        if v == true then prevCraftCount = prevCraftCount + 1 end
+    end
     for k, v in pairs(knownRecipes) do
         if v == true then
             local matched = ProfessionData.getRecipeById(k, "ENCHANTING")
             local canonId = (matched and tonumber(matched.id)) or tonumber(k)
-            if canonId then
+            if canonId and not compactedCraft[canonId] then
                 compactedCraft[canonId] = true
+                newCraftCount = newCraftCount + 1
+                if prevCraftRecipes[canonId] ~= true then
+                    hasCraftDiff = true
+                end
             end
         end
     end
-    knownRecipes = compactedCraft
-
-    member:setProfession("ENCHANTING", tonumber(craftRank) or existingProf.rank or 1, tonumber(craftMaxRank) or existingProf.maxRank or 300, knownRecipes)
-    if self._memberService then
-        self._memberService:saveMember(member, false)
+    if newCraftCount ~= prevCraftCount then
+        hasCraftDiff = true
     end
 
-    self:notifyChanged()
+    local finalCraftRank = tonumber(craftRank) or existingProf.rank or 1
+    local finalCraftMax = tonumber(craftMaxRank) or existingProf.maxRank or 300
+    local hasCraftRankDiff = (existingProf.rank ~= finalCraftRank) or (existingProf.maxRank ~= finalCraftMax)
 
-    local sync = self._syncService or (_G.GM and _G.GM.syncService)
-    if sync then
-        if sync.broadcastMemberProfessions then
-            sync:broadcastMemberProfessions(member, "ENCHANTING")
-        elseif sync.broadcastPlayerProfessions then
-            sync:broadcastPlayerProfessions(member, "ENCHANTING")
+    if hasCraftRankDiff or hasCraftDiff then
+        member:setProfession("ENCHANTING", finalCraftRank, finalCraftMax, compactedCraft)
+        if self._memberService then
+            self._memberService:saveMember(member, false)
+        end
+
+        self:notifyChanged()
+
+        local sync = self._syncService or (_G.GM and _G.GM.syncService)
+        if sync then
+            if sync.broadcastMemberProfessions then
+                sync:broadcastMemberProfessions(member, "ENCHANTING")
+            elseif sync.broadcastPlayerProfessions then
+                sync:broadcastPlayerProfessions(member, "ENCHANTING")
+            end
         end
     end
 

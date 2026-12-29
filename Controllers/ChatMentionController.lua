@@ -166,12 +166,19 @@ function ChatMentionController:initHooks()
         end)
     end
 
-    -- 3. Invalidação reativa de cache em GUILD_ROSTER_UPDATE / PLAYER_GUILD_UPDATE (O(1), sem scan durante o evento)
+    -- 3. Invalidação reativa de cache com throttle mínimo de 10s e filtro de arg1 == "player"
     if not self._cacheEventFrame then
         local cacheEv = CreateFrame("Frame")
         cacheEv:RegisterEvent("GUILD_ROSTER_UPDATE")
         cacheEv:RegisterEvent("PLAYER_GUILD_UPDATE")
-        cacheEv:SetScript("OnEvent", function()
+        cacheEv:SetScript("OnEvent", function(_, ev, unitArg)
+            if ev == "PLAYER_GUILD_UPDATE" and unitArg and unitArg ~= "player" then
+                return
+            end
+            local now = GetTime and GetTime() or 0
+            if ev == "GUILD_ROSTER_UPDATE" and self._memberCacheTime and (now - self._memberCacheTime) < 10.0 then
+                return
+            end
             self:invalidateCaches()
         end)
         self._cacheEventFrame = cacheEv
@@ -344,7 +351,11 @@ function ChatMentionController:onChatTextChanged(editBox, userInput)
             self._mentionPreText = pre
 
             if not self._view:isPickerShown() then
-                local members = self:getGuildMemberList()
+                if InCombatLockdown and InCombatLockdown() then
+                    return
+                end
+                self:ensureMemberCache()
+                local members = self._cachedPickerList or self:getGuildMemberList()
                 self._view:showPicker(editBox, members, mentionQuery, function(selectedName, targetEB)
                     self:onMemberSelected(selectedName, targetEB)
                 end, function()
@@ -525,13 +536,19 @@ function ChatMentionController:invalidateCaches()
     self._localFamilyCacheDirty = true
 end
 
---- Garante que _memberCache esteja populado e dentro do TTL (45s), evitando scans em combate se já houver cache.
+--- Garante que _memberCache esteja populado e dentro do TTL (45s), jamais reconstruindo durante combate.
 function ChatMentionController:ensureMemberCache()
     local now = GetTime and GetTime() or 0
     if self._memberCache and not self._memberCacheDirty and (now - (self._memberCacheTime or 0)) < MEMBER_CACHE_TTL then
         return
     end
-    if self._memberCache and InCombatLockdown and InCombatLockdown() then
+    if InCombatLockdown and InCombatLockdown() then
+        -- Jamais executa scan/reconstrução de 1.000 membros durante combate (mantém cache anterior ou vazio)
+        if not self._memberCache then
+            self._memberCache = {}
+            self._firstNameCounts = {}
+            self._memberCacheDirty = true
+        end
         return
     end
     self:rebuildMemberCache()
@@ -545,6 +562,7 @@ function ChatMentionController:rebuildMemberCache()
     self._memberCacheDirty = false
 
     local list = self:getGuildMemberList()
+    self._cachedPickerList = list
     local firstNameMap = {}
 
     for _, item in ipairs(list) do
@@ -661,6 +679,21 @@ function ChatMentionController:ensureLocalFamilyCache()
         and self._localFamilyRepoRev == repoRev
         and (now - (self._localFamilyCacheTime or 0)) < MEMBER_CACHE_TTL then
         return self._localFamilyCache
+    end
+
+    -- Jamais reconstrói grafo completo getAltFamily() de 1.000 membros durante combate!
+    if InCombatLockdown and InCombatLockdown() then
+        if self._localFamilyCache then
+            return self._localFamilyCache
+        end
+        local fallbackFull = {}
+        local fallbackFirst = {}
+        local myN = normalizeNameLower((UnitName and UnitName("player")) or "")
+        if myN ~= "" then
+            fallbackFull[myN] = true
+            fallbackFirst[myN:match("^(%S+)") or myN] = true
+        end
+        return { fullNames = fallbackFull, firstNames = fallbackFirst }
     end
 
     local fullNames = {}
@@ -799,42 +832,46 @@ function ChatMentionController:onGuildChatMessage(chatFrame, event, msg, author,
             local matchLength = 0
             local matchedDisplayName = nil
 
-            -- 1. Tenta correspondência com 3 palavras (ex: Nome Sobrenome Terceiro)
-            local w1, s1, w2, s2, w3 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
-            if w1 and w2 and w3 then
-                local three = w1 .. " " .. w2 .. " " .. w3
+            -- Extrai candidatos de 3, 2 e 1 palavras uma única vez (sem duplicar regex no branch não-catalogado)
+            local w3_1, s3_1, w3_2, s3_2, w3_3 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
+            local w2_1, s2_1, w2_2
+            if w3_1 and w3_2 then
+                w2_1, s2_1, w2_2 = w3_1, s3_1, w3_2
+            else
+                w2_1, s2_1, w2_2 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
+            end
+            local w1_1 = w2_1 or remaining:match("^([%w\128-\255_]+)")
+
+            local three = (w3_1 and w3_2 and w3_3) and (w3_1 .. " " .. w3_2 .. " " .. w3_3) or nil
+            local two = (w2_1 and w2_2) and (w2_1 .. " " .. w2_2) or nil
+
+            -- 1. Tenta correspondência com 3 palavras
+            if three then
                 local m = self:findMemberInfo(three)
                 if m then
                     matchedMember = m
-                    matchLength = #w1 + #s1 + #w2 + #s2 + #w3
+                    matchLength = #w3_1 + #s3_1 + #w3_2 + #s3_2 + #w3_3
                     matchedDisplayName = m.name or three
                 end
             end
 
-            -- 2. Tenta correspondência com 2 palavras (ex: Thalendris Lunavéu, Aslan Macedo)
-            if not matchedMember then
-                local w1, s1, w2 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
-                if w1 and w2 then
-                    local two = w1 .. " " .. w2
-                    local m = self:findMemberInfo(two)
-                    if m then
-                        matchedMember = m
-                        matchLength = #w1 + #s1 + #w2
-                        matchedDisplayName = m.name or two
-                    end
+            -- 2. Tenta correspondência com 2 palavras
+            if not matchedMember and two then
+                local m = self:findMemberInfo(two)
+                if m then
+                    matchedMember = m
+                    matchLength = #w2_1 + #s2_1 + #w2_2
+                    matchedDisplayName = m.name or two
                 end
             end
 
-            -- 3. Tenta correspondência com 1 palavra (primeiro nome ou nome único)
-            if not matchedMember then
-                local w1 = remaining:match("^([%w\128-\255_]+)")
-                if w1 then
-                    local m = self:findMemberInfo(w1)
-                    if m then
-                        matchedMember = m
-                        matchLength = #w1
-                        matchedDisplayName = m.name or w1
-                    end
+            -- 3. Tenta correspondência com 1 palavra
+            if not matchedMember and w1_1 then
+                local m = self:findMemberInfo(w1_1)
+                if m then
+                    matchedMember = m
+                    matchLength = #w1_1
+                    matchedDisplayName = m.name or w1_1
                 end
             end
 
@@ -853,25 +890,21 @@ function ChatMentionController:onGuildChatMessage(chatFrame, event, msg, author,
                 result = result .. guildColor .. "@|r" .. colorCode .. nameStr .. "|r" .. guildColor
                 index = atPos + 1 + matchLength
             else
-                -- Menção a nome não catalogado (@ na cor da guilda, texto amarelo, sem colchetes)
+                -- Menção a nome não catalogado (reutiliza tokens já extraídos acima sem re-executar regex)
                 local unkName = nil
                 local unkLen = 0
-                local uw1, us1, uw2, us2, uw3 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
-                local uw1_2, us1_2, uw2_2 = remaining:match("^([%w\128-\255_]+)(%s+)([%w\128-\255_]+)")
-                local uw1_1 = remaining:match("^([%w\128-\255_]+)")
-
-                if uw1 and uw2 and uw3 and self:isCurrentPlayerOrAlt(uw1 .. " " .. uw2 .. " " .. uw3) then
-                    unkName = uw1 .. " " .. uw2 .. " " .. uw3
-                    unkLen = #uw1 + #us1 + #uw2 + #us2 + #uw3
+                if three and self:isCurrentPlayerOrAlt(three) then
+                    unkName = three
+                    unkLen = #w3_1 + #s3_1 + #w3_2 + #s3_2 + #w3_3
                     isPlayerMentioned = true
-                elseif uw1_2 and uw2_2 and self:isCurrentPlayerOrAlt(uw1_2 .. " " .. uw2_2) then
-                    unkName = uw1_2 .. " " .. uw2_2
-                    unkLen = #uw1_2 + #us1_2 + #uw2_2
+                elseif two and self:isCurrentPlayerOrAlt(two) then
+                    unkName = two
+                    unkLen = #w2_1 + #s2_1 + #w2_2
                     isPlayerMentioned = true
-                elseif uw1_1 then
-                    unkName = uw1_1
-                    unkLen = #uw1_1
-                    if self:isCurrentPlayerOrAlt(uw1_1) then
+                elseif w1_1 then
+                    unkName = w1_1
+                    unkLen = #w1_1
+                    if self:isCurrentPlayerOrAlt(w1_1) then
                         isPlayerMentioned = true
                     end
                 end

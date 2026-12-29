@@ -203,19 +203,26 @@ function GuildRosterService:scanRoster(force)
             end
         end
         if not (IsInInstance and IsInInstance()) and (now - (self._lastLogCleanTime or 0)) >= 300 then
-            self._lastLogCleanTime = now
-            if _G.GM and _G.GM.logService then
-                if _G.GM.logService.cleanInvalidInviteJoinedLogs then
-                    _G.GM.logService:cleanInvalidInviteJoinedLogs(self._memberService)
+            local logRepo = _G.GM and _G.GM.logRepository
+            local logsDirty = (not logRepo) or (not logRepo.isDirtySinceLastClean) or logRepo:isDirtySinceLastClean()
+            if logsDirty then
+                self._lastLogCleanTime = now
+                if _G.GM and _G.GM.logService then
+                    if _G.GM.logService.cleanInvalidInviteJoinedLogs then
+                        _G.GM.logService:cleanInvalidInviteJoinedLogs(self._memberService)
+                    end
+                    if _G.GM.logService.cleanInvalidLeftLogs then
+                        _G.GM.logService:cleanInvalidLeftLogs(self._memberService, activeRosterNames)
+                    end
+                    if _G.GM.logService.cleanInvertedKickLogs then
+                        _G.GM.logService:cleanInvertedKickLogs(self._memberService)
+                    end
+                    if _G.GM.logService.cleanDuplicateAndSpuriousLogs then
+                        _G.GM.logService:cleanDuplicateAndSpuriousLogs(self._memberService)
+                    end
                 end
-                if _G.GM.logService.cleanInvalidLeftLogs then
-                    _G.GM.logService:cleanInvalidLeftLogs(self._memberService, activeRosterNames)
-                end
-                if _G.GM.logService.cleanInvertedKickLogs then
-                    _G.GM.logService:cleanInvertedKickLogs(self._memberService)
-                end
-                if _G.GM.logService.cleanDuplicateAndSpuriousLogs then
-                    _G.GM.logService:cleanDuplicateAndSpuriousLogs(self._memberService)
+                if logRepo and logRepo.markCleaned then
+                    logRepo:markCleaned()
                 end
             end
         end
@@ -294,8 +301,24 @@ function GuildRosterService:getAndProcessMember(index, rosterFirstNameMap)
         end
     end
 
+    -- Cache de raça: evita chamar GetPlayerInfoByGUID para todos os 1.000 membros quando o membro já possui raça salva
     local race = ""
-    if guid and guid ~= "" and GetPlayerInfoByGUID then
+    local existingForRace = nil
+    if self._memberService then
+        if guid and guid ~= "" and self._memberService.getMemberByGuid then
+            existingForRace = self._memberService:getMemberByGuid(guid)
+        end
+        if not existingForRace and self._memberService.getMemberExact then
+            existingForRace = self._memberService:getMemberExact(cleanName)
+        end
+    end
+    if existingForRace and existingForRace.getRace then
+        local cachedRace = existingForRace:getRace()
+        if type(cachedRace) == "string" and cachedRace ~= "" then
+            race = cachedRace
+        end
+    end
+    if race == "" and guid and guid ~= "" and GetPlayerInfoByGUID then
         local _, _, locRace = GetPlayerInfoByGUID(guid)
         if locRace and locRace ~= "" then
             race = locRace
@@ -314,6 +337,10 @@ function GuildRosterService:getAndProcessMember(index, rosterFirstNameMap)
         lastOnlineText = self:formatLastOnline(years, months, days, hours)
     end
 
+    local canViewOfficer = (CanViewOfficerNote and CanViewOfficerNote() == true)
+        or (C_GuildInfo and C_GuildInfo.CanViewOfficerNote and C_GuildInfo.CanViewOfficerNote() == true)
+        or (IsGuildLeader and IsGuildLeader() == true)
+
     local rosterData = {
         name = cleanName,
         race = race,
@@ -324,7 +351,8 @@ function GuildRosterService:getAndProcessMember(index, rosterFirstNameMap)
         classDisplayName = classDisplayName or "",
         zone = zone or "",
         publicNote = publicNote or "",
-        officerNote = officerNote or "",
+        -- Só passa officerNote se o personagem atual tem permissão de visualização (evita alt não-oficial apagar notas salvas)
+        officerNote = canViewOfficer and (officerNote or "") or nil,
         isOnline = isOnlineBool,
         lastOnline = lastOnlineText,
         status = status or 0,
@@ -594,9 +622,11 @@ function GuildRosterService:isMemberInRoster(name, guid)
         if self._activeRosterNames[base] or self._activeRosterNames[base:lower()] then
             return true
         end
-        local first = name:match("^(%S+)") or name
-        if self._activeRosterNames[first] or self._activeRosterNames[first:lower()] then
-            return true
+        if not (name:find("%s")) then
+            local first = name:match("^(%S+)") or name
+            if self._activeRosterNames[first] or self._activeRosterNames[first:lower()] then
+                return true
+            end
         end
         if guid and guid ~= "" and self._activeRosterGuids and self._activeRosterGuids[guid] then
             return true
@@ -620,7 +650,7 @@ function GuildRosterService:isMemberInRoster(name, guid)
             if gName then
                 local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$") or gName
                 local gLower = gClean:lower()
-                if gLower == lowerName or gLower == lowerFirst then
+                if gLower == lowerName or (not name:find("%s") and not gClean:find("%s") and gLower == lowerFirst) then
                     return true
                 end
             end
@@ -628,4 +658,137 @@ function GuildRosterService:isMemberInRoster(name, guid)
     end
 
     return false
+end
+
+local function isSecretVal(v)
+    if _G.GM and _G.GM.isSecretValue then
+        return _G.GM.isSecretValue(v)
+    end
+    if _G.issecretvalue then
+        return _G.issecretvalue(v) == true
+    end
+    return false
+end
+
+local function cleanUnitFullName(raw)
+    if raw == nil or isSecretVal(raw) or type(raw) ~= "string" or raw == "" then
+        return ""
+    end
+    local s = raw:gsub("%s*%-.+$", "")
+    return s:match("^%s*(.-)%s*$") or ""
+end
+
+--- Valida rigorosamente se uma unidade do grupo (player/partyN/raidN) pertence à guilda do jogador local,
+--- SEMPRE exigindo correspondência por GUID no roster ativo ou por Nome e Sobrenome completos (jamais primeiro nome isolado).
+---@param unit string
+---@return boolean isGuildMate, string canonicalFullName, Member|nil memberObj
+function GuildRosterService:validateGroupUnitInGuild(unit)
+    if not unit or unit == "" or not (UnitExists and UnitExists(unit)) then
+        return false, "", nil
+    end
+    if not (IsInGuild and IsInGuild()) then
+        return false, "", nil
+    end
+
+    local myGuild = ""
+    if GetGuildInfo then
+        local okMyG, g = pcall(GetGuildInfo, "player")
+        if okMyG and type(g) == "string" and not isSecretVal(g) then
+            myGuild = g
+        end
+    end
+    if myGuild == "" then
+        return false, "", nil
+    end
+    local myGuildLower = myGuild:lower()
+
+    local rawName = UnitName and UnitName(unit) or ""
+    local clean = cleanUnitFullName(rawName)
+    local rawGuid = UnitGUID and UnitGUID(unit) or ""
+    local guid = (type(rawGuid) == "string" and not isSecretVal(rawGuid)) and rawGuid or ""
+
+    -- Caso especial: o próprio jogador local
+    local isLocalUnit = (unit == "player")
+    if not isLocalUnit and UnitIsUnit then
+        local okSelf, resSelf = pcall(UnitIsUnit, unit, "player")
+        if okSelf and not isSecretVal(resSelf) and resSelf == true then
+            isLocalUnit = true
+        end
+    end
+    if isLocalUnit then
+        local myFull = (self._memberService and self._memberService.resolvePlayerFullName and cleanUnitFullName(self._memberService:resolvePlayerFullName(true))) or clean
+        if myFull == "" then myFull = clean end
+        local selfObj = nil
+        if self._memberService then
+            if guid ~= "" and self._memberService.getMemberByGuid then
+                selfObj = self._memberService:getMemberByGuid(guid)
+            end
+            if not selfObj and myFull ~= "" and self._memberService.getMemberExact then
+                selfObj = self._memberService:getMemberExact(myFull)
+            end
+        end
+        if selfObj and selfObj.getName then
+            local mName = cleanUnitFullName(selfObj:getName())
+            if mName ~= "" then myFull = mName end
+        end
+        return true, myFull, selfObj
+    end
+
+    -- 1. Rejeição imediata se a API da Blizzard já informou que a unidade pertence a OUTRA guilda
+    local blizzConfirmedSameGuild = false
+    if GetGuildInfo then
+        local okUG, uGuild = pcall(GetGuildInfo, unit)
+        if okUG and type(uGuild) == "string" and not isSecretVal(uGuild) and uGuild ~= "" then
+            if uGuild:lower() ~= myGuildLower then
+                return false, "", nil
+            end
+            blizzConfirmedSameGuild = true
+        end
+    end
+    if not blizzConfirmedSameGuild and UnitIsInMyGuild then
+        local okSame, same = pcall(UnitIsInMyGuild, unit)
+        if okSame and not isSecretVal(same) and same == true then
+            blizzConfirmedSameGuild = true
+        end
+    end
+
+    -- 2. Match definitivo por GUID no roster ativo da guilda (O(1), 100% imune a homônimos e fornece Nome + Sobrenome)
+    if guid ~= "" and self._memberService then
+        local byGuid = self._memberService.getMemberByGuid and self._memberService:getMemberByGuid(guid) or nil
+        local inActiveRoster = (type(self._activeRosterGuids) == "table" and self._activeRosterGuids[guid] == true)
+        if byGuid and (inActiveRoster or not byGuid.isInGuild or byGuid:isInGuild() == true) then
+            local canonical = (byGuid.getName and cleanUnitFullName(byGuid:getName())) or clean
+            if canonical == "" then canonical = clean end
+            return true, canonical, byGuid
+        elseif inActiveRoster then
+            return true, clean, nil
+        end
+    end
+
+    -- 3. Match estrito por Nome e Sobrenome completo (jamais consulta _firstNameCache!)
+    if clean ~= "" and self._memberService then
+        local exactMember = self._memberService.getMemberExact and self._memberService:getMemberExact(clean) or nil
+        if exactMember and (not exactMember.isInGuild or exactMember:isInGuild() == true) then
+            -- Proteção contra colisão de GUID: se ambos têm GUID e divergem, são personagens diferentes!
+            local memGuid = exactMember.getGuid and exactMember:getGuid() or ""
+            if guid ~= "" and memGuid ~= "" and memGuid ~= guid then
+                return false, "", nil
+            end
+            -- Aceita se o nome já possui sobrenome completo OU se a Blizzard confirmou a mesma guilda para este personagem exato
+            if clean:find("%s") or blizzConfirmedSameGuild then
+                local canonical = (exactMember.getName and cleanUnitFullName(exactMember:getName())) or clean
+                if canonical == "" then canonical = clean end
+                return true, canonical, exactMember
+            end
+        end
+    end
+
+    -- 4. Se a Blizzard confirmou mesma guilda (ex.: membro recém-recrutado ainda fora do DB),
+    -- aceita preservando o nome completo recebido sem associar a nenhum homônimo errado.
+    if blizzConfirmedSameGuild and clean ~= "" then
+        return true, clean, nil
+    end
+
+    -- Sem confirmação de GUID, sem match exato de Nome+Sobrenome e sem confirmação da Blizzard -> NÃO é da guilda
+    return false, "", nil
 end

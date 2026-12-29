@@ -154,7 +154,8 @@ function MemberRepository:_evictNameFromCaches(oldName, member)
         self._lowerCache[oldLower] = nil
     end
     local oldFirst = (oldClean:match("^(%S+)") or oldClean):lower()
-    if self._firstNameCache and (not member or self._firstNameCache[oldFirst] == member or self._firstNameCache[oldFirst] == false) then
+    -- Só remove de _firstNameCache quando aponta para o próprio membro (nunca limpa marcador false de colisão)
+    if self._firstNameCache and member and self._firstNameCache[oldFirst] == member then
         self._firstNameCache[oldFirst] = nil
     end
     self._allListCache = nil
@@ -273,8 +274,9 @@ end
 
 --- Busca um membro no banco de dados pelo nome.
 ---@param name string @Nome do membro a buscar
+---@param exactOnly boolean|nil @Se true, exige correspondência exata (nunca faz fallback em _firstNameCache)
 ---@return Member|nil @Retorna a entidade Member reconstituída ou nil se não encontrado
-function MemberRepository:findByName(name)
+function MemberRepository:findByName(name, exactOnly)
     if not name or name == "" or type(self._db.members) ~= "table" then
         return nil
     end
@@ -305,12 +307,21 @@ function MemberRepository:findByName(name)
         return byLower
     end
 
-    local byFirst = self._firstNameCache[cleanLower]
-    if byFirst then
-        return byFirst
+    if not exactOnly then
+        local byFirst = self._firstNameCache[cleanLower]
+        if byFirst then
+            return byFirst
+        end
     end
 
     return nil
+end
+
+--- Busca estritamente por nome completo exato (nome e sobrenome), sem fallback em _firstNameCache.
+---@param name string
+---@return Member|nil
+function MemberRepository:findByExactName(name)
+    return self:findByName(name, true)
 end
 
 --- Busca um membro no banco de dados pelo GUID do personagem.
@@ -380,17 +391,19 @@ function MemberRepository:delete(name)
     if self._cache then
         self._cache[name] = nil
     end
+    local cleanDel = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
     if self._lowerCache then
         self._lowerCache[name:lower()] = nil
+        self._lowerCache[cleanDel:lower()] = nil
     end
     if oldMember then
         local guid = oldMember.getGuid and oldMember:getGuid()
         if guid and self._guidCache and self._guidCache[guid] == oldMember then
             self._guidCache[guid] = nil
         end
-        local first = name:match("^(%S+)")
-        if first and self._firstNameCache and self._firstNameCache[first:lower()] == oldMember then
-            self._firstNameCache[first:lower()] = nil
+        local first = (cleanDel:match("^(%S+)") or cleanDel):lower()
+        if first ~= "" and self._firstNameCache and self._firstNameCache[first] == oldMember then
+            self._firstNameCache[first] = nil
         end
     end
     self._allListCache = nil

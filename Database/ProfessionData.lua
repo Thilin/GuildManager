@@ -763,37 +763,49 @@ function ProfessionData.normalizeText(txt)
     return s
 end
 
-for _, r in ipairs(RECIPES) do
-    -- Mescla metadados enriquecidos
-    local meta = ITEM_METADATA[r.id]
-    if meta then
-        r.itemId = meta.itemId
-        if meta.quality then r.quality = meta.quality end
-        if meta.source then r.source = meta.source end
-        if meta.stats then r.stats = meta.stats end
+local _indexesBuilt = false
+
+--- Constrói os índices auxiliares de receitas sob demanda (lazy init no 1º acesso, zero custo no login).
+local function ensureIndexesBuilt()
+    if _indexesBuilt then return end
+    _indexesBuilt = true
+
+    for _, r in ipairs(RECIPES) do
+        -- Mescla metadados enriquecidos
+        local meta = ITEM_METADATA and ITEM_METADATA[r.id]
+        if meta then
+            r.itemId = meta.itemId
+            if meta.quality then r.quality = meta.quality end
+            if meta.source then r.source = meta.source end
+            if meta.stats then r.stats = meta.stats end
+        end
+
+        RECIPES_BY_ID[r.id] = r
+        if r.itemId then
+            RECIPES_BY_ITEM_ID[r.itemId] = r
+        end
+        if RECIPES_BY_PROF[r.prof] then
+            table.insert(RECIPES_BY_PROF[r.prof], r)
+        end
+        if r.name then
+            local n1 = ProfessionData.normalizeText(r.name)
+            if n1 ~= "" then RECIPES_BY_NAME[n1] = r end
+        end
+        if r.namePT then
+            local n2 = ProfessionData.normalizeText(r.namePT)
+            if n2 ~= "" then RECIPES_BY_NAME[n2] = r end
+        end
     end
 
-    RECIPES_BY_ID[r.id] = r
-    if r.itemId then
-        RECIPES_BY_ITEM_ID[r.itemId] = r
-    end
-    if RECIPES_BY_PROF[r.prof] then
-        table.insert(RECIPES_BY_PROF[r.prof], r)
-    end
-    if r.name then
-        local n1 = ProfessionData.normalizeText(r.name)
-        if n1 ~= "" then RECIPES_BY_NAME[n1] = r end
-    end
-    if r.namePT then
-        local n2 = ProfessionData.normalizeText(r.namePT)
-        if n2 ~= "" then RECIPES_BY_NAME[n2] = r end
-    end
+    -- Libera a tabela auxiliar ITEM_METADATA após mesclagem para economizar RAM
+    ITEM_METADATA = nil
 end
 
 --- Retorna a lista de todas as receitas de uma profissão com deduplicação estrita (com cache em memória)
 ---@param profKey string
 ---@return table[]
 function ProfessionData.getRecipesForProfession(profKey)
+    ensureIndexesBuilt()
     if profKey and _recipesForProfCache[profKey] then
         return _recipesForProfCache[profKey]
     end
@@ -889,6 +901,7 @@ end
 ---@return table|nil
 function ProfessionData.getRecipeById(recipeId, profKey)
     if not recipeId then return nil end
+    ensureIndexesBuilt()
     local numId = tonumber(recipeId)
 
     -- 1. Busca por Spell ID no catálogo padrão
@@ -955,6 +968,7 @@ end
 ---@return table|nil
 function ProfessionData.getRecipeByItemId(itemId)
     if not itemId then return nil end
+    ensureIndexesBuilt()
     local num = tonumber(itemId)
     if num and RECIPES_BY_ITEM_ID[num] then return RECIPES_BY_ITEM_ID[num] end
     return RECIPES_BY_ITEM_ID[itemId]
@@ -965,6 +979,7 @@ end
 ---@param recipeData table
 function ProfessionData.registerDynamicRecipe(profKey, recipeData)
     if not profKey or not recipeData or not recipeData.id then return end
+    ensureIndexesBuilt()
 
     -- Não registra se já existe no catálogo padrão (por ID, ItemID ou Nome)
     local numId = tonumber(recipeData.id)
@@ -1191,7 +1206,11 @@ local function translateStatText(text)
 end
 
 local function translateStatList(list)
-    if not list or type(list) ~= "table" then return list end
+    if not list then return list end
+    if type(list) == "string" then
+        return translateStatText(list)
+    end
+    if type(list) ~= "table" then return list end
     local isPt = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale() == "ptBR")
     if isPt then return list end
     local out = {}

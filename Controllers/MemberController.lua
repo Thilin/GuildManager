@@ -460,24 +460,34 @@ function MemberController:initHooks()
                     self:registerAllHooks()
                 end
             elseif event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" then
+                if event == "PLAYER_GUILD_UPDATE" and arg1 and arg1 ~= "player" then
+                    return
+                end
+                local inCombat = (InCombatLockdown and InCombatLockdown()) or false
+                local inInstance = (IsInInstance and IsInInstance()) or false
+                if event == "PLAYER_GUILD_UPDATE" and inCombat then
+                    self._pendingRosterScanAfterCombat = true
+                    self._pendingEventLogAfterCombat = true
+                    return
+                end
                 if _G.GM and _G.GM.switchActiveGuild then
                     _G.GM.switchActiveGuild()
                 end
-                if C_ChatInfo and C_ChatInfo.RegisterAddonPrefix then
-                    pcall(C_ChatInfo.RegisterAddonPrefix, "GuildManager")
+                if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+                    pcall(C_ChatInfo.RegisterAddonMessagePrefix, "GuildManager")
                 elseif RegisterAddonMessagePrefix then
                     pcall(RegisterAddonMessagePrefix, "GuildManager")
                 end
                 self:hookInviteAPIs()
-                local inCombat = (InCombatLockdown and InCombatLockdown()) or false
-                local inInstance = (IsInInstance and IsInInstance()) or false
                 if IsInGuild and IsInGuild() then
                     if not inCombat and SetGuildRosterShowOffline and GetGuildRosterShowOffline and not GetGuildRosterShowOffline() then
                         pcall(SetGuildRosterShowOffline, true)
                     end
-                    if inInstance then
-                        -- Modo Hibernação em Instância: pausa scans de roster e event log enquanto estiver na masmorra/raide
-                        self._wasInInstance = true
+                    if inInstance or inCombat then
+                        -- Modo Hibernação em Instância ou Combate: pausa scans de roster e event log até sair
+                        if inInstance then
+                            self._wasInInstance = true
+                        end
                         self._pendingRosterScanAfterCombat = true
                         self._pendingEventLogAfterCombat = true
                     elseif self._wasInInstance then
@@ -573,7 +583,9 @@ function MemberController:initHooks()
                         end)
                     end
                 end
-                self:registerAllHooks()
+                if not inCombat then
+                    self:registerAllHooks()
+                end
             elseif event == "GUILD_ROSTER_UPDATE" then
                 if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
                     self._pendingRosterScanAfterCombat = true
@@ -610,11 +622,13 @@ function MemberController:initHooks()
                     end
                 end
             elseif event == "CHAT_MSG_SYSTEM" then
-                if arg1 and not isSecretValue(arg1) then
+                if not (InCombatLockdown and InCombatLockdown()) and arg1 and not isSecretValue(arg1) then
                     self:handleSystemChatMessage(arg1)
                 end
             elseif event == "CHAT_MSG_ADDON" then
-                if arg1 == "GuildManager" and arg2 and not isSecretValue(arg2) then
+                if not (InCombatLockdown and InCombatLockdown()) and not (IsInInstance and IsInInstance())
+                    and arg1 and not isSecretValue(arg1) and arg1 == "GuildManager"
+                    and arg2 and not isSecretValue(arg2) then
                     self:handleAddonChatMessage(arg1, arg2, arg3, arg4)
                 end
             elseif event == "GUILD_EVENT_LOG_UPDATE" then
@@ -730,6 +744,10 @@ function MemberController:initHooks()
         end
 
         if IsInGuild and IsInGuild() then
+            if InCombatLockdown and InCombatLockdown() then
+                print("|cffff9900[GuildManager]|r Não é possível abrir o painel de guilda durante combate.")
+                return
+            end
             local count = self._guildRosterService:scanRoster()
             local curL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
             print(string.format(curL["MEMBER_ROSTER_SYNCED_FMT"] or "|cff00ff00[GuildManager]|r Roster synchronized! %d member(s) in database.", count))
@@ -817,11 +835,14 @@ function MemberController:isGuildRelatedFrame(frame)
     local current = frame
     for _ = 1, 6 do
         if not current then break end
-        local name = current:GetName() or ""
+        if current.IsForbidden and current:IsForbidden() then
+            return false
+        end
+        local name = current.GetName and current:GetName() or ""
         if name:find("Guild") or name:find("Communities") or name:find("FriendsFrame") then
             return true
         end
-        current = current:GetParent()
+        current = current.GetParent and current:GetParent() or nil
     end
     return false
 end
@@ -851,6 +872,7 @@ function MemberController:hookCommunitiesUI()
         -- Ao abrir os detalhes do membro ao clicar
         if CommunitiesFrame.OpenGuildMemberDetailFrame then
             hooksecurefunc(CommunitiesFrame, "OpenGuildMemberDetailFrame", function(_, _, memberInfo)
+                if InCombatLockdown and InCombatLockdown() then return end
                 if memberInfo and memberInfo.name then
                     self:handleMemberClickByName(memberInfo.name)
                 end
@@ -933,6 +955,7 @@ function MemberController:hookClassicGuildFrame()
     if SetGuildRosterSelection and not self._rosterSelectionHooked then
         self._rosterSelectionHooked = true
         hooksecurefunc("SetGuildRosterSelection", function(index)
+            if InCombatLockdown and InCombatLockdown() then return end
             if index and index > 0 then
                 self:handleMemberClick(index)
             end
@@ -957,60 +980,78 @@ function MemberController:hookClassicGuildFrame()
     self:hookGuildRosterButtons()
 end
 
+local GUILD_BTN_NAMES = {}
+local GUILD_STATUS_BTN_NAMES = {}
+for i = 1, 25 do
+    GUILD_BTN_NAMES[i] = "GuildFrameButton" .. i
+    GUILD_STATUS_BTN_NAMES[i] = "GuildFrameGuildStatusButton" .. i
+end
+
 --- Hooka os botões visíveis de membros do painel clássico da Blizzard (usando tabela weak-key sem escrever no frame).
 function MemberController:hookGuildRosterButtons()
+    if self._allClassicButtonsHooked then return end
+    local hookedCount = 0
     for i = 1, 25 do
-        local btn = _G["GuildFrameButton" .. i]
-        if btn and not hookedBlizzardButtons[btn] then
-            hookedBlizzardButtons[btn] = true
+        local btn = _G[GUILD_BTN_NAMES[i]]
+        if btn then
+            hookedCount = hookedCount + 1
+            if not hookedBlizzardButtons[btn] then
+                hookedBlizzardButtons[btn] = true
 
-            btn:HookScript("OnEnter", function(b)
-                if InCombatLockdown and InCombatLockdown() then return end
-                local index = self:getButtonRosterIndex(b)
-                if index and index > 0 then
-                    self:handleMemberHover(index)
-                end
-            end)
+                btn:HookScript("OnEnter", function(b)
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    local index = self:getButtonRosterIndex(b)
+                    if index and index > 0 then
+                        self:handleMemberHover(index)
+                    end
+                end)
 
-            btn:HookScript("OnLeave", function()
-                if InCombatLockdown and InCombatLockdown() then return end
-                self:handleMemberLeave()
-            end)
+                btn:HookScript("OnLeave", function()
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    self:handleMemberLeave()
+                end)
 
-            btn:HookScript("OnClick", function(b)
-                if InCombatLockdown and InCombatLockdown() then return end
-                local index = self:getButtonRosterIndex(b)
-                if index and index > 0 then
-                    self:handleMemberClick(index)
-                end
-            end)
+                btn:HookScript("OnClick", function(b)
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    local index = self:getButtonRosterIndex(b)
+                    if index and index > 0 then
+                        self:handleMemberClick(index)
+                    end
+                end)
+            end
         end
 
-        local statusBtn = _G["GuildFrameGuildStatusButton" .. i]
-        if statusBtn and not hookedBlizzardButtons[statusBtn] then
-            hookedBlizzardButtons[statusBtn] = true
+        local statusBtn = _G[GUILD_STATUS_BTN_NAMES[i]]
+        if statusBtn then
+            hookedCount = hookedCount + 1
+            if not hookedBlizzardButtons[statusBtn] then
+                hookedBlizzardButtons[statusBtn] = true
 
-            statusBtn:HookScript("OnEnter", function(b)
-                if InCombatLockdown and InCombatLockdown() then return end
-                local index = self:getButtonRosterIndex(b)
-                if index and index > 0 then
-                    self:handleMemberHover(index)
-                end
-            end)
+                statusBtn:HookScript("OnEnter", function(b)
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    local index = self:getButtonRosterIndex(b)
+                    if index and index > 0 then
+                        self:handleMemberHover(index)
+                    end
+                end)
 
-            statusBtn:HookScript("OnLeave", function()
-                if InCombatLockdown and InCombatLockdown() then return end
-                self:handleMemberLeave()
-            end)
+                statusBtn:HookScript("OnLeave", function()
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    self:handleMemberLeave()
+                end)
 
-            statusBtn:HookScript("OnClick", function(b)
-                if InCombatLockdown and InCombatLockdown() then return end
-                local index = self:getButtonRosterIndex(b)
-                if index and index > 0 then
-                    self:handleMemberClick(index)
-                end
-            end)
+                statusBtn:HookScript("OnClick", function(b)
+                    if InCombatLockdown and InCombatLockdown() then return end
+                    local index = self:getButtonRosterIndex(b)
+                    if index and index > 0 then
+                        self:handleMemberClick(index)
+                    end
+                end)
+            end
         end
+    end
+    if hookedCount >= 26 then
+        self._allClassicButtonsHooked = true
     end
 end
 
@@ -1489,6 +1530,12 @@ function MemberController:broadcastInvite(targetName, recruiterName)
     if not IsInGuild or not IsInGuild() then
         return
     end
+    if InCombatLockdown and InCombatLockdown() then
+        return
+    end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+        return
+    end
     local payload = string.format("INVITE:%s:%s", targetName, recruiterName)
     if _G.ChatThrottleLib and _G.ChatThrottleLib.SendAddonMessage then
         pcall(_G.ChatThrottleLib.SendAddonMessage, _G.ChatThrottleLib, "NORMAL", "GuildManager", payload, "GUILD")
@@ -1529,6 +1576,7 @@ function MemberController:handleSystemChatMessage(message)
     local msgLower = message:lower()
     if not (msgLower:find("guild", 1, true)
         or msgLower:find("promov", 1, true)
+        or msgLower:find("promot", 1, true)
         or msgLower:find("rebaix", 1, true)
         or msgLower:find("demot", 1, true)
         or msgLower:find("expuls", 1, true)
@@ -2577,6 +2625,18 @@ function MemberController:handleAddonChatMessage(prefix, msg, channel, sender)
                 cleanRecruiter = self._memberService:resolveRecruiterFullName(cleanRecruiter)
             end
             local currentTime = getNow()
+            -- Poda TTL / teto de segurança em _pendingInvites para evitar crescimento ilimitado via CHAT_MSG_ADDON
+            local invCount = 0
+            for k, v in pairs(self._pendingInvites) do
+                if type(v) ~= "table" or (currentTime - (v.time or 0)) > 1800 then
+                    self._pendingInvites[k] = nil
+                else
+                    invCount = invCount + 1
+                end
+            end
+            if invCount >= 200 then
+                self._pendingInvites = {}
+            end
             local targetLower = cleanTarget:lower()
             local targetFirst = extractFirstNameLower(cleanTarget)
             local entry = {
@@ -2743,7 +2803,20 @@ end
 --- registrar expulsões (KICK) e registrar saídas voluntárias do passado (LEFT).
 function MemberController:checkGuildEventLog()
     self._guildEventLogLoaded = true
-    if _G.GM_DB then
+    -- Armazena eventos processados NA PARTIÇÃO DA GUILDA ATIVA (evita poda da Guilda A apagar histórico da Guilda B)
+    local activeGuildDb = (_G.GM and _G.GM.database and _G.GM.database.getActiveDatabase and _G.GM.database:getActiveDatabase()) or nil
+    if type(activeGuildDb) == "table" then
+        if type(activeGuildDb.processedGuildEvents) ~= "table" then
+            activeGuildDb.processedGuildEvents = {}
+            -- Migra de forma não-destrutiva chaves legadas da raiz apenas na 1ª vez
+            if _G.GM_DB and type(_G.GM_DB.processedGuildEvents) == "table" then
+                for k, v in pairs(_G.GM_DB.processedGuildEvents) do
+                    activeGuildDb.processedGuildEvents[k] = (type(v) == "table") and { unpack(v) } or v
+                end
+            end
+        end
+        self._processedEventLogKeys = activeGuildDb.processedGuildEvents
+    elseif _G.GM_DB then
         _G.GM_DB.processedGuildEvents = _G.GM_DB.processedGuildEvents or {}
         self._processedEventLogKeys = _G.GM_DB.processedGuildEvents
     else
@@ -2751,8 +2824,8 @@ function MemberController:checkGuildEventLog()
     end
 
     local store = self._processedEventLogKeys
-    if not self._processedEventsMigrated then
-        self._processedEventsMigrated = true
+    if store ~= self._migratedProcessedStore then
+        self._migratedProcessedStore = store
         migrateLegacyProcessedEvents(store)
     end
 

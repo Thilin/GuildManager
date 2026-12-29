@@ -77,9 +77,13 @@ local FULL_NAME_CACHE_TTL = 60.0 -- TTL do cache de nome local (inclusive para j
 local IDLE_HEARTBEAT = 5.0    -- Intervalo de heartbeat quando o jogador está parado (5.0s)
 local PEER_TIMEOUT = 45.0     -- Tempo sem sinal para considerar o jogador offline (45s)
 
---- Envia mensagem de addon com suporte a ChatThrottleLib para proteção total contra limite de mensagens
+--- Envia mensagem de addon com suporte a ChatThrottleLib e guarda contra InCombatLockdown / InChatMessagingLockdown
 local function safeSendAddonMessage(prefix, text, channel, target, prio)
     if not prefix or not text or not channel then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+        return
+    end
     prio = prio or "NORMAL"
     if _G.ChatThrottleLib and _G.ChatThrottleLib.SendAddonMessage then
         pcall(_G.ChatThrottleLib.SendAddonMessage, _G.ChatThrottleLib, prio, prefix, text, channel, target)
@@ -185,16 +189,22 @@ function LocationService:getPeer(name)
         end
     end
 
-    -- Se o nome tiver sobrenome ("Killuah Zaviror"), tenta pelo primeiro nome ("Killuah") se nÃ£o houver ambiguidade
-    local first = clean:match("^(%S+)")
-    if first and first ~= clean then
-        local firstLower = first:lower()
+    -- Só usa fallback por primeiro nome quando o nome buscado não possui sobrenome E existe exatamente 1 peer único correspondente
+    if not clean:find("%s") then
+        local firstLower = lower
+        local matchedPeer = nil
         for pName, p in pairs(self._peers) do
             local pFirst = pName:match("^(%S+)")
             if (pFirst and pFirst:lower() == firstLower) or pName:lower() == firstLower then
-                return p
+                if not matchedPeer then
+                    matchedPeer = p
+                elseif matchedPeer ~= p then
+                    -- Homônimos ativos com o mesmo primeiro nome: retorna nil para evitar colisão
+                    return nil
+                end
             end
         end
+        return matchedPeer
     end
 
     return nil
@@ -243,7 +253,6 @@ function LocationService:touchPeer(peerName, extraData)
             lastSeen = now,
             lastSeenClock = time and time() or 0,
         }
-        self._peers[clean] = peerData
         self._peers[resolvedName] = peerData
         self:notifyListeners("PEER_UPDATE", resolvedName, peerData)
         self:notifyListeners("PEER_LIST_CHANGED")
@@ -580,6 +589,18 @@ function LocationService:sendPosition(force)
     local minThrottle = force and 0.5 or 1.0
     if (now - self._lastSendTime) < minThrottle then return end
 
+    -- Otimização AFK/parado: com WorldMap fechado e velocidade 0, evita chamar C_Map / alocar Vector2D a cada 0.75s
+    if not force then
+        local mapOpen = WorldMapFrame and WorldMapFrame:IsShown()
+        if not mapOpen and self._lastSentX and self._lastSentX >= 0 then
+            local speed = GetUnitSpeed and GetUnitSpeed("player") or nil
+            if speed == 0 and (now - (self._lastPosPollTime or 0)) < 5.0 then
+                return
+            end
+        end
+    end
+    self._lastPosPollTime = now
+
     local mapID, x, y, facing = self:getLocalPosition()
     mapID = mapID or 0
     x = x or 0
@@ -668,7 +689,17 @@ end
 ---@return boolean
 function LocationService:isSelf(sender, rawFullName)
     if not sender or sender == "" then return true end
-    if UnitIsUnit and UnitIsUnit(sender, "player") then return true end
+    local senderClean = sender:match("^([^-]+)") or sender
+    senderClean = senderClean:match("^%s*(.-)%s*$") or senderClean
+
+    if UnitIsUnit then
+        local ok1, u1 = pcall(UnitIsUnit, sender, "player")
+        if ok1 and u1 == true then return true end
+        if senderClean ~= sender then
+            local ok2, u2 = pcall(UnitIsUnit, senderClean, "player")
+            if ok2 and u2 == true then return true end
+        end
+    end
 
     local myName = self._myPlayerName
     if not myName and UnitName then
@@ -676,9 +707,6 @@ function LocationService:isSelf(sender, rawFullName)
         self._myPlayerName = myName
     end
     local myFullName = self:getLocalPlayerFullName()
-
-    local senderClean = sender:match("^([^-]+)") or sender
-    senderClean = senderClean:match("^%s*(.-)%s*$") or senderClean
 
     local sLower = senderClean:lower()
     local mLower = (myName or ""):lower()
@@ -697,19 +725,19 @@ function LocationService:isSelf(sender, rawFullName)
         end
     end
 
-    -- 2. Se ambos tÃªm nome e sobrenome, valida obrigatoriamente nome e sobrenome
+    -- 2. Se ambos têm nome e sobrenome, valida obrigatoriamente nome e sobrenome
     if mfLower ~= "" and mfLower:find("%s") and sLower:find("%s") then
         return sLower == mfLower
     end
 
-    -- 3. Se o remetente tem nome e sobrenome e compara com o nome completo local
+    -- 3. Se o remetente confere exatamente com o nome completo local
     if mfLower ~= "" and sLower == mfLower then
         return true
     end
 
-    -- 4. Se o remetente nÃ£o tem sobrenome e confere com o primeiro nome do jogador local
-    -- Importante: sÃ³ considera igual se o jogador local tambÃ©m nÃ£o tiver sobrenome
-    if mLower ~= "" and not sLower:find("%s") and not mfLower:find("%s") and sLower == mLower then
+    -- 4. Se o sender da Blizzard (UnitName único no reino) confere com UnitName("player") local
+    -- (cobre jogador solo cujo nome no roster tem sobrenome RP, mas CHAT_MSG_ADDON entrega UnitName sem sobrenome)
+    if mLower ~= "" and sLower == mLower then
         return true
     end
 
@@ -743,12 +771,12 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
     local senderClean = sender:match("^([^-]+)") or sender
     senderClean = senderClean:match("^%s*(.-)%s*$") or senderClean
 
-    -- Se for sinal vindo do GM_SYNC, registra a presenÃ§a deste usuÃ¡rio imediatamente
+    -- Se for sinal vindo do GM_SYNC, só extrai versão em LOGIN/HELLO (SyncService já registra touchPeer nos demais pacotes)
     if pUpper == SYNC_PREFIX then
-        if not self:isSelf(sender, senderClean) then
+        if (message:find("^LOGIN~") or message:find("^HELLO~")) and not self:isSelf(sender) then
             local extra = nil
-            local syncTag, _, syncVer = strsplit("~", message)
-            if (syncTag == "LOGIN" or syncTag == "HELLO") and syncVer and not isSecretValue(syncVer) then
+            local _, _, syncVer = strsplit("~", message)
+            if syncVer and not isSecretValue(syncVer) then
                 local cleanVer = sanitizeVersionString(syncVer)
                 if cleanVer ~= "" then
                     extra = { addonVersion = cleanVer }
@@ -864,18 +892,24 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             end
         end
 
-        local isNewPeer = (self._peers[finalName] == nil and self._peers[senderClean] == nil)
-        local peerData = self._peers[finalName] or self._peers[senderClean]
-        local nameChanged = false
+        local peerData = self._peers[finalName]
+        local migratedFromShort = false
+        if not peerData and finalName ~= senderClean then
+            local shortPeer = self._peers[senderClean]
+            if shortPeer and (shortPeer.fullName == senderClean or shortPeer.name == senderClean) then
+                peerData = shortPeer
+                self._peers[senderClean] = nil
+                migratedFromShort = true
+            end
+        end
+        local isNewPeer = (peerData == nil)
+        local nameChanged = migratedFromShort
         if peerData then
             local prevFullName = peerData.fullName or peerData.name
             if prevFullName and prevFullName ~= "" and prevFullName ~= finalName then
                 nameChanged = true
-                if self._peers[prevFullName] == peerData and prevFullName ~= senderClean then
+                if self._peers[prevFullName] == peerData then
                     self._peers[prevFullName] = nil
-                end
-                if peerData.name and self._peers[peerData.name] == peerData and peerData.name ~= senderClean and peerData.name ~= finalName then
-                    self._peers[peerData.name] = nil
                 end
             end
             peerData.name = finalName
@@ -919,7 +953,6 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             }
         end
 
-        self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
         if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
             _G.GM.activityService:recordAddonActive(finalName, peerData.addonVersion, peerData.classFile)
@@ -931,6 +964,7 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
 
     -- Parsing do payload formato legado LOC:version:name:x:y:mapID:worldX:worldY:instanceID:class:level:zone
     elseif tag == "LOC" then
+        if self:isSelf(sender) then return end
         local _, rawLocVer, _, rawX, rawY, rawMapID, _, _, _, classToken, rawLevel, rawZone = strsplit(":", message)
         local cleanLocVer = (rawLocVer and not isSecretValue(rawLocVer)) and sanitizeVersionString(rawLocVer) or ""
         if cleanLocVer ~= "" and not cleanLocVer:find("%.") then
@@ -947,18 +981,24 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
                 finalName = resolved
             end
         end
-        local isNewPeer = (self._peers[finalName] == nil and self._peers[senderClean] == nil)
-        local peerData = self._peers[finalName] or self._peers[senderClean]
-        local nameChanged = false
+        local peerData = self._peers[finalName]
+        local migratedFromShort = false
+        if not peerData and finalName ~= senderClean then
+            local shortPeer = self._peers[senderClean]
+            if shortPeer and (shortPeer.fullName == senderClean or shortPeer.name == senderClean) then
+                peerData = shortPeer
+                self._peers[senderClean] = nil
+                migratedFromShort = true
+            end
+        end
+        local isNewPeer = (peerData == nil)
+        local nameChanged = migratedFromShort
         if peerData then
             local prevFullName = peerData.fullName or peerData.name
             if prevFullName and prevFullName ~= "" and prevFullName ~= finalName then
                 nameChanged = true
-                if self._peers[prevFullName] == peerData and prevFullName ~= senderClean then
+                if self._peers[prevFullName] == peerData then
                     self._peers[prevFullName] = nil
-                end
-                if peerData.name and self._peers[peerData.name] == peerData and peerData.name ~= senderClean and peerData.name ~= finalName then
-                    self._peers[peerData.name] = nil
                 end
             end
             peerData.name = finalName
@@ -1002,7 +1042,6 @@ function LocationService:onAddonMessage(prefix, message, channel, sender)
             }
         end
 
-        self._peers[senderClean] = peerData
         self._peers[finalName] = peerData
         if _G.GM and _G.GM.activityService and _G.GM.activityService.recordAddonActive then
             _G.GM.activityService:recordAddonActive(finalName, peerData.addonVersion, peerData.classFile)
@@ -1112,9 +1151,10 @@ function LocationService:initHooks()
     local frame = CreateFrame("Frame")
     frame:RegisterEvent("PLAYER_LOGIN")
     frame:RegisterEvent("PLAYER_ENTERING_WORLD")
-    frame:RegisterEvent("CHAT_MSG_ADDON")
-    frame:RegisterEvent("GROUP_ROSTER_UPDATE")
     frame:RegisterEvent("PLAYER_GUILD_UPDATE")
+    frame:RegisterEvent("PLAYER_LEVEL_UP")
+    frame:RegisterEvent("PLAYER_REGEN_DISABLED")
+    frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
     local function setupSession()
         if self._sessionInitialized then return end
@@ -1133,13 +1173,79 @@ function LocationService:initHooks()
         self:ensureGlobalChannels()
     end
 
+    local purgeAccum = 0
+    local function runLocationTick(stepSeconds)
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        self:sendPosition(false)
+
+        -- Animação em tempo real para peer de teste se ativo
+        local testPeer = self._peers["AventureiroTeste"]
+        if testPeer and testPeer.isTest then
+            local now = GetTime and GetTime() or 0
+            testPeer.lastSeen = now
+            local t = now * 0.9
+            testPeer.x = testPeer.baseX + math.sin(t) * 0.005
+            testPeer.y = testPeer.baseY + math.cos(t) * 0.005
+            testPeer.facing = (t + math.pi / 2) % (2 * math.pi)
+            self:notifyListeners("PEER_UPDATE", "AventureiroTeste", testPeer)
+        end
+
+        purgeAccum = purgeAccum + stepSeconds
+        if purgeAccum >= 5.0 then
+            purgeAccum = 0
+            self:purgeExpiredPeers()
+        end
+    end
+
+    local function syncCombatAndInstanceState()
+        local shouldHibernate = (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance())
+        if shouldHibernate then
+            if self._addonMsgRegistered then
+                pcall(frame.UnregisterEvent, frame, "CHAT_MSG_ADDON")
+                self._addonMsgRegistered = false
+            end
+            if self._posTicker then
+                self._posTicker:Cancel()
+                self._posTicker = nil
+            end
+            if not (C_Timer and C_Timer.NewTicker) then
+                frame:Hide()
+            end
+        else
+            if not self._addonMsgRegistered then
+                pcall(frame.RegisterEvent, frame, "CHAT_MSG_ADDON")
+                self._addonMsgRegistered = true
+            end
+            if C_Timer and C_Timer.NewTicker then
+                if not self._posTicker then
+                    self._posTicker = C_Timer.NewTicker(0.75, function()
+                        runLocationTick(0.75)
+                    end)
+                end
+            else
+                frame:Show()
+            end
+        end
+    end
+
     frame:SetScript("OnEvent", function(_, event, ...)
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
             self:invalidateLocalPlayerFullNameCache()
             setupSession()
+            syncCombatAndInstanceState()
         elseif event == "PLAYER_GUILD_UPDATE" then
-            self:invalidateLocalPlayerFullNameCache()
-            self._cachedGuild = nil
+            local unitArg = ...
+            if not unitArg or unitArg == "player" then
+                self:invalidateLocalPlayerFullNameCache()
+                self._cachedGuild = nil
+            end
+        elseif event == "PLAYER_LEVEL_UP" then
+            local newLvl = ...
+            self._cachedLevel = tonumber(newLvl) or nil
+        elseif event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" then
+            syncCombatAndInstanceState()
         elseif event == "CHAT_MSG_ADDON" then
             local prefix, msg, ch, sender = ...
             self:onAddonMessage(prefix, msg, ch, sender)
@@ -1151,45 +1257,20 @@ function LocationService:initHooks()
         setupSession()
     end
 
-    -- Loop de verificação suave (0.75s) e expiração periódica
-    local ticker = 0
-    local purgeTicker = 0
-
-    frame:SetScript("OnUpdate", function(_, elapsed)
-        if InCombatLockdown and InCombatLockdown() then
-            return
-        end
-
-        local inInstance = IsInInstance and IsInInstance()
-        ticker = ticker + elapsed
-        purgeTicker = purgeTicker + elapsed
-
-        if not inInstance and ticker >= 0.75 then
-            ticker = 0
-            self:sendPosition(false)
-        elseif inInstance and ticker >= 0.75 then
-            ticker = 0
-        end
-
-        -- Animação em tempo real para peer de teste se ativo
-        local testPeer = not inInstance and self._peers["AventureiroTeste"]
-        if testPeer and testPeer.isTest then
-            local now = GetTime and GetTime() or 0
-            testPeer.lastSeen = now
-            local t = now * 0.9
-            testPeer.x = testPeer.baseX + math.sin(t) * 0.005
-            testPeer.y = testPeer.baseY + math.cos(t) * 0.005
-            testPeer.facing = (t + math.pi / 2) % (2 * math.pi)
-            self:notifyListeners("PEER_UPDATE", "AventureiroTeste", testPeer)
-        end
-
-        if purgeTicker >= 5.0 then
-            purgeTicker = 0
-            self:purgeExpiredPeers()
-        end
-    end)
+    if not (C_Timer and C_Timer.NewTicker) then
+        local ticker = 0
+        frame:SetScript("OnUpdate", function(_, elapsed)
+            ticker = ticker + elapsed
+            if ticker >= 0.75 then
+                local dt = ticker
+                ticker = 0
+                runLocationTick(dt)
+            end
+        end)
+    end
 
     self._eventFrame = frame
+    syncCombatAndInstanceState()
 end
 
 --- Limpa todos os peers conhecidos e invalida o cache da guilda (usado na troca de guilda ou personagem)

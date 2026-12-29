@@ -146,7 +146,7 @@ function RewardView:new()
     instance._onDeleteItemCallback = nil
     instance._onMemberClickCallback = nil
 
-    instance:createUI()
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -1350,6 +1350,8 @@ function RewardView:switchSubTab(subTab, skipRefresh)
         if isHist then self._histSearchEB:Show() else self._histSearchEB:Hide() end
     end
 
+    if not self._frame then return end
+
     self:updateSubTabButtonsVisual()
     if not skipRefresh then
         if (isDash or isHist) and self._onRefreshCallback and self:isShown() then
@@ -1436,6 +1438,7 @@ function RewardView:applyHistoryFilters()
 end
 
 function RewardView:renderHistoryRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._historyFiltered or {}
 
@@ -2097,6 +2100,7 @@ function RewardView:setData(items, canManage, dashData, historyList)
     if historyList then
         self._historyList = historyList
     end
+    if not self._frame then return end
     self:updatePermissionVisual()
     if self._activeSubTab == "DASHBOARD" then
         self:applyDashboardFilters()
@@ -2268,6 +2272,7 @@ function RewardView:renderColumnRows(colObj)
 end
 
 function RewardView:updateLocale(skipRender)
+    if not self._frame then return end
     local curL = getCurL()
     if self._titleText then self._titleText:SetText(curL["REWARDS_TITLE"] or "|cffffd200CONFIGURAÇÃO DE REWARDS|r") end
     if self._subtitleText then self._subtitleText:SetText("|cffaaaaaa" .. (curL["REWARDS_SUBTITLE"] or "Cadastre Ganhos e Despesas aplicados aos membros da guilda") .. "|r") end

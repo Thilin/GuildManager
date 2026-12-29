@@ -634,12 +634,38 @@ function MemberService:processRosterMember(rosterData)
     end
     local pendingRecruiter = self:getPendingRecruiter(rosterData.name)
     local isReturningMember = false
+    local isDirty = false
 
     if member then
         if self:isRecentlyLeft(member:getName()) then
             -- O membro acabou de ser expulso ou sair da guilda (delay de propagação do cache da Blizzard).
             -- NÃO processa dados de nível, cargo, reativação ou log de retorno!
             return member
+        end
+
+        -- Dirty check O(1): verifica se algum campo do roster efetivamente mudou antes de regravar e incrementar _revision
+        local prevOnline = (member.isOnline and member:isOnline() == true) or false
+        local newOnline = (rosterData.isOnline == true)
+        local hasNewGuid = (rosterData.guid and rosterData.guid ~= "")
+        local officerNoteChanged = (rosterData.officerNote ~= nil) and ((member:getOfficerNote() or "") ~= (rosterData.officerNote or ""))
+        if (member:getName() or "") ~= (rosterData.name or "")
+            or (hasNewGuid and (member:getGuid() or "") ~= rosterData.guid)
+            or (tonumber(member:getLevel()) or 1) ~= (tonumber(rosterData.level) or 1)
+            or (member:getRankName() or "") ~= (rosterData.rankName or "")
+            or (tonumber(member:getRankIndex()) or 0) ~= (tonumber(rosterData.rankIndex) or 0)
+            or (member:getZone() or "") ~= (rosterData.zone or "")
+            or prevOnline ~= newOnline
+            or (member:getLastOnline() or "") ~= (rosterData.lastOnline or "")
+            or (member:getStatus() or 0) ~= (rosterData.status or 0)
+            or (member:getClass() or "") ~= (rosterData.class or "")
+            or (rosterData.classDisplayName and rosterData.classDisplayName ~= "" and (member._classDisplayName or "") ~= rosterData.classDisplayName)
+            or (rosterData.achievementPoints ~= nil and (tonumber(member._achievementPoints) or 0) ~= (tonumber(rosterData.achievementPoints) or 0))
+            or (rosterData.achievementRank ~= nil and (tonumber(member._achievementRank) or 0) ~= (tonumber(rosterData.achievementRank) or 0))
+            or (member:getPublicNote() or "") ~= (rosterData.publicNote or "")
+            or officerNoteChanged
+            or ((rosterData.race or "") ~= "" and (member:getRace() or "") ~= (rosterData.race or ""))
+            or not member:isInGuild() then
+            isDirty = true
         end
 
         local oldLevel = member:getLevel()
@@ -715,10 +741,17 @@ function MemberService:processRosterMember(rosterData)
                 self._logService:logPublicNoteChange(member, oldPublicNote, newPublicNote)
             end
 
-            local oldOfficerNote = member:getOfficerNote() or ""
-            local newOfficerNote = rosterData.officerNote or ""
-            if oldOfficerNote ~= newOfficerNote then
-                self._logService:logOfficerNoteChange(member, oldOfficerNote, newOfficerNote)
+            if rosterData.officerNote ~= nil then
+                local canViewOfficer = (CanViewOfficerNote and CanViewOfficerNote() == true)
+                    or (C_GuildInfo and C_GuildInfo.CanViewOfficerNote and C_GuildInfo.CanViewOfficerNote() == true)
+                    or (IsGuildLeader and IsGuildLeader() == true)
+                if canViewOfficer then
+                    local oldOfficerNote = member:getOfficerNote() or ""
+                    local newOfficerNote = rosterData.officerNote or ""
+                    if oldOfficerNote ~= newOfficerNote then
+                        self._logService:logOfficerNoteChange(member, oldOfficerNote, newOfficerNote)
+                    end
+                end
             end
         end
 
@@ -740,7 +773,9 @@ function MemberService:processRosterMember(rosterData)
 
         -- Atualiza o recrutador:
         -- Em retorno (re-recrutamento), sempre sobrescreve o recrutador antigo pelo atual ou limpa para aguardar o log da Blizzard.
+        local prevRecruiterVal = member:getRecruiter() or ""
         if isReturning then
+            isDirty = true
             if pendingRecruiter and pendingRecruiter ~= "" then
                 member:setRecruiter(self:resolveRecruiterFullName(pendingRecruiter))
                 self:clearPendingRecruiter(member:getName())
@@ -755,7 +790,7 @@ function MemberService:processRosterMember(rosterData)
                     pcall(QueryGuildEventLog)
                 end
             end
-        elseif member:getRecruiter() == "" then
+        elseif prevRecruiterVal == "" then
             if pendingRecruiter and pendingRecruiter ~= "" then
                 member:setRecruiter(self:resolveRecruiterFullName(pendingRecruiter))
                 self:clearPendingRecruiter(member:getName())
@@ -764,13 +799,15 @@ function MemberService:processRosterMember(rosterData)
             end
         else
             -- Se o recrutador atual possui apenas o primeiro nome (sem sobrenome), tenta atualizar para o nome completo
-            local curRec = member:getRecruiter()
-            if not curRec:find("%s") then
-                local full = self:resolveRecruiterFullName(curRec)
-                if full ~= curRec then
+            if not prevRecruiterVal:find("%s") then
+                local full = self:resolveRecruiterFullName(prevRecruiterVal)
+                if full ~= prevRecruiterVal then
                     member:setRecruiter(full)
                 end
             end
+        end
+        if (member:getRecruiter() or "") ~= prevRecruiterVal then
+            isDirty = true
         end
 
         -- Se o membro retornou para a guilda, registra o log de REJOINED
@@ -819,6 +856,7 @@ function MemberService:processRosterMember(rosterData)
         end
 
         member = Member:new(rosterData)
+        isDirty = true
 
         -- Se o banco já possuía membros sincronizados anteriormente, significa que este novo membro
         -- entrou/foi recrutado para a guilda enquanto o jogador esteve offline.
@@ -827,7 +865,9 @@ function MemberService:processRosterMember(rosterData)
         end
     end
 
-    self._repository:save(member)
+    if isDirty then
+        self._repository:save(member)
+    end
     if member and isReturningMember and IsGuildLeader and IsGuildLeader() then
         self:notifyCustomDataChanged(member)
     end
@@ -861,7 +901,8 @@ function MemberService:reconcileGuildMembers(activeRosterNames, activeRosterGuid
         if not inRoster and guid ~= "" and activeRosterGuids then
             inRoster = activeRosterGuids[guid]
         end
-        if not inRoster then
+        -- Só faz fallback por primeiro nome quando o membro NÃO possui sobrenome (jamais confunde "Ana Silva" com "Ana")
+        if not inRoster and not (memberName and memberName:find("%s")) then
             local firstName = memberName:match("^(%S+)") or memberName
             inRoster = activeRosterNames[firstName] or activeRosterNames[firstName:lower()]
         end
@@ -1230,6 +1271,17 @@ end
 --- Retorna um membro pelo GUID do personagem.
 ---@param guid string
 ---@return Member|nil
+--- Busca um membro estritamente por nome completo exato (sem fallback de primeiro nome).
+---@param name string
+---@return Member|nil
+function MemberService:getMemberExact(name)
+    if not name or name == "" or not self._repository then return nil end
+    if self._repository.findByExactName then
+        return self._repository:findByExactName(name)
+    end
+    return self._repository:findByName(name, true)
+end
+
 function MemberService:getMemberByGuid(guid)
     if not guid or guid == "" then return nil end
     return self._repository:findByGuid(guid)
@@ -1287,15 +1339,17 @@ function MemberService:getAltFamily(member)
             local mLower = mClean:lower()
             memberByName[mLower] = m
             local firstName = (mClean:match("^(%S+)") or mClean):lower()
-            if not firstNameMap[firstName] then
+            if firstNameMap[firstName] == nil then
                 firstNameMap[firstName] = mLower
+            elseif firstNameMap[firstName] ~= mLower then
+                firstNameMap[firstName] = false
             end
         end
     end
 
     if not memberByName[rootLower] then
         local first = (rootClean:match("^(%S+)") or rootClean):lower()
-        if firstNameMap[first] then
+        if not rootClean:find("%s") and type(firstNameMap[first]) == "string" then
             rootLower = firstNameMap[first]
         else
             memberByName[rootLower] = member
@@ -1314,7 +1368,8 @@ function MemberService:getAltFamily(member)
                     if type(altName) == "string" and altName ~= "" then
                         local aClean = (altName:match("^[^-]+") or altName):match("^%s*(.-)%s*$") or altName
                         local aLower = aClean:lower()
-                        local targetLower = memberByName[aLower] and aLower or (firstNameMap[aLower] or nil)
+                        local uniqueFirstTarget = (not aClean:find("%s") and type(firstNameMap[aLower]) == "string") and firstNameMap[aLower] or nil
+                        local targetLower = (memberByName[aLower] and aLower) or uniqueFirstTarget
                         if targetLower and targetLower ~= mLower then
                             adj[mLower] = adj[mLower] or {}
                             adj[mLower][targetLower] = true
@@ -1392,8 +1447,11 @@ function MemberService:healAltFamilyConsistency()
             local mLower = mClean:lower()
             memberByName[mLower] = m
             local firstName = (mClean:match("^(%S+)") or mClean):lower()
-            if not firstNameMap[firstName] then
+            if firstNameMap[firstName] == nil then
                 firstNameMap[firstName] = mLower
+            elseif firstNameMap[firstName] ~= mLower then
+                -- Múltiplos membros compartilham o mesmo primeiro nome: marca como ambíguo para jamais fundir famílias
+                firstNameMap[firstName] = false
             end
         end
     end
@@ -1410,7 +1468,8 @@ function MemberService:healAltFamilyConsistency()
                     if type(altName) == "string" and altName ~= "" then
                         local aClean = (altName:match("^[^-]+") or altName):match("^%s*(.-)%s*$") or altName
                         local aLower = aClean:lower()
-                        local targetLower = memberByName[aLower] and aLower or (firstNameMap[aLower] or nil)
+                        local uniqueFirstTarget = (not aClean:find("%s") and type(firstNameMap[aLower]) == "string") and firstNameMap[aLower] or nil
+                        local targetLower = (memberByName[aLower] and aLower) or uniqueFirstTarget
                         if targetLower and targetLower ~= mLower then
                             adj[mLower] = adj[mLower] or {}
                             adj[mLower][targetLower] = true
@@ -1451,32 +1510,33 @@ function MemberService:healAltFamilyConsistency()
                     end
                 end
 
-                -- Se a família possui mais de 1 membro, harmoniza
+                -- Se a família possui mais de 1 membro, harmoniza (sempre priorizando membros ATIVOS na guilda para Main)
                 if #component > 1 then
-                    -- Determina o Main único
+                    local function isBetterMain(cand, cur)
+                        if not cur then return true end
+                        local candIn = (not cand.isInGuild or cand:isInGuild() == true)
+                        local curIn = (not cur.isInGuild or cur:isInGuild() == true)
+                        if candIn ~= curIn then return candIn end
+                        local candRank = cand:getRankIndex() or 99
+                        local curRank = cur:getRankIndex() or 99
+                        if candRank ~= curRank then return candRank < curRank end
+                        return (cand:getLevel() or 0) > (cur:getLevel() or 0)
+                    end
+
+                    -- Determina o Main único (ex-membro nunca vence membro ativo)
                     local mainMember = nil
                     for _, mem in ipairs(component) do
-                        if mem:isMain() then
-                            if not mainMember then
-                                mainMember = mem
-                            else
-                                local curRank = mem:getRankIndex() or 99
-                                local mainRank = mainMember:getRankIndex() or 99
-                                if curRank < mainRank or (curRank == mainRank and (mem:getLevel() or 0) > (mainMember:getLevel() or 0)) then
-                                    mainMember = mem
-                                end
-                            end
+                        if mem:isMain() and isBetterMain(mem, mainMember) then
+                            mainMember = mem
                         end
                     end
 
-                    if not mainMember then
-                        table.sort(component, function(a, b)
-                            local curRankA = a:getRankIndex() or 99
-                            local curRankB = b:getRankIndex() or 99
-                            if curRankA ~= curRankB then return curRankA < curRankB end
-                            return (a:getLevel() or 0) > (b:getLevel() or 0)
-                        end)
-                        mainMember = component[1]
+                    if not mainMember or (mainMember.isInGuild and not mainMember:isInGuild()) then
+                        for _, mem in ipairs(component) do
+                            if isBetterMain(mem, mainMember) then
+                                mainMember = mem
+                            end
+                        end
                     end
 
                     local mainNameLower = (mainMember:getName() or ""):lower()

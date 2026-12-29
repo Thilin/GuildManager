@@ -92,7 +92,14 @@ function CraftOrderRepository:save(order)
         self._db.craftOrders = {}
     end
 
-    self._db.craftOrders[id] = order:serialize()
+    local serialized = order:serialize()
+    if shouldPurgeRawOrder(serialized, getCurrentTimestamp()) then
+        self._db.craftOrders[id] = nil
+        self._cache[id] = nil
+        return true
+    end
+
+    self._db.craftOrders[id] = serialized
     self._cache[id] = order
     return true
 end
@@ -170,9 +177,12 @@ end
 ---@return number
 function CraftOrderRepository:count()
     if type(self._db.craftOrders) ~= "table" then return 0 end
+    local now = getCurrentTimestamp()
     local count = 0
-    for _ in pairs(self._db.craftOrders) do
-        count = count + 1
+    for _, raw in pairs(self._db.craftOrders) do
+        if not shouldPurgeRawOrder(raw, now) then
+            count = count + 1
+        end
     end
     return count
 end

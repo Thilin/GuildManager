@@ -221,7 +221,7 @@ function Member:getLastOnline()
         if d then return d .. " d ago" end
         local h = raw:match("^(%d+)%s+h%s+atr")
         if h then return h .. " h ago" end
-        local m = raw:match("^(%d+)%s+m[êe]s")
+        local m = raw:match("^(%d+)%s+mês") or raw:match("^(%d+)%s+mes")
         if m then return m .. (tonumber(m) == 1 and " mo ago" or " mos ago") end
         local y = raw:match("^(%d+)%s+ano")
         if y then return y .. (tonumber(y) == 1 and " yr ago" or " yrs ago") end
@@ -453,9 +453,9 @@ function Member:updateFromRoster(data)
     if data.achievementPoints ~= nil then self._achievementPoints = tonumber(data.achievementPoints) or self._achievementPoints end
     if data.achievementRank ~= nil then self._achievementRank = tonumber(data.achievementRank) or self._achievementRank end
     if data.guid and data.guid ~= "" then self._guid = data.guid end
-    if data.race ~= nil then self._race = tostring(data.race) end
-    if data.raceName ~= nil then self._race = tostring(data.raceName) end
-    if data.raceID ~= nil then self._raceID = data.raceID end
+    if data.race and data.race ~= "" then self._race = tostring(data.race) end
+    if data.raceName and data.raceName ~= "" then self._race = tostring(data.raceName) end
+    if data.raceID and data.raceID ~= "" then self._raceID = data.raceID end
 
     -- Se o jogador estava marcado como fora da guilda e reapareceu no roster:
     -- Atualiza a data de entrada para a data mais atual (data de retorno) e limpa a data de saída.
@@ -815,7 +815,7 @@ end
 ---@return boolean
 function Member:knowsRecipe(profKey, recipeId)
     if not profKey or not recipeId or type(self._professions) ~= "table" then return false end
-    local prof = self._professions[profKey]
+    local prof = self:getProfession(profKey)
     if not prof or (prof.rank or 0) <= 0 then return false end
 
     local recipeDef = nil
@@ -942,7 +942,7 @@ end
 function Member:getCanonicalRecipeIds(profKey)
     local result = {}
     if not profKey or type(self._professions) ~= "table" then return result end
-    local prof = self._professions[profKey]
+    local prof = self:getProfession(profKey)
     if not prof or type(prof.recipes) ~= "table" then return result end
 
     local seen = {}

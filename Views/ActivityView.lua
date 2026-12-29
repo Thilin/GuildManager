@@ -213,7 +213,7 @@ function ActivityView:new()
     instance._onVerifyAddonCallback = nil
     instance._onMemberClickCallback = nil
 
-    instance:createUI()
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -1013,7 +1013,12 @@ function ActivityView:createUI()
     self:createAddonUsageUI(frame)
     self:createDungeonsUI(frame)
     self:createGroupQuestsUI(frame)
-    self:createGrudgekeeperUI(frame)
+    -- Lazy Grudgekeeper UI: evita alocar ~100 frames/texturas ocultos quando Grudgekeeper não está disponível
+    local gkInitAvailable = _G.GM and _G.GM.activityService and _G.GM.activityService.isGrudgekeeperAvailable
+        and _G.GM.activityService:isGrudgekeeperAvailable() or false
+    if gkInitAvailable then
+        self:createGrudgekeeperUI(frame)
+    end
 
     if _G.GM and _G.GM.createNavigationSideTabs then
         self._sideTabs = _G.GM.createNavigationSideTabs(frame, "activity", self)
@@ -1060,6 +1065,8 @@ function ActivityView:switchSubTab(subTab, skipRefresh)
     if self._grudgekeeperContainer then
         if target == "GRUDGEKEEPER" then self._grudgekeeperContainer:Show() else self._grudgekeeperContainer:Hide() end
     end
+
+    if not self._frame then return end
 
     self:updateSubTabButtonsVisual()
     if not skipRefresh then
@@ -1135,6 +1142,7 @@ function ActivityView:setRecruitmentData(data)
         maxRecruits = 0,
         topRecruiter = nil,
     }
+    if not self._frame then return end
     self:renderKpiCards()
     self:applyRecruitmentFilters()
 end
@@ -1260,6 +1268,7 @@ function ActivityView:applyRecruitmentFilters()
 end
 
 function ActivityView:renderRecruitmentRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._recFilteredRows or {}
     local maxRecruits = (self._recData and self._recData.maxRecruits) or 0
@@ -1343,6 +1352,7 @@ function ActivityView:setAddonUsageData(data)
         onlineWithAddon = 0,
         onlineWithoutAddon = 0,
     }
+    if not self._frame then return end
     self:renderAddonKpiCards()
     self:applyAddonUsageFilters()
 end
@@ -1469,6 +1479,7 @@ function ActivityView:applyAddonUsageFilters()
 end
 
 function ActivityView:renderAddonUsageRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._addonFilteredRows or {}
 
@@ -1520,6 +1531,7 @@ function ActivityView:renderAddonUsageRows()
 end
 
 function ActivityView:updateLocale(skipRender)
+    if not self._frame then return end
     local curL = getCurL()
     if self._titleText then self._titleText:SetText(curL["ACTIVITY_TITLE"] or "|cffffd200DASHBOARD DE ATIVIDADES|r") end
     if self._subtitleText then self._subtitleText:SetText("|cffaaaaaa" .. (curL["ACTIVITY_SUBTITLE"] or "Acompanhe a atuação e os recrutamentos dos membros da guilda") .. "|r") end
@@ -1953,6 +1965,7 @@ function ActivityView:setDungeonData(data)
         maxKills = 0,
         topPlayer = nil,
     }
+    if not self._frame then return end
     self:renderDungeonKpiCards()
     self:applyDungeonFilters()
 end
@@ -2082,6 +2095,7 @@ function ActivityView:applyDungeonFilters()
 end
 
 function ActivityView:renderDungeonRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._dgFilteredRows or {}
     local maxKills = (self._dgData and self._dgData.maxKills) or 0
@@ -2523,6 +2537,7 @@ function ActivityView:setGrudgekeeperData(data)
         maxPoints = 0,
         topPlayer = nil,
     }
+    if not self._frame then return end
     self:renderGrudgekeeperKpiCards()
     self:applyGrudgekeeperFilters()
 end
@@ -2658,6 +2673,7 @@ function ActivityView:applyGrudgekeeperFilters()
 end
 
 function ActivityView:renderGrudgekeeperRows()
+    if not self._frame or not self._grudgekeeperContainer then return end
     local curL = getCurL()
     local filtered = self._gkFilteredRows or {}
     local maxPts = (self._gkData and self._gkData.maxPoints) or 0
@@ -3050,6 +3066,7 @@ function ActivityView:setGroupQuestsData(data)
         maxQuests = 0,
         topPlayer = nil,
     }
+    if not self._frame then return end
     self:renderGroupQuestsKpis()
     self:applyGroupQuestsFilters()
 end
@@ -3163,6 +3180,7 @@ function ActivityView:applyGroupQuestsFilters()
 end
 
 function ActivityView:renderGroupQuestsRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._gqFilteredRows or {}
     local maxQ = (self._gqData and self._gqData.maxQuests) or 0

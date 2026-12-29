@@ -326,10 +326,10 @@ local function isSameCharacterName(nameA, nameB)
         end
     end
 
-    -- Se ambos possuem sobrenome após resolução e são diferentes, NÃO são a mesma pessoa!
+    -- Se qualquer lado possui sobrenome após resolução e não bateu exatamente, NÃO são a mesma pessoa (evita colisão de homônimos)
     local aHasSurname = aResolved:find("%s") ~= nil
     local bHasSurname = bResolved:find("%s") ~= nil
-    if aHasSurname and bHasSurname then
+    if aHasSurname or bHasSurname then
         return false
     end
 

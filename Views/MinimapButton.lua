@@ -1221,13 +1221,15 @@ function MinimapPinManager:new(parentButton)
     return instance
 end
 
---- Pausa ou reativa o OnUpdate conforme haja pins ativados e pelo menos 1 peer online (zero CPU ociosa).
+--- Pausa ou reativa o OnUpdate conforme haja pins ativados, peers online e esteja fora de combate e de instâncias (zero CPU em raides/masmorras).
 function MinimapPinManager:syncUpdateState()
     if not self._updateFrame then return end
+    local inCombat = (InCombatLockdown and InCombatLockdown()) or false
+    local inInstance = (IsInInstance and IsInInstance()) or false
     local locService = self._locService or (_G.GM and _G.GM.locationService)
     local peers = locService and locService.getPeers and locService:getPeers() or nil
     local hasPeers = (type(peers) == "table" and next(peers) ~= nil)
-    local shouldRun = (self._showPins == true) and hasPeers
+    local shouldRun = (self._showPins == true) and hasPeers and not inCombat and not inInstance
 
     if shouldRun then
         if not self._updateFrame:IsShown() then
@@ -1239,7 +1241,9 @@ function MinimapPinManager:syncUpdateState()
         if self._updateFrame:IsShown() then
             self._updateFrame:Hide()
         end
-        self:clearPins()
+        if inInstance or not self._showPins or not hasPeers then
+            self:clearPins()
+        end
     end
 end
 
@@ -1276,15 +1280,25 @@ function MinimapPinManager:start(locService)
         f:RegisterEvent("ZONE_CHANGED_NEW_AREA")
         f:RegisterEvent("ZONE_CHANGED_INDOORS")
         f:RegisterEvent("PLAYER_ENTERING_WORLD")
+        f:RegisterEvent("PLAYER_REGEN_DISABLED")
+        f:RegisterEvent("PLAYER_REGEN_ENABLED")
 
         f:SetScript("OnEvent", function(_, event, arg1)
+            if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_ENTERING_WORLD" then
+                self:syncUpdateState()
+                if event == "PLAYER_ENTERING_WORLD" and self._updateFrame and self._updateFrame:IsShown() then
+                    self._forceUpdate = true
+                    self:updatePins()
+                end
+                return
+            end
             if not self._showPins then return end
             if event == "CVAR_UPDATE" and (arg1 == "rotateMinimap" or arg1 == "ROTATE_MINIMAP") then
                 self._forceUpdate = true
                 if self._updateFrame and self._updateFrame:IsShown() then
                     self:updatePins()
                 end
-            elseif event == "MINIMAP_UPDATE_ZOOM" or event:find("ZONE_CHANGED") or event == "PLAYER_ENTERING_WORLD" then
+            elseif event == "MINIMAP_UPDATE_ZOOM" or event:find("ZONE_CHANGED") then
                 self._forceUpdate = true
                 if self._updateFrame and self._updateFrame:IsShown() then
                     self:updatePins()

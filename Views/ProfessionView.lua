@@ -232,8 +232,7 @@ function ProfessionView:new()
     instance._onCancelOrderCallback = nil
     instance._onScanProfessionsCallback = nil
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -2119,6 +2118,50 @@ function ProfessionView:createOrdersContainer()
         cTxt:SetText("")
         cancelBtn.text = cTxt
         cancelBtn.actionType = "CANCEL"
+        cancelBtn:SetScript("OnEnter", function(btn)
+            if btn.SetBackdropBorderColor then
+                if btn.isDismissAction then
+                    btn:SetBackdropBorderColor(0.2, 1.0, 0.2, 1.0)
+                else
+                    btn:SetBackdropBorderColor(1.0, 0.3, 0.3, 1.0)
+                end
+            end
+            if GameTooltip then
+                local tL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
+                GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                if btn.isDismissAction then
+                    GameTooltip:SetText("|cff00ff00" .. (tL["ORDER_DISMISS_TOOLTIP_TITLE"] or "Dispensar Pedido Concluído") .. "|r")
+                    GameTooltip:AddLine(tL["ORDER_DISMISS_TOOLTIP_DESC"] or "Clique para remover este pedido concluído do seu mural.", 1, 1, 1, true)
+                elseif btn.isRefuseAction then
+                    GameTooltip:SetText(tL["PROF_TT_REFUSE_TITLE"] or "|cffff4444Recusar Pedido|r")
+                    GameTooltip:AddLine(tL["PROF_TT_REFUSE_DESC"] or "Clique para recusar este pedido e liberá-lo para a guilda.", 1, 1, 1, true)
+                else
+                    GameTooltip:SetText(tL["PROF_TT_CANCEL_TITLE"] or "|cffff4444Cancelar Pedido|r")
+                    GameTooltip:AddLine(tL["PROF_TT_CANCEL_DESC"] or "Clique para cancelar e remover este pedido do mural.", 1, 1, 1, true)
+                end
+                GameTooltip:Show()
+            end
+        end)
+        cancelBtn:SetScript("OnLeave", function(btn)
+            if btn.SetBackdropBorderColor then
+                btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
+            end
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        cancelBtn:SetScript("OnClick", function(btn)
+            if GameTooltip then GameTooltip:Hide() end
+            local ord = row.orderData
+            if ord and _G.GM and _G.GM.professionService then
+                if btn.isDismissAction then
+                    _G.GM.professionService:cancelOrder(ord:getId())
+                elseif btn.isRefuseAction and _G.GM.professionService.declineOrder then
+                    _G.GM.professionService:declineOrder(ord:getId())
+                else
+                    _G.GM.professionService:cancelOrder(ord:getId())
+                end
+                self:refreshOrders()
+            end
+        end)
         row.cancelBtn = cancelBtn
 
         local acceptBtn = CreateFrame("Button", nil, row, template)
@@ -2144,6 +2187,45 @@ function ProfessionView:createOrdersContainer()
         aTxt:SetText("")
         acceptBtn.text = aTxt
         acceptBtn.actionType = "ACCEPT"
+        acceptBtn:SetScript("OnEnter", function(btn)
+            if btn.SetBackdropBorderColor then
+                if btn.isCompleteAction then
+                    btn:SetBackdropBorderColor(0.0, 0.75, 1.0, 1.0)
+                else
+                    btn:SetBackdropBorderColor(0.2, 1.0, 0.2, 1.0)
+                end
+            end
+            if GameTooltip then
+                local tL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
+                GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                if btn.isCompleteAction then
+                    GameTooltip:SetText(tL["PROF_TT_COMPLETE_TITLE"] or "|cff00ccffConcluir Pedido|r")
+                    GameTooltip:AddLine(tL["PROF_TT_COMPLETE_DESC"] or "Clique para marcar este pedido como fabricado e entregue.", 1, 1, 1, true)
+                else
+                    GameTooltip:SetText(tL["PROF_TT_ACCEPT_TITLE"] or "|cff00ff00Aceitar Pedido|r")
+                    GameTooltip:AddLine(tL["PROF_TT_ACCEPT_DESC"] or "Clique para aceitar fabricar este pedido para o solicitante.", 1, 1, 1, true)
+                end
+                GameTooltip:Show()
+            end
+        end)
+        acceptBtn:SetScript("OnLeave", function(btn)
+            if btn.SetBackdropBorderColor then
+                btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
+            end
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        acceptBtn:SetScript("OnClick", function(btn)
+            if GameTooltip then GameTooltip:Hide() end
+            local ord = row.orderData
+            if ord and _G.GM and _G.GM.professionService then
+                if btn.isCompleteAction then
+                    _G.GM.professionService:completeOrder(ord:getId())
+                else
+                    _G.GM.professionService:acceptOrder(ord:getId(), self:getLocalPlayerFullName())
+                end
+                self:refreshOrders()
+            end
+        end)
         row.acceptBtn = acceptBtn
 
         -- Compatibilidade retroativa
@@ -2640,6 +2722,7 @@ end
 
 --- Atualiza a exibição da lista de pedidos
 function ProfessionView:refreshOrders()
+    if not self._frame then return end
     local pService = _G.GM and _G.GM.professionService
     if not pService then return end
 
@@ -2729,12 +2812,14 @@ end
 
 --- Renderiza as linhas visíveis do mural de pedidos
 function ProfessionView:renderOrderRows()
+    if not self._frame then return end
     local curL = (_G.GM and _G.GM.L) or _G.L or L
     local myName, myFullName = self:getLocalPlayerNames()
     local offset = self._orderOffset or 0
 
     for i = 1, 12 do
         local row = self._orderRows[i]
+        if row then
         local order = self._filteredOrders[offset + i]
         if order then
             row.orderData = order
@@ -2854,49 +2939,6 @@ function ProfessionView:renderOrderRows()
                 else
                     row.cancelBtn.text:SetText("|cffff4444X|r")
                 end
-                row.cancelBtn:SetScript("OnEnter", function(btn)
-                    if btn.SetBackdropBorderColor then
-                        if btn.isDismissAction then
-                            btn:SetBackdropBorderColor(0.2, 1.0, 0.2, 1.0)
-                        else
-                            btn:SetBackdropBorderColor(1.0, 0.3, 0.3, 1.0)
-                        end
-                    end
-                    if GameTooltip then
-                        local tL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
-                        GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
-                        if btn.isDismissAction then
-                            GameTooltip:SetText("|cff00ff00" .. (tL["ORDER_DISMISS_TOOLTIP_TITLE"] or "Dispensar Pedido Concluído") .. "|r")
-                            GameTooltip:AddLine(tL["ORDER_DISMISS_TOOLTIP_DESC"] or "Clique para remover este pedido concluído do seu mural.", 1, 1, 1, true)
-                        elseif btn.isRefuseAction then
-                            GameTooltip:SetText(tL["PROF_TT_REFUSE_TITLE"] or "|cffff4444Recusar Pedido|r")
-                            GameTooltip:AddLine(tL["PROF_TT_REFUSE_DESC"] or "Clique para recusar este pedido e liberá-lo para a guilda.", 1, 1, 1, true)
-                        else
-                            GameTooltip:SetText(tL["PROF_TT_CANCEL_TITLE"] or "|cffff4444Cancelar Pedido|r")
-                            GameTooltip:AddLine(tL["PROF_TT_CANCEL_DESC"] or "Clique para cancelar e remover este pedido do mural.", 1, 1, 1, true)
-                        end
-                        GameTooltip:Show()
-                    end
-                end)
-                row.cancelBtn:SetScript("OnLeave", function(btn)
-                    if btn.SetBackdropBorderColor then
-                        btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
-                    end
-                    if GameTooltip then GameTooltip:Hide() end
-                end)
-                row.cancelBtn:SetScript("OnClick", function(btn)
-                    if GameTooltip then GameTooltip:Hide() end
-                    if _G.GM and _G.GM.professionService then
-                        if btn.isDismissAction then
-                            _G.GM.professionService:cancelOrder(order:getId())
-                        elseif btn.isRefuseAction and _G.GM.professionService.declineOrder then
-                            _G.GM.professionService:declineOrder(order:getId())
-                        else
-                            _G.GM.professionService:cancelOrder(order:getId())
-                        end
-                        self:refreshOrders()
-                    end
-                end)
                 row.cancelBtn:Show()
                 row.actBtn = row.cancelBtn
             else
@@ -2948,44 +2990,6 @@ function ProfessionView:renderOrderRows()
                     end
                 end
 
-                row.acceptBtn:SetScript("OnEnter", function(btn)
-                    if btn.SetBackdropBorderColor then
-                        if btn.isCompleteAction then
-                            btn:SetBackdropBorderColor(0.0, 0.75, 1.0, 1.0)
-                        else
-                            btn:SetBackdropBorderColor(0.2, 1.0, 0.2, 1.0)
-                        end
-                    end
-                    if GameTooltip then
-                        local tL = (_G.GM and _G.GM.L) or _G.L or setmetatable({}, { __index = function(_, k) return k end })
-                        GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
-                        if btn.isCompleteAction then
-                            GameTooltip:SetText(tL["PROF_TT_COMPLETE_TITLE"] or "|cff00ccffConcluir Pedido|r")
-                            GameTooltip:AddLine(tL["PROF_TT_COMPLETE_DESC"] or "Clique para marcar este pedido como fabricado e entregue.", 1, 1, 1, true)
-                        else
-                            GameTooltip:SetText(tL["PROF_TT_ACCEPT_TITLE"] or "|cff00ff00Aceitar Pedido|r")
-                            GameTooltip:AddLine(tL["PROF_TT_ACCEPT_DESC"] or "Clique para aceitar fabricar este pedido para o solicitante.", 1, 1, 1, true)
-                        end
-                        GameTooltip:Show()
-                    end
-                end)
-                row.acceptBtn:SetScript("OnLeave", function(btn)
-                    if btn.SetBackdropBorderColor then
-                        btn:SetBackdropBorderColor(PALETTE.SUB_BOX_BORDER[1], PALETTE.SUB_BOX_BORDER[2], PALETTE.SUB_BOX_BORDER[3], 0.70)
-                    end
-                    if GameTooltip then GameTooltip:Hide() end
-                end)
-                row.acceptBtn:SetScript("OnClick", function()
-                    if GameTooltip then GameTooltip:Hide() end
-                    if _G.GM and _G.GM.professionService then
-                        if isCompleteAction then
-                            _G.GM.professionService:completeOrder(order:getId())
-                        else
-                            _G.GM.professionService:acceptOrder(order:getId(), self:getLocalPlayerFullName())
-                        end
-                        self:refreshOrders()
-                    end
-                end)
                 row.acceptBtn:Show()
                 if not canCancel then
                     row.actBtn = row.acceptBtn
@@ -3006,6 +3010,7 @@ function ProfessionView:renderOrderRows()
             if row.cancelBtn then row.cancelBtn:Hide() end
             if row.acceptBtn then row.acceptBtn:Hide() end
             row:Hide()
+        end
         end
     end
 end

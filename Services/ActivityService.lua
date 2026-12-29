@@ -34,14 +34,16 @@ local function cleanCharName(name)
     return clean:match("^%s*(.-)%s*$") or ""
 end
 
-local cachedIsoDayBucket = -1
+local cachedIsoQuarterBucket = -1
 local cachedIsoDayStr = ""
 
 local function formatIsoDate(ts)
     local t = tonumber(ts) or getCurrentTimestamp()
     if t > 0 then
-        local dayBucket = math.floor(t / 86400)
-        if dayBucket == cachedIsoDayBucket and cachedIsoDayStr ~= "" then
+        -- Bucket de 15 minutos (900s): alinhado com todos os fusos horários locais (inclusive UTC-3, UTC+5:30, UTC+5:45),
+        -- evitando o bug de virada UTC às 21h BRT que retornava a data de ontem por 21 horas.
+        local qBucket = math.floor(t / 900)
+        if qBucket == cachedIsoQuarterBucket and cachedIsoDayStr ~= "" then
             return cachedIsoDayStr
         end
         local res = ""
@@ -51,10 +53,9 @@ local function formatIsoDate(ts)
             res = os.date("%Y-%m-%d", t) or ""
         end
         if res ~= "" then
-            -- Só cacheia se for o dia atual aproximado (evita sobrescrever cache ao formatar datas antigas)
             local nowT = getCurrentTimestamp()
-            if nowT > 0 and math.floor(nowT / 86400) == dayBucket then
-                cachedIsoDayBucket = dayBucket
+            if nowT > 0 and math.floor(nowT / 900) == qBucket then
+                cachedIsoQuarterBucket = qBucket
                 cachedIsoDayStr = res
             end
         end
@@ -123,11 +124,17 @@ function ActivityService:new(db, memberService, logService, guildRosterService, 
     instance._sessionActiveMono = {}
     instance._lastRecordMono = {}
     instance._lastRecordVer = {}
+    instance._rawToCanonicalKey = {}
     instance._lastOnlineMap = {}
     instance._hasInitialOnlineSnapshot = false
     instance._pendingVerify = {}
     instance._pendingVerifyAfterCombat = false
     instance._lastPosReqMono = 0
+    instance._lastRosterScanMono = 0
+    instance._onlineSnapMono = 0
+    instance._onlineSnapByLower = nil
+    instance._onlineSnapByGuid = nil
+    instance._onlineSnapSingleWord = nil
     instance:setDatabase(db)
     if dungeonService and dungeonService.addListener then
         dungeonService:addListener(function(ev, payload)
@@ -149,6 +156,11 @@ function ActivityService:setDatabase(db)
     self._pendingVerify = {}
     self._lastRecordMono = {}
     self._lastRecordVer = {}
+    self._rawToCanonicalKey = {}
+    self._onlineSnapMono = 0
+    self._onlineSnapByLower = nil
+    self._onlineSnapByGuid = nil
+    self._onlineSnapSingleWord = nil
 end
 
 function ActivityService:addListener(cb)
@@ -272,12 +284,16 @@ function ActivityService:recordAddonActive(memberName, version, classToken, guid
     local cleanVer = (type(version) == "string") and version:gsub("[:~%s]+", ""):gsub("^[vV]", "") or ""
 
     -- Fast-path O(1): se este mesmo peer já foi registrado como ativo nos últimos 30s com a mesma versão (e sem verificação pendente),
-    -- atualiza apenas o heartbeat em memória e evita lookup/escrita repetida em GM_DB.
+    -- atualiza o heartbeat em memória tanto na chave bruta quanto na canônica (com sobrenome) e evita escrita repetida em GM_DB.
+    local canonKey = self._rawToCanonicalKey and self._rawToCanonicalKey[rawKey] or rawKey
     local lastRec = self._lastRecordMono and self._lastRecordMono[rawKey] or 0
     if lastRec > 0 and (nowMono - lastRec) < 30.0
-        and not (self._pendingVerify and self._pendingVerify[rawKey])
+        and not (self._pendingVerify and (self._pendingVerify[rawKey] or self._pendingVerify[canonKey]))
         and (cleanVer == "" or (self._lastRecordVer and self._lastRecordVer[rawKey] == cleanVer)) then
         self._sessionActiveMono[rawKey] = nowMono
+        if canonKey ~= rawKey then
+            self._sessionActiveMono[canonKey] = nowMono
+        end
         return
     end
 
@@ -355,6 +371,9 @@ function ActivityService:recordAddonActive(memberName, version, classToken, guid
 
     self._sessionActiveMono[lowerKey] = nowMono
     self._sessionActiveMono[rawKey] = nowMono
+    if self._rawToCanonicalKey then
+        self._rawToCanonicalKey[rawKey] = lowerKey
+    end
     if self._lastRecordMono then
         self._lastRecordMono[lowerKey] = nowMono
         self._lastRecordMono[rawKey] = nowMono
@@ -390,7 +409,8 @@ function ActivityService:recordLocalPlayerActive()
     self:recordAddonActive(myName, myVer, myClass, myGuid)
 end
 
---- Verifica diretamente na API do roster da Blizzard se um membro está online neste exato momento.
+--- Verifica na API do roster da Blizzard se um membro está online neste momento,
+--- usando snapshot cacheado por 2s para evitar O(M × N) chamadas GetGuildRosterInfo em verificações em lote.
 ---@param memberName string
 ---@param memberGuid string|nil
 ---@return boolean
@@ -401,27 +421,48 @@ function ActivityService:isMemberCurrentlyOnline(memberName, memberGuid)
     if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then
         return false
     end
-    local clean = cleanCharName(memberName)
-    local targetLower = clean:lower()
-    local targetFirst = (clean:match("^(%S+)") or clean):lower()
-    local hasSurname = (clean:find("%s") ~= nil)
 
-    local num = GetNumGuildMembers() or 0
-    for i = 1, num do
-        local gName, _, _, _, _, _, _, _, isOnline, _, _, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
-        if memberGuid and memberGuid ~= "" and gGuid and gGuid == memberGuid then
-            return isOnline == true
-        end
-        if gName then
-            local gClean = cleanCharName(gName)
-            local gLower = gClean:lower()
-            if gLower == targetLower then
-                return isOnline == true
+    local nowMono = getMonoTime()
+    if not self._onlineSnapByLower or (nowMono - (self._onlineSnapMono or 0)) >= 2.0 then
+        local byLower = {}
+        local byGuid = {}
+        local singleWord = {}
+        local num = GetNumGuildMembers() or 0
+        for i = 1, num do
+            local gName, _, _, _, _, _, _, _, isOnline, _, _, _, _, _, _, _, gGuid = GetGuildRosterInfo(i)
+            if isOnline == true then
+                if gGuid and gGuid ~= "" then
+                    byGuid[gGuid] = true
+                end
+                if gName then
+                    local gClean = cleanCharName(gName)
+                    local gLower = gClean:lower()
+                    if gLower ~= "" then
+                        byLower[gLower] = true
+                        if not gClean:find("%s") then
+                            singleWord[gLower] = true
+                        end
+                    end
+                end
             end
-            if not hasSurname and not gClean:find("%s") and gLower == targetFirst then
-                return isOnline == true
-            end
         end
+        self._onlineSnapMono = nowMono
+        self._onlineSnapByLower = byLower
+        self._onlineSnapByGuid = byGuid
+        self._onlineSnapSingleWord = singleWord
+    end
+
+    if memberGuid and memberGuid ~= "" and self._onlineSnapByGuid[memberGuid] then
+        return true
+    end
+    local clean = cleanCharName(memberName)
+    if clean == "" then return false end
+    local targetLower = clean:lower()
+    if self._onlineSnapByLower[targetLower] then
+        return true
+    end
+    if not clean:find("%s") and self._onlineSnapSingleWord[targetLower] then
+        return true
     end
     return false
 end
@@ -467,6 +508,102 @@ function ActivityService:_singleCharHasAddon(rawName, guid)
         return true
     end
     return false
+end
+
+--- Constrói em passada única O(N) um conjunto [memberNameLower] = true de todos os membros
+--- cuja família (próprio personagem, Main ou qualquer Alt vinculado) possui o addon ativo.
+--- Substitui chamadas repetidas de memberHasAddon(m, true) em loop (que reconstruíam getAltFamily em O(N^2)).
+---@param members Member[]
+---@return table<string, boolean>
+function ActivityService:buildAddonUsersFamilySet(members)
+    local result = {}
+    if type(members) ~= "table" or #members == 0 then
+        return result
+    end
+
+    local directHasAddon = {}
+    local adj = {}
+    local firstToUnique = {}
+
+    for i = 1, #members do
+        local m = members[i]
+        if m and m.getName then
+            local clean = cleanCharName(m:getName())
+            if clean ~= "" then
+                local low = clean:lower()
+                local guid = (m.getGuid and m:getGuid()) or ""
+                if self:_singleCharHasAddon(clean, guid) then
+                    directHasAddon[low] = true
+                end
+                local first = (clean:match("^(%S+)") or clean):lower()
+                if firstToUnique[first] == nil then
+                    firstToUnique[first] = low
+                elseif firstToUnique[first] ~= low then
+                    firstToUnique[first] = false
+                end
+            end
+        end
+    end
+
+    local function link(a, b)
+        if a == "" or b == "" or a == b then return end
+        local la = adj[a]
+        if not la then la = {}; adj[a] = la end
+        la[b] = true
+        local lb = adj[b]
+        if not lb then lb = {}; adj[b] = lb end
+        lb[a] = true
+    end
+
+    for i = 1, #members do
+        local m = members[i]
+        if m and m.getName and m.getAlts then
+            local clean = cleanCharName(m:getName())
+            local low = clean:lower()
+            local alts = m:getAlts()
+            if low ~= "" and type(alts) == "table" and #alts > 0 then
+                for j = 1, #alts do
+                    local aClean = cleanCharName(alts[j] or "")
+                    if aClean ~= "" then
+                        local aLow = aClean:lower()
+                        if not aClean:find("%s") and type(firstToUnique[aLow]) == "string" then
+                            aLow = firstToUnique[aLow]
+                        end
+                        if not directHasAddon[aLow] and self:_singleCharHasAddon(aClean, "") then
+                            directHasAddon[aLow] = true
+                        end
+                        link(low, aLow)
+                    end
+                end
+            end
+        end
+    end
+
+    -- BFS multi-fonte O(V + E) a partir de todos os personagens com addon ativo
+    local queue = {}
+    local head = 1
+    local tail = 0
+    for low in pairs(directHasAddon) do
+        result[low] = true
+        tail = tail + 1
+        queue[tail] = low
+    end
+    while head <= tail do
+        local cur = queue[head]
+        head = head + 1
+        local neighbors = adj[cur]
+        if neighbors then
+            for nb in pairs(neighbors) do
+                if not result[nb] then
+                    result[nb] = true
+                    tail = tail + 1
+                    queue[tail] = nb
+                end
+            end
+        end
+    end
+
+    return result
 end
 
 --- Verifica se um membro da guilda (ou, opcionalmente, qualquer personagem vinculado da família Main+Alt) possui o addon ativo.
@@ -585,17 +722,11 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
         if not pending or pending.token ~= token then
             return
         end
-        -- Nunca varre GetGuildRosterInfo em combate ou instância: adia a finalização até sair
+        -- Nunca varre GetGuildRosterInfo nem reagenda timers em loop durante combate ou instância:
+        -- adia via flag única _pendingVerifyAfterCombat para revalidar quando o combate/instância terminar.
         if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
-            if IsInInstance and IsInInstance() then
-                self._pendingVerify[lowerKey] = nil
-                self._pendingVerifyAfterCombat = true
-            elseif C_Timer and C_Timer.After then
-                C_Timer.After(8.0, finalizeCheck)
-            else
-                self._pendingVerify[lowerKey] = nil
-                self._pendingVerifyAfterCombat = true
-            end
+            self._pendingVerify[lowerKey] = nil
+            self._pendingVerifyAfterCombat = true
             return
         end
         self._pendingVerify[lowerKey] = nil
@@ -647,14 +778,10 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
                 return
             end
 
-            -- Nunca executa varredura de roster ou envio de ping em combate ou instância
+            -- Nunca executa varredura de roster, envio de ping nem loop de timers em combate ou instância
             if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
-                if IsInInstance and IsInInstance() then
-                    self._pendingVerify[lowerKey] = nil
-                    self._pendingVerifyAfterCombat = true
-                else
-                    C_Timer.After(8.0, runPingStep)
-                end
+                self._pendingVerify[lowerKey] = nil
+                self._pendingVerifyAfterCombat = true
                 return
             end
 
@@ -675,9 +802,15 @@ function ActivityService:scheduleLoginVerification(lowerKey, memberName, memberG
 end
 
 --- Varre o roster online da Blizzard para detectar quando membros registrados no addon acabaram de logar.
-function ActivityService:onGuildRosterUpdate()
+function ActivityService:onGuildRosterUpdate(force)
     if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
     if not (IsInGuild and IsInGuild()) or not (GetNumGuildMembers and GetGuildRosterInfo) then return end
+
+    local nowMono = getMonoTime()
+    if not force and self._hasInitialOnlineSnapshot and (nowMono - (self._lastRosterScanMono or 0)) < 5.0 then
+        return
+    end
+    self._lastRosterScanMono = nowMono
 
     local num = GetNumGuildMembers() or 0
     if num == 0 then return end
@@ -794,7 +927,11 @@ function ActivityService:verifyOnlineRegisteredMembers()
                 if (lastSig > 0 and (nowMono - lastSig) <= 45.0) or (peer and (nowMono - (peer.lastSeen or 0)) <= 45.0) then
                     self:recordAddonActive(canonicalName, peer and peer.addonVersion, gClass, gGuid)
                 else
-                    self:scheduleLoginVerification(lowerKey, canonicalName, gGuid, 1.0, 15.0)
+                    -- Escalonamento suave (1.2s por membro) para acompanhar SEND_QUEUE_INTERVAL (0.8s/pkt),
+                    -- evitando congelamento de 80x GetGuildRosterInfo no mesmo frame e falsos "DISABLED" por fila cheia.
+                    local pingDelay = 1.0 + (scheduled * 1.2)
+                    local finalizeDelay = 22.0 + math.min(20.0, scheduled * 0.4)
+                    self:scheduleLoginVerification(lowerKey, canonicalName, gGuid, pingDelay, finalizeDelay)
                     scheduled = scheduled + 1
                 end
             end
@@ -1093,8 +1230,40 @@ function ActivityService:getRecruitmentDashboardData(periodDays)
         end
     end
 
-    -- 3. Complementa com logs JOINED / REJOINED
-    if self._logService and self._logService.getAllLogs then
+    -- 3. Complementa com logs JOINED / REJOINED lendo diretamente a tabela raw (evita alocar até 4.000 objetos Log:new())
+    local rawLogs = nil
+    if self._logService and self._logService._repository and self._logService._repository.getAllRaw then
+        rawLogs = self._logService._repository:getAllRaw()
+    elseif _G.GM and _G.GM.logRepository and _G.GM.logRepository.getAllRaw then
+        rawLogs = _G.GM.logRepository:getAllRaw()
+    end
+
+    if type(rawLogs) == "table" then
+        for i = 1, #rawLogs do
+            local lg = rawLogs[i]
+            if type(lg) == "table" then
+                local ev = lg.event
+                if ev == "JOINED" or ev == "REJOINED" then
+                    local rawRec = lg.recruiter or ""
+                    if rawRec ~= "" then
+                        local recruiterLower = resolveActiveRecruiterLower(rawRec)
+                        if recruiterLower then
+                            local targetName = lg.name or ""
+                            local targetClean = cleanCharName(targetName)
+                            local targetLower = targetClean:lower()
+                            local targetActiveMember = activeByLower[targetLower]
+                            local isTargetActive = (targetActiveMember ~= nil)
+                            local targetClass = (targetActiveMember and targetActiveMember.getClass and targetActiveMember:getClass())
+                                or lg.class or ""
+                            local logTs = tonumber(lg.timestamp) or 0
+                            local logDate = lg.date or ""
+                            registerRecruitment(recruiterLower, targetClean, targetClass, isTargetActive, logDate, logTs)
+                        end
+                    end
+                end
+            end
+        end
+    elseif self._logService and self._logService.getAllLogs then
         local allLogs = self._logService:getAllLogs() or {}
         for i = 1, #allLogs do
             local lg = allLogs[i]

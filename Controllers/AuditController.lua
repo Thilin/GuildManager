@@ -261,12 +261,8 @@ function AuditController:show()
         self._guildRosterService:requestRosterUpdate()
     end
 
-    local wasShown = self._auditView and self._auditView.isShown and self._auditView:isShown()
     if self._auditView then
         self._auditView:show()
-    end
-    if wasShown then
-        self:refreshAudit()
     end
 end
 

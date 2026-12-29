@@ -15,11 +15,25 @@ function LogRepository:new(db, maxLogs)
 
     instance._db = db or {}
     instance._maxLogs = (tonumber(maxLogs) and tonumber(maxLogs) > 0) and tonumber(maxLogs) or LogRepository.DEFAULT_MAX_LOGS
+    instance._revision = 0
+    instance._dirtySinceLastClean = true
     if type(instance._db.logs) ~= "table" then
         instance._db.logs = {}
     end
 
     return instance
+end
+
+function LogRepository:getRevision()
+    return self._revision or 0
+end
+
+function LogRepository:isDirtySinceLastClean()
+    return self._dirtySinceLastClean ~= false
+end
+
+function LogRepository:markCleaned()
+    self._dirtySinceLastClean = false
 end
 
 --- Atualiza a referência de banco de dados do repositório (ex: na troca de guilda).
@@ -29,6 +43,8 @@ function LogRepository:setDatabase(db)
     if type(self._db.logs) ~= "table" then
         self._db.logs = {}
     end
+    self._revision = (self._revision or 0) + 1
+    self._dirtySinceLastClean = true
 end
 
 --- Salva ou atualiza uma entidade Log no banco de dados.
@@ -49,6 +65,8 @@ function LogRepository:save(log)
         local serialized = log:serialize()
         serialized.id = logId
         self._db.logs[logId] = serialized
+        self._revision = (self._revision or 0) + 1
+        self._dirtySinceLastClean = true
         return true
     end
 
@@ -58,6 +76,8 @@ function LogRepository:save(log)
     local newId = #self._db.logs
     serialized.id = newId
     log:setId(newId)
+    self._revision = (self._revision or 0) + 1
+    self._dirtySinceLastClean = true
 
     local maxLogs = self._maxLogs or LogRepository.DEFAULT_MAX_LOGS
     if maxLogs and maxLogs > 0 and newId > (maxLogs + LogRepository.CAP_HYSTERESIS) then
@@ -148,13 +168,11 @@ function LogRepository:findRecentLeaveLog(name, withinSeconds)
     local threshold = withinSeconds or 15
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if (rawData.event == "LEAVED" or rawData.event == "LEFT") then
                 if rawData.name and rawData.name:lower() == lowerName then
                     if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
@@ -183,13 +201,11 @@ function LogRepository:findRecentKickLog(name, withinSeconds)
     local threshold = withinSeconds or 15
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if rawData.event == "KICK" then
                 if rawData.name and rawData.name:lower() == lowerName then
                     if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
@@ -276,13 +292,11 @@ function LogRepository:findRecentRejoinLog(name, withinSeconds)
     local threshold = withinSeconds or 15
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if (rawData.event == "REJOINED" or rawData.event == (LogEvent and LogEvent.REJOINED)) then
                 if rawData.name and rawData.name:lower() == lowerName then
                     if logTime > 0 and now > 0 and (now - logTime) >= 0 and (now - logTime) <= threshold then
@@ -428,13 +442,11 @@ function LogRepository:findRecentPromotionLog(name, newRank, withinSeconds)
     local threshold = withinSeconds or 15
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if (rawData.event == "PROMOTION" or rawData.event == LogEvent.PROMOTION) then
                 if rawData.name and rawData.name:lower() == lowerName then
                     local matchRank = true
@@ -515,13 +527,11 @@ function LogRepository:findRecentDemotionLog(name, newRank, withinSeconds)
     local threshold = withinSeconds or 15
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if (rawData.event == "DEMOTION" or rawData.event == LogEvent.DEMOTION) then
                 if rawData.name and rawData.name:lower() == lowerName then
                     local matchRank = true
@@ -781,13 +791,28 @@ function LogRepository:cleanInvertedKickLogs(memberService)
     local writeIdx = 0
     local removedCount = 0
 
+    local nowTs = (GetServerTime and GetServerTime()) or (time and time()) or (os and os.time and os.time()) or 0
+    local myFullLower = ""
+    if memberService and memberService.resolvePlayerFullName then
+        local mf = memberService:resolvePlayerFullName() or ""
+        myFullLower = ((mf:match("^[^-]+") or mf):match("^%s*(.-)%s*$") or mf):lower()
+    end
+
     for i = 1, total do
         local rawData = logs[i]
         local remove = false
         if rawData and rawData.event == "KICK" then
-            local name = rawData.name or ""
-            if name:lower() == myLower then
-                remove = true
+            local nameLow = (rawData.name or ""):lower()
+            local isMe = (nameLow == myLower) or (myFullLower ~= "" and nameLow == myFullLower)
+            if isMe then
+                -- Só remove se for um erro recente (<= 600s, sem ter saído/retornado) ou auto-kick invertido;
+                -- preserva kicks históricos legítimos de quando o jogador saiu e voltou depois.
+                local ts = tonumber(rawData.timestamp) or 0
+                local isRecentFalsePositive = (ts > 0 and nowTs > 0 and math.abs(nowTs - ts) <= 600)
+                local isSelfKick = rawData.kicker and tostring(rawData.kicker):lower() == nameLow
+                if isRecentFalsePositive or isSelfKick then
+                    remove = true
+                end
             end
         end
 
@@ -926,13 +951,11 @@ function LogRepository:findRecentNoteLog(name, event, newNote, withinSeconds)
     local evtStr = tostring(event or "")
     local logs = self._db.logs
 
-    for i = #logs, 1, -1 do
+    local minIdx = math.max(1, #logs - 80)
+    for i = #logs, minIdx, -1 do
         local rawData = logs[i]
         if rawData then
             local logTime = tonumber(rawData.timestamp) or 0
-            if logTime > 0 and now > 0 and (now - logTime) > threshold then
-                break
-            end
             if (rawData.event == evtStr or (LogEvent and rawData.event == LogEvent[evtStr])) then
                 if rawData.name and rawData.name:lower() == lowerName then
                     local rawNewNote = tostring(rawData.newNote or "")
@@ -1063,12 +1086,13 @@ function LogRepository:hasAnyJoinOrRejoinLog(name, guid)
         return false
     end
     local lowerName = name:lower()
+    local hasSurname = (name:find("%s") ~= nil)
     local firstName = (name:match("^(%S+)") or name):lower()
     for idx = #self._db.logs, 1, -1 do
         local rawData = self._db.logs[idx]
         if rawData and (rawData.event == "JOINED" or rawData.event == "REJOINED" or (LogEvent and (rawData.event == LogEvent.JOINED or rawData.event == LogEvent.REJOINED))) then
             local lName = (rawData.name or ""):lower()
-            if lName == lowerName or lName == firstName then
+            if lName == lowerName or (not hasSurname and not lName:find("%s") and lName == firstName) then
                 return true
             end
             if guid and guid ~= "" and rawData.guid and rawData.guid == guid then
@@ -1088,13 +1112,14 @@ function LogRepository:hasRejoinLogForExitDate(name, dateLeft)
         return false
     end
     local lowerName = name:lower()
+    local hasSurname = (name:find("%s") ~= nil)
     local firstName = (name:match("^(%S+)") or name):lower()
     local targetExit = (dateLeft and dateLeft ~= "") and dateLeft or nil
     for idx = #self._db.logs, 1, -1 do
         local rawData = self._db.logs[idx]
         if rawData and (rawData.event == "REJOINED" or rawData.event == (LogEvent and LogEvent.REJOINED)) then
             local lName = (rawData.name or ""):lower()
-            if lName == lowerName or lName == firstName then
+            if lName == lowerName or (not hasSurname and not lName:find("%s") and lName == firstName) then
                 if targetExit then
                     local logDateLeft = rawData.dateLeft
                     if (not logDateLeft or logDateLeft == "") and rawData.message then

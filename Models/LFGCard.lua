@@ -216,10 +216,10 @@ function LFGCard:isCreator(playerName, playerGuid)
         end
     end
 
-    -- Se ambos possuem sobrenome após resolução e são diferentes, NÃO são a mesma pessoa!
+    -- Se qualquer lado possui sobrenome após resolução e não bateu exatamente, NÃO são a mesma pessoa (evita colisão de homônimos)
     local pHasSurname = pResolved:find("%s") ~= nil
     local cHasSurname = cResolved:find("%s") ~= nil
-    if pHasSurname and cHasSurname then
+    if pHasSurname or cHasSurname then
         return false
     end
 

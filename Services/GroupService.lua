@@ -124,7 +124,7 @@ function GroupService:resolveCreatorName(explicitName)
     return ""
 end
 
---- Busca informações de um membro (classe, nível) a partir do MemberService ou do Roster.
+--- Busca informações de um membro (classe, nível) em O(1) via MemberService/Repository (sem scans O(N) em GetGuildRosterInfo).
 ---@param memberName string
 ---@return string, number @classToken, level
 function GroupService:getMemberDetails(memberName)
@@ -138,17 +138,11 @@ function GroupService:getMemberDetails(memberName)
 
     if self._memberService then
         local member = nil
-        if self._memberService.getMember then
-            member = self._memberService:getMember(memberName) or self._memberService:getMember(cleanName)
+        if self._memberService.getMemberExact then
+            member = self._memberService:getMemberExact(memberName) or self._memberService:getMemberExact(cleanName)
         end
-        if not member and self._memberService.getAllMembers then
-            for _, m in ipairs(self._memberService:getAllMembers() or {}) do
-                local mName = (m:getName() or ""):match("^[^-]+") or (m:getName() or "")
-                if mName:lower() == cleanLower then
-                    member = m
-                    break
-                end
-            end
+        if not member and self._memberService.getMember then
+            member = self._memberService:getMember(memberName) or self._memberService:getMember(cleanName)
         end
         if member then
             classToken = member:getClass() or ""
@@ -156,30 +150,17 @@ function GroupService:getMemberDetails(memberName)
         end
     end
 
-    if (not classToken or classToken == "") and self._guildRosterService and self._guildRosterService.getActiveMemberList then
+    if (not classToken or classToken == "") and not (InCombatLockdown and InCombatLockdown())
+        and self._guildRosterService and self._guildRosterService.getActiveMemberList then
         local activeList = self._guildRosterService:getActiveMemberList() or {}
-        for _, m in ipairs(activeList) do
+        for i = 1, #activeList do
+            local m = activeList[i]
             if m and m.getName then
                 local mRaw = m:getName() or ""
                 local mClean = (mRaw:match("^[^-]+") or mRaw):match("^%s*(.-)%s*$") or mRaw
                 if mClean:lower() == cleanLower or mRaw == memberName then
                     classToken = (m.getClass and m:getClass()) or ""
                     level = (m.getLevel and tonumber(m:getLevel())) or level
-                    break
-                end
-            end
-        end
-    end
-
-    if (not classToken or classToken == "") and GetNumGuildMembers and GetGuildRosterInfo then
-        local num = GetNumGuildMembers() or 0
-        for i = 1, num do
-            local gName, _, _, gLevel, _, _, _, _, _, _, gClass = GetGuildRosterInfo(i)
-            if gName then
-                local gClean = (gName:match("^[^-]+") or gName):match("^%s*(.-)%s*$")
-                if gClean:lower() == cleanLower then
-                    classToken = gClass or ""
-                    level = tonumber(gLevel) or level
                     break
                 end
             end
@@ -434,9 +415,11 @@ function GroupService:removeMemberFromGroup(groupId, memberName, requesterName)
 
     local myGuid = (UnitGUID and UnitGUID("player")) or ""
     if requesterName then
-        local reqClean = (requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$"):lower()
-        local memClean = (memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$"):lower()
-        if reqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
+        local reqResolved = self:resolveCreatorName(requesterName) or requesterName
+        local reqClean = ((reqResolved:match("^[^-]+") or reqResolved):match("^%s*(.-)%s*$") or reqResolved):lower()
+        local rawReqClean = ((requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$") or requesterName):lower()
+        local memClean = ((memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$") or memberName):lower()
+        if reqClean ~= memClean and rawReqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
             return false, "Apenas o líder do grupo pode remover outros membros."
         end
     end
@@ -503,9 +486,11 @@ function GroupService:setMemberRole(groupId, memberName, role, requesterName)
 
     local myGuid = (UnitGUID and UnitGUID("player")) or ""
     if requesterName then
-        local reqClean = (requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$"):lower()
-        local memClean = (memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$"):lower()
-        if reqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
+        local reqResolved = self:resolveCreatorName(requesterName) or requesterName
+        local reqClean = ((reqResolved:match("^[^-]+") or reqResolved):match("^%s*(.-)%s*$") or reqResolved):lower()
+        local rawReqClean = ((requesterName:match("^[^-]+") or requesterName):match("^%s*(.-)%s*$") or requesterName):lower()
+        local memClean = ((memberName:match("^[^-]+") or memberName):match("^%s*(.-)%s*$") or memberName):lower()
+        if reqClean ~= memClean and rawReqClean ~= memClean and not group:canEdit(requesterName, nil, myGuid) then
             return false, "Sem permissão para alterar função deste membro."
         end
     end
@@ -744,9 +729,6 @@ end
 ---@return LFGCard[]
 function GroupService:getAllLFGCards()
     if not self._lfgRepository then return {} end
-    if self._lfgRepository.cleanExpired then
-        self._lfgRepository:cleanExpired()
-    end
     return self._lfgRepository:findAll()
 end
 
@@ -755,9 +737,6 @@ end
 ---@return LFGCard[]
 function GroupService:getLFGCardsByType(groupType)
     if not self._lfgRepository then return {} end
-    if self._lfgRepository.cleanExpired then
-        self._lfgRepository:cleanExpired()
-    end
     return self._lfgRepository:findByType(groupType)
 end
 
@@ -771,7 +750,7 @@ function GroupService:inviteGroupToParty(groupId)
     local members = group:getMembers() or {}
     local myName = (UnitName and UnitName("player")) or ""
     local myFullName = self:resolveCreatorName() or myName
-    local myFirstLower = ((myName:match("^[^-]+") or myName):match("^(%S+)") or ""):lower()
+    local myNameLower = ((myName:match("^[^-]+") or myName):match("^%s*(.-)%s*$") or ""):lower()
     local myFullLower = ((myFullName:match("^[^-]+") or myFullName):match("^%s*(.-)%s*$") or ""):lower()
     local invited = 0
 
@@ -788,9 +767,11 @@ function GroupService:inviteGroupToParty(groupId)
         local rawTarget = m.name
         if rawTarget and rawTarget ~= "" then
             local noRealm = (rawTarget:match("^[^-]+") or rawTarget):match("^%s*(.-)%s*$") or ""
+            local noRealmLower = noRealm:lower()
             local firstOnly = noRealm:match("^(%S+)") or noRealm
-            local isSelfTarget = (noRealm:lower() == myFullLower)
-                or (myFirstLower ~= "" and firstOnly:lower() == myFirstLower)
+            -- Compara nome completo (evita pular homônimos que compartilham apenas o primeiro nome)
+            local isSelfTarget = (myFullLower ~= "" and noRealmLower == myFullLower)
+                or (myNameLower ~= "" and noRealmLower == myNameLower)
             if not isSelfTarget and firstOnly ~= "" then
                 if C_PartyInfo and C_PartyInfo.InviteUnit then
                     pcall(C_PartyInfo.InviteUnit, firstOnly)

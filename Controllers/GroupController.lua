@@ -344,7 +344,7 @@ function GroupController:show()
 
     self:refreshGroups()
     if self._groupView then
-        self._groupView:show()
+        self._groupView:show(true)
     end
 end
 

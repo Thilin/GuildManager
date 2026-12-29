@@ -76,19 +76,8 @@ function GuildBankController:initHooks()
             end
         end)
         self._itemCacheFrame = f
-
-        local bankFrame = self._guildBankView and self._guildBankView.getFrame and self._guildBankView:getFrame()
-        if bankFrame and bankFrame.HookScript then
-            bankFrame:HookScript("OnShow", function()
-                pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
-            end)
-            bankFrame:HookScript("OnHide", function()
-                pcall(f.UnregisterEvent, f, "GET_ITEM_INFO_RECEIVED")
-            end)
-            if bankFrame:IsShown() then
-                pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
-            end
-        end
+        self._bankFrameHooked = false
+        self:_ensureBankFrameHook()
     end
 
     SLASH_GUILDMANAGER_BANK1 = "/gmbanco"
@@ -114,6 +103,24 @@ function GuildBankController:refresh()
     self._guildBankView:setSnapshot(snap)
 end
 
+function GuildBankController:_ensureBankFrameHook()
+    if self._bankFrameHooked or not self._itemCacheFrame then return end
+    local bankFrame = self._guildBankView and self._guildBankView.getFrame and self._guildBankView:getFrame()
+    if bankFrame and bankFrame.HookScript then
+        self._bankFrameHooked = true
+        local f = self._itemCacheFrame
+        bankFrame:HookScript("OnShow", function()
+            pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+        end)
+        bankFrame:HookScript("OnHide", function()
+            pcall(f.UnregisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+        end)
+        if bankFrame:IsShown() then
+            pcall(f.RegisterEvent, f, "GET_ITEM_INFO_RECEIVED")
+        end
+    end
+end
+
 ---@param subTab string|nil @"ITEMS"|"ITEM_LOG"|"MONEY_LOG"
 function GuildBankController:show(subTab)
     if not self._guildBankView then return end
@@ -121,6 +128,7 @@ function GuildBankController:show(subTab)
         self._guildBankView:switchSubTab(subTab, true)
     end
     self._guildBankView:show()
+    self:_ensureBankFrameHook()
 end
 
 function GuildBankController:hide()

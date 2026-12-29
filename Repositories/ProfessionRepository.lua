@@ -21,6 +21,15 @@ end
 function ProfessionRepository:_getMemberList()
     local src = self._memberSource or self._memberRepository or (_G.GM and (_G.GM.memberService or _G.GM.memberRepository))
     if not src then return {} end
+
+    local repo = (src._repository and src._repository.getRevision) and src._repository
+        or (src.getRevision and src)
+        or (_G.GM and _G.GM.memberRepository)
+    local curRev = (repo and repo.getRevision and repo:getRevision()) or -1
+    if curRev >= 0 and self._cachedDedupList and self._cachedDedupRev == curRev then
+        return self._cachedDedupList
+    end
+
     local list = {}
     if type(src.getAllMembers) == "function" then
         list = src:getAllMembers() or {}
@@ -28,18 +37,18 @@ function ProfessionRepository:_getMemberList()
         list = src:findAll() or {}
     end
 
-    -- Deduplica membros pelo GUID ou primeiro nome, priorizando a versão que tem Nome e Sobrenome (espaço)
+    -- Deduplica membros pelo GUID (ou nome completo em lowercase quando sem GUID, evitando colisão de homônimos)
     local byKey = {}
     local deduped = {}
 
     for _, m in ipairs(list) do
         if m and m.getName then
             local name = m:getName() or ""
+            local clean = (name:match("^[^-]+") or name):match("^%s*(.-)%s*$") or name
             local guid = m.getGuid and m:getGuid() or ""
-            local hasSpace = (name:find("%s") ~= nil)
-            local first = (name:match("^(%S+)") or name):lower()
+            local hasSpace = (clean:find("%s") ~= nil)
 
-            local key = (guid ~= "") and ("G_" .. guid) or ("N_" .. first)
+            local key = (guid ~= "") and ("G_" .. guid) or ("N_" .. clean:lower())
             if not byKey[key] then
                 byKey[key] = m
                 table.insert(deduped, m)
@@ -57,6 +66,11 @@ function ProfessionRepository:_getMemberList()
                 end
             end
         end
+    end
+
+    if curRev >= 0 then
+        self._cachedDedupList = deduped
+        self._cachedDedupRev = curRev
     end
 
     return deduped
@@ -217,8 +231,9 @@ function ProfessionRepository:getCraftersForRecipe(profKey, recipeId)
     return result
 end
 
---- Constrói em uma única passada O(N) sobre os membros da profissão um mapa [recipeKey] -> quantidade de artesãos.
---- Elimina a necessidade de chamar countCraftersForRecipe() para cada receita em O(R * N^2).
+--- Constrói em passada única O(N + R) o mapa [recipeKey] -> quantidade de artesãos,
+--- incluindo tanto receitas aprendidas explicitamente quanto receitas base de treinador (rank >= reqSkill),
+--- mantendo 100% de consistência com Member:knowsRecipe() e getCraftersForRecipe().
 ---@param profKey string
 ---@return table<any, number>
 function ProfessionRepository:getRecipeCrafterCountMap(profKey)
@@ -229,6 +244,14 @@ function ProfessionRepository:getRecipeCrafterCountMap(profKey)
     local members = self:_getMemberList()
     local getById = ProfessionData and ProfessionData.getRecipeById
     local normText = ProfessionData and ProfessionData.normalizeText
+    local MAX_SKILL_BUCKET = 375
+    local rankHist = {}
+
+    local function isBaselineTrainerRecipe(rDef)
+        if not rDef then return false end
+        local src = rDef.source
+        return not (src == "drop" or src == "reputation" or src == "raid")
+    end
 
     for i = 1, #members do
         local member = members[i]
@@ -243,44 +266,98 @@ function ProfessionRepository:getRecipeCrafterCountMap(profKey)
 
             if inG then
                 local prof = member:getProfession(profKey)
-                if prof and (prof.rank or 0) > 0 and type(prof.recipes) == "table" then
-                    local seenForMember = {}
-                    local function markKey(k)
-                        if k == nil or k == "" or seenForMember[k] then return end
-                        seenForMember[k] = true
-                        counts[k] = (counts[k] or 0) + 1
-                    end
+                local pRank = prof and (tonumber(prof.rank) or 0) or 0
+                if prof and pRank > 0 then
+                    local clampedRank = math.min(MAX_SKILL_BUCKET, math.max(1, math.floor(pRank)))
+                    rankHist[clampedRank] = (rankHist[clampedRank] or 0) + 1
 
-                    for rKey, val in pairs(prof.recipes) do
-                        if val == true then
-                            markKey(rKey)
-                            local num = tonumber(rKey)
-                            if num then
-                                markKey(num)
-                                markKey(tostring(num))
-                            end
-                            local rDef = getById and getById(rKey, profKey) or nil
-                            if rDef then
-                                if rDef.id then
-                                    markKey(rDef.id)
-                                    markKey(tostring(rDef.id))
+                    if type(prof.recipes) == "table" then
+                        local seenForMember = {}
+                        local function markKey(k)
+                            if k == nil or k == "" or seenForMember[k] then return end
+                            seenForMember[k] = true
+                            counts[k] = (counts[k] or 0) + 1
+                        end
+
+                        for rKey, val in pairs(prof.recipes) do
+                            if val == true then
+                                local rDef = getById and getById(rKey, profKey) or nil
+                                -- Receitas base de treinador com rank >= reqSkill já serão contabilizadas pelo histograma abaixo (sem dupla contagem)
+                                local alreadyCoveredByTrainer = rDef and isBaselineTrainerRecipe(rDef) and (pRank >= (tonumber(rDef.skill) or 1))
+                                if not alreadyCoveredByTrainer then
+                                    markKey(rKey)
+                                    local num = tonumber(rKey)
+                                    if num then
+                                        markKey(num)
+                                        markKey(tostring(num))
+                                    end
+                                    if rDef then
+                                        if rDef.id then
+                                            markKey(rDef.id)
+                                            markKey(tostring(rDef.id))
+                                        end
+                                        if rDef.itemId then
+                                            markKey(rDef.itemId)
+                                            markKey(tostring(rDef.itemId))
+                                        end
+                                        if rDef.name and rDef.name ~= "" then
+                                            markKey(rDef.name)
+                                            if normText then markKey("N:" .. normText(rDef.name)) end
+                                        end
+                                        if rDef.namePT and rDef.namePT ~= "" then
+                                            markKey(rDef.namePT)
+                                            if normText then markKey("N:" .. normText(rDef.namePT)) end
+                                        end
+                                    elseif type(rKey) == "string" and normText then
+                                        markKey("N:" .. normText(rKey))
+                                    end
                                 end
-                                if rDef.itemId then
-                                    markKey(rDef.itemId)
-                                    markKey(tostring(rDef.itemId))
-                                end
-                                if rDef.name and rDef.name ~= "" then
-                                    markKey(rDef.name)
-                                    if normText then markKey("N:" .. normText(rDef.name)) end
-                                end
-                                if rDef.namePT and rDef.namePT ~= "" then
-                                    markKey(rDef.namePT)
-                                    if normText then markKey("N:" .. normText(rDef.namePT)) end
-                                end
-                            elseif type(rKey) == "string" and normText then
-                                markKey("N:" .. normText(rKey))
                             end
                         end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Soma cumulativa reversa: suffixCount[s] = quantos membros têm prof.rank >= s
+    local suffixCount = {}
+    local running = 0
+    for s = MAX_SKILL_BUCKET, 1, -1 do
+        running = running + (rankHist[s] or 0)
+        suffixCount[s] = running
+    end
+
+    -- Adiciona crafters de receitas base de treinador em O(R)
+    if running > 0 and ProfessionData and ProfessionData.getRecipesForProfession then
+        local allRecipes = ProfessionData.getRecipesForProfession(profKey) or {}
+        for i = 1, #allRecipes do
+            local rDef = allRecipes[i]
+            if rDef and isBaselineTrainerRecipe(rDef) then
+                local reqSkill = math.min(MAX_SKILL_BUCKET, math.max(1, tonumber(rDef.skill) or 1))
+                local trainerCount = suffixCount[reqSkill] or 0
+                if trainerCount > 0 then
+                    local added = {}
+                    local function addTrainerKey(k)
+                        if k == nil or k == "" or added[k] then return end
+                        added[k] = true
+                        counts[k] = (counts[k] or 0) + trainerCount
+                    end
+                    if rDef.id then
+                        addTrainerKey(rDef.id)
+                        addTrainerKey(tostring(rDef.id))
+                    end
+                    if rDef.itemId then
+                        addTrainerKey(rDef.itemId)
+                        addTrainerKey(tostring(rDef.itemId))
+                    end
+                    if rDef.name and rDef.name ~= "" then
+                        addTrainerKey(rDef.name)
+                        if normText then addTrainerKey("N:" .. normText(rDef.name)) end
+                    end
+                    if rDef.namePT and rDef.namePT ~= "" then
+                        addTrainerKey(rDef.namePT)
+                        if normText then addTrainerKey("N:" .. normText(rDef.namePT)) end
                     end
                 end
             end

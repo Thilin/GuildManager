@@ -65,9 +65,7 @@ function ChatMentionView:new()
     instance._flashOverlay = nil
     instance._lastSoundPlayTime = 0
 
-    instance:createPickerUI()
-    instance:createFlashOverlay()
-
+    -- Lazy UI: picker e flashOverlay só são criados na primeira utilização (zero frames no login)
     return instance
 end
 

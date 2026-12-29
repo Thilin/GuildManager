@@ -61,6 +61,14 @@ local function cleanCharName(name)
     return s:match("^%s*(.-)%s*$") or ""
 end
 
+local function canSendAddonMessageNow()
+    if InCombatLockdown and InCombatLockdown() then return false end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+        return false
+    end
+    return true
+end
+
 local function normalizeBossName(name)
     if not name or type(name) ~= "string" then return "" end
     local s = name:lower()
@@ -456,6 +464,11 @@ function DungeonService:new(db, memberService, guildRosterService, syncService)
     instance._currentGuildMembers = {}
     instance._currentGroupSize = 0
     instance._pendingBroadcasts = {} -- [dedupeSig] = true (evita broadcast redundante se colega do grupo já transmitiu)
+    instance._pendingKillBroadcastQueue = {} -- [dedupeSig] = { entry = entry, readyAt = monoTime }
+    instance._pendingKillFlushScheduled = false
+    instance._trackedFinalBoss = nil
+    instance._pendingBossVerifyAfterCombat = false
+    instance._pendingEvalAfterCombat = false
     instance._bannerFrame = nil
     instance._bannerHideToken = 0
 
@@ -515,73 +528,69 @@ function DungeonService:getBossDisplayName(key, fallback)
     return (fallback and fallback ~= "") and fallback or ""
 end
 
---- Resolve o nome canônico completo (com sobrenome do WoW Forever) de uma unidade do grupo.
+--- Resolve o nome canônico completo (com sobrenome do WoW Forever) de uma unidade do grupo,
+--- validando rigorosamente via GuildRosterService:validateGroupUnitInGuild (GUID ou Nome + Sobrenome completo).
 ---@param unit string
 ---@return string canonicalName, boolean isGuildMate
 function DungeonService:_inspectGroupUnit(unit, myGuildLower)
     if not UnitExists or not UnitExists(unit) then
         return "", false
     end
-    local rawName = UnitName and UnitName(unit) or ""
-    local clean = cleanCharName(rawName)
-    local guid = UnitGUID and UnitGUID(unit) or ""
 
-    local isGuildMate = false
+    local rosterSvc = self._guildRosterService or (_G.GM and _G.GM.guildRosterService)
+    if rosterSvc and rosterSvc.validateGroupUnitInGuild then
+        local isMate, canonicalName = rosterSvc:validateGroupUnitInGuild(unit)
+        return canonicalName or "", isMate == true
+    end
+
+    -- Fallback estrito (sem _firstNameCache) caso GuildRosterService ainda não esteja disponível
+    local rawName = UnitName and UnitName(unit) or ""
+    local clean = (not isSecretValue(rawName)) and cleanCharName(rawName) or ""
+    local rawGuid = UnitGUID and UnitGUID(unit) or ""
+    local guid = (type(rawGuid) == "string" and not isSecretValue(rawGuid)) and rawGuid or ""
+
     if unit == "player" then
-        isGuildMate = (myGuildLower ~= "")
-    else
-        -- 1. Verificação direta via API da Blizzard (GetGuildInfo)
-        if GetGuildInfo and myGuildLower ~= "" then
-            local ok, uGuild = pcall(GetGuildInfo, unit)
-            if ok and type(uGuild) == "string" and uGuild ~= "" then
-                if uGuild:lower() == myGuildLower then
-                    isGuildMate = true
-                end
+        local myFull = (self._memberService and self._memberService.resolvePlayerFullName and cleanCharName(self._memberService:resolvePlayerFullName(true) or "")) or clean
+        return (myFull ~= "" and myFull or clean), (myGuildLower ~= "")
+    end
+
+    local blizzSameGuild = false
+    if GetGuildInfo and myGuildLower ~= "" then
+        local ok, uGuild = pcall(GetGuildInfo, unit)
+        if ok and type(uGuild) == "string" and not isSecretValue(uGuild) and uGuild ~= "" then
+            if uGuild:lower() ~= myGuildLower then
+                return "", false
             end
+            blizzSameGuild = true
         end
     end
 
-    -- Resolve entidade Member (nome completo com sobrenome + fallback de verificação na guilda se GetGuildInfo ainda não carregou)
     local memberObj = nil
     if self._memberService then
         if guid ~= "" and self._memberService.getMemberByGuid then
             memberObj = self._memberService:getMemberByGuid(guid)
         end
-        if not memberObj and clean ~= "" and self._memberService.getMember then
-            memberObj = self._memberService:getMember(clean)
-        end
-        if not memberObj and clean ~= "" and not clean:find("%s") and self._memberService.resolveFullName then
-            local resolved = self._memberService:resolveFullName(clean)
-            if resolved and resolved ~= "" and resolved:find("%s") then
-                clean = cleanCharName(resolved)
-                if self._memberService.getMember then
-                    memberObj = self._memberService:getMember(clean)
-                end
-            end
+        if not memberObj and clean ~= "" and self._memberService.getMemberExact then
+            memberObj = self._memberService:getMemberExact(clean)
         end
     end
 
-    if memberObj then
-        if memberObj.getName then
-            local mName = cleanCharName(memberObj:getName())
-            if mName ~= "" then
-                clean = mName
-            end
+    if memberObj and (not memberObj.isInGuild or memberObj:isInGuild() == true) then
+        local memGuid = memberObj.getGuid and memberObj:getGuid() or ""
+        if guid ~= "" and memGuid ~= "" and memGuid ~= guid then
+            return "", false
         end
-        if not isGuildMate and (not memberObj.isInGuild or memberObj:isInGuild()) then
-            isGuildMate = true
-        end
-    end
-
-    -- Para o jogador local, tenta também resolvePlayerFullName
-    if unit == "player" and self._memberService and self._memberService.resolvePlayerFullName then
-        local myFull = cleanCharName(self._memberService:resolvePlayerFullName() or "")
-        if myFull ~= "" then
-            clean = myFull
+        if guid ~= "" or clean:find("%s") or blizzSameGuild then
+            local mName = memberObj.getName and cleanCharName(memberObj:getName()) or clean
+            return (mName ~= "" and mName or clean), true
         end
     end
 
-    return clean, isGuildMate
+    if blizzSameGuild and clean ~= "" then
+        return clean, true
+    end
+
+    return "", false
 end
 
 --- Escaneia o grupo atual e retorna os membros da guilda presentes.
@@ -747,85 +756,134 @@ function DungeonService:_showBanner(title, subtitle, isVictory)
     end
 end
 
---- Liga ou desliga COMBAT_LOG_EVENT_UNFILTERED sob demanda (apenas quando o chefe final é avistado/engajado).
----@param shouldArm boolean
-function DungeonService:_setCombatLogArmed(shouldArm)
-    if not self._eventFrame then return end
-    if shouldArm then
-        if not self._combatLogArmed then
-            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "COMBAT_LOG_EVENT_UNFILTERED")
-            self._combatLogArmed = true
-        end
-    else
-        if self._combatLogArmed then
-            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "COMBAT_LOG_EVENT_UNFILTERED")
-            self._combatLogArmed = false
-        end
-    end
-end
-
---- Verifica se a unidade (target/mouseover) corresponde a algum chefe final do catálogo.
+--- Verifica se a unidade (target) corresponde a algum chefe final do catálogo, retornando sua entrada.
 ---@param unit string
----@return boolean
-function DungeonService:_isUnitFinalBoss(unit)
-    if not UnitExists or not UnitExists(unit) then return false end
+---@return table|nil
+function DungeonService:_matchUnitFinalBoss(unit)
+    if not UnitExists or not UnitExists(unit) then return nil end
     if UnitGUID then
         local guid = UnitGUID(unit)
         if guid and not isSecretValue(guid) then
             local npcId = extractNpcIdFromGuid(guid)
             if npcId and BOSS_BY_NPC_ID[npcId] then
-                return true
+                return BOSS_BY_NPC_ID[npcId]
             end
         end
     end
-    if UnitName then
+    if not (InCombatLockdown and InCombatLockdown()) and UnitName then
         local name = UnitName(unit)
         if name and not isSecretValue(name) and type(name) == "string" and name ~= "" then
-            if BOSS_BY_NAME[normalizeBossName(name)] then
-                return true
+            local matched = BOSS_BY_NAME[normalizeBossName(name)]
+            if matched then
+                return matched
             end
         end
     end
-    return false
+    return nil
 end
 
---- Ativa ou desativa a escuta leve de encontro apenas enquanto o jogador está em uma masmorra em grupo da guilda.
---- COMBAT_LOG_EVENT_UNFILTERED permanece DESLIGADO durante trash e chefes intermediários, sendo armado apenas no chefe final.
+--- Ativa ou desativa a escuta 100% Blizzard-safe (sem CLEU e sem mouseover) apenas em masmorras de grupo da guilda.
+--- Nota: PLAYER_REGEN_ENABLED permanece sempre registrado em initHooks() para acordar _pendingEvalAfterCombat.
 function DungeonService:_updateCombatListeners(shouldEnable)
     if not self._eventFrame then return end
     if shouldEnable then
         if not self._combatListening then
             pcall(self._eventFrame.RegisterEvent, self._eventFrame, "BOSS_KILL")
-            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "ENCOUNTER_START")
             pcall(self._eventFrame.RegisterEvent, self._eventFrame, "ENCOUNTER_END")
             pcall(self._eventFrame.RegisterEvent, self._eventFrame, "PLAYER_TARGET_CHANGED")
-            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "UPDATE_MOUSEOVER_UNIT")
-            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "PLAYER_REGEN_ENABLED")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "LOOT_READY")
+            pcall(self._eventFrame.RegisterEvent, self._eventFrame, "LOOT_OPENED")
             self._combatListening = true
         end
     else
-        self:_setCombatLogArmed(false)
+        self._trackedFinalBoss = nil
+        self._pendingBossVerifyAfterCombat = false
+        self._creditedDeadGuids = nil
         if self._combatListening then
             pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "BOSS_KILL")
-            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "ENCOUNTER_START")
             pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "ENCOUNTER_END")
             pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "PLAYER_TARGET_CHANGED")
-            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "UPDATE_MOUSEOVER_UNIT")
-            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "PLAYER_REGEN_ENABLED")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "LOOT_READY")
+            pcall(self._eventFrame.UnregisterEvent, self._eventFrame, "LOOT_OPENED")
             self._combatListening = false
         end
     end
 end
 
+--- Drena broadcasts de DG_KILL pendentes apenas quando fora de combate e fora de InChatMessagingLockdown().
+function DungeonService:_flushPendingKillBroadcasts()
+    if not self._pendingKillBroadcastQueue or next(self._pendingKillBroadcastQueue) == nil then
+        return
+    end
+
+    if not canSendAddonMessageNow() then
+        if not self._pendingKillFlushScheduled and C_Timer and C_Timer.After then
+            self._pendingKillFlushScheduled = true
+            C_Timer.After(2.0, function()
+                self._pendingKillFlushScheduled = false
+                self:_flushPendingKillBroadcasts()
+            end)
+        end
+        return
+    end
+
+    local nowMono = (GetTime and GetTime()) or 0
+    local earliestNext = nil
+    local toSend = nil
+
+    for dedupeSig, item in pairs(self._pendingKillBroadcastQueue) do
+        if not self._pendingBroadcasts[dedupeSig] then
+            self._pendingKillBroadcastQueue[dedupeSig] = nil
+        elseif nowMono >= (item.readyAt or 0) then
+            toSend = toSend or {}
+            toSend[#toSend + 1] = { sig = dedupeSig, entry = item.entry }
+            self._pendingKillBroadcastQueue[dedupeSig] = nil
+            self._pendingBroadcasts[dedupeSig] = nil
+        else
+            local rem = (item.readyAt or 0) - nowMono
+            if not earliestNext or rem < earliestNext then
+                earliestNext = rem
+            end
+        end
+    end
+
+    if toSend and self._syncService and self._syncService.broadcastDungeonKill then
+        for i = 1, #toSend do
+            if canSendAddonMessageNow() then
+                self._syncService:broadcastDungeonKill(toSend[i].entry, true)
+            else
+                -- Recoloca se o combate/lockdown voltou no meio do loop
+                self._pendingBroadcasts[toSend[i].sig] = true
+                self._pendingKillBroadcastQueue[toSend[i].sig] = { entry = toSend[i].entry, readyAt = nowMono + 2.0 }
+                earliestNext = 2.0
+            end
+        end
+    end
+
+    if earliestNext and not self._pendingKillFlushScheduled and C_Timer and C_Timer.After then
+        self._pendingKillFlushScheduled = true
+        C_Timer.After(math.max(0.5, earliestNext + 0.1), function()
+            self._pendingKillFlushScheduled = false
+            self:_flushPendingKillBroadcasts()
+        end)
+    end
+end
+
 --- Avalia se o jogador está dentro de uma masmorra com pelo menos outros 2 membros da guilda (total >= 3).
 function DungeonService:evaluateInstanceState()
+    if InCombatLockdown and InCombatLockdown() then
+        self._pendingEvalAfterCombat = true
+        return
+    end
+    self._pendingEvalAfterCombat = false
+
     local inInstance, instanceType = false, "none"
     if IsInInstance then
         inInstance, instanceType = IsInInstance()
     end
 
     local numGroup = GetNumGroupMembers and GetNumGroupMembers() or 0
-    -- Aceita masmorras de 5 jogadores ("party") e UBRS (raid de até 10 jogadores)
+    -- Aceita masmorras de 5 jogadores ("party") e UBRS (raid de até 10 jogadores); ignora raides > 10
     local isDungeonInstance = inInstance and (
         instanceType == "party"
         or (instanceType == "raid" and numGroup > 0 and numGroup <= 10)
@@ -839,6 +897,7 @@ function DungeonService:evaluateInstanceState()
         self._currentGuildMembers = {}
         self._currentGroupSize = 0
         self:_updateCombatListeners(false)
+        self:_flushPendingKillBroadcasts()
         return
     end
 
@@ -982,15 +1041,30 @@ function DungeonService:recordDungeonKill(runData, isFromSync)
     end
 
     -- Marca assinatura para cancelar broadcast redundante caso outro colega do grupo já tenha transmitido
+    -- (compara janela real de DEDUPE_WINDOW_SECONDS em vez de apenas bucket de 300s para evitar erro na borda de 5 min)
     local dedupeSig = dungeonKey .. ":" .. tostring(math.floor(ts / DEDUPE_WINDOW_SECONDS))
     if isFromSync then
         self._pendingBroadcasts[dedupeSig] = nil
+        if self._pendingKillBroadcastQueue then
+            self._pendingKillBroadcastQueue[dedupeSig] = nil
+            for qSig, qItem in pairs(self._pendingKillBroadcastQueue) do
+                if qItem and qItem.entry and qItem.entry.dungeonKey == dungeonKey
+                    and math.abs((tonumber(qItem.entry.timestamp) or 0) - ts) <= DEDUPE_WINDOW_SECONDS then
+                    self._pendingKillBroadcastQueue[qSig] = nil
+                    self._pendingBroadcasts[qSig] = nil
+                end
+            end
+        end
     end
 
     local existing = self:_findDuplicateRun(dungeonKey, ts, cleanMembers, runId)
     if existing then
         local merged = mergeRunMembers(existing, cleanMembers)
         if merged then
+            self._revision = (self._revision or 0) + 1
+            if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+                _G.GM.rewardService:invalidateAutoCountsCache()
+            end
             self:notifyListeners("DUNGEON_KILL_UPDATED", existing)
         end
         return existing, false
@@ -1035,6 +1109,10 @@ function DungeonService:recordDungeonKill(runData, isFromSync)
         table.remove(runs)
     end
 
+    self._revision = (self._revision or 0) + 1
+    if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+        _G.GM.rewardService:invalidateAutoCountsCache()
+    end
     self:notifyListeners("DUNGEON_KILL_RECORDED", entry)
 
     if not isFromSync then
@@ -1050,25 +1128,22 @@ function DungeonService:recordDungeonKill(runData, isFromSync)
             print(string.format(chatFmt, dispBoss, dispDungeon, table.concat(cleanMembers, ", ")))
         end
 
-        -- Compartilha com toda a guilda com pequeno escalonamento para evitar 5 pacotes simultâneos do mesmo grupo
+        -- Compartilha com toda a guilda SOMENTE fora de combate e fora de InChatMessagingLockdown() (zero ADDON_ACTION_BLOCKED)
         self._pendingBroadcasts[dedupeSig] = true
+        self._pendingKillBroadcastQueue = self._pendingKillBroadcastQueue or {}
         local isLeader = UnitIsGroupLeader and UnitIsGroupLeader("player")
-        local delay = isLeader and 0.4 or (2.0 + math.random() * 2.5)
+        local delay = isLeader and 2.5 or (3.5 + math.random() * 2.5)
+        local nowMono = (GetTime and GetTime()) or 0
+        self._pendingKillBroadcastQueue[dedupeSig] = {
+            entry = entry,
+            readyAt = nowMono + delay,
+        }
         if C_Timer and C_Timer.After then
             C_Timer.After(delay, function()
-                if not self._pendingBroadcasts[dedupeSig] then
-                    return -- Outro colega do grupo já transmitiu a mesma kill via P2P
-                end
-                self._pendingBroadcasts[dedupeSig] = nil
-                if self._syncService and self._syncService.broadcastDungeonKill then
-                    self._syncService:broadcastDungeonKill(entry, true)
-                end
+                self:_flushPendingKillBroadcasts()
             end)
         else
-            self._pendingBroadcasts[dedupeSig] = nil
-            if self._syncService and self._syncService.broadcastDungeonKill then
-                self._syncService:broadcastDungeonKill(entry, true)
-            end
+            self:_flushPendingKillBroadcasts()
         end
     end
 
@@ -1124,8 +1199,23 @@ function DungeonService:initHooks()
     frame:RegisterEvent("PLAYER_ENTERING_WORLD")
     frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
     frame:RegisterEvent("GROUP_ROSTER_UPDATE")
+    frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+
+    local function markCorpseCredited(guid)
+        if not guid or guid == "" or isSecretValue(guid) then return true end
+        self._creditedDeadGuids = self._creditedDeadGuids or {}
+        if self._creditedDeadGuids[guid] then
+            return false
+        end
+        self._creditedDeadGuids[guid] = true
+        return true
+    end
 
     local function scheduleEvaluate()
+        if InCombatLockdown and InCombatLockdown() then
+            self._pendingEvalAfterCombat = true
+            return
+        end
         if C_Timer and C_Timer.After then
             if self._evalPending then return end
             self._evalPending = true
@@ -1138,98 +1228,169 @@ function DungeonService:initHooks()
         end
     end
 
-    frame:SetScript("OnEvent", function(_, event, ...)
-        if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-            if not self._isGuildDungeonGroup then return end
-            if not CombatLogGetCurrentEventInfo then return end
-            local ok, _, subevent, _, _, _, _, _, destGUID, destName = pcall(CombatLogGetCurrentEventInfo)
-            if not ok or not subevent or isSecretValue(subevent) or subevent ~= "UNIT_DIED" then
+    local function checkDeadFinalBossFallback(fromLootOrVerifiedEncounter)
+        if not self._isGuildDungeonGroup then return end
+        if InCombatLockdown and InCombatLockdown() then return end
+
+        -- 1. Verifica se o alvo atual é um chefe final morto (cobre Classic + todas as 9 masmorras do WoW Forever por nome)
+        if UnitExists and UnitExists("target") and UnitIsDead and UnitIsDead("target") then
+            local matched = self:_matchUnitFinalBoss("target")
+            if matched then
+                local tGuid = UnitGUID and UnitGUID("target") or nil
+                if markCorpseCredited(tGuid) then
+                    self._trackedFinalBoss = nil
+                    self._pendingBossVerifyAfterCombat = false
+                    self:_handleMatchedFinalBoss(matched)
+                end
                 return
             end
+        end
 
-            local matched = nil
-            if destGUID and not isSecretValue(destGUID) then
-                local npcId = extractNpcIdFromGuid(destGUID)
-                if npcId and BOSS_BY_NPC_ID[npcId] then
-                    matched = BOSS_BY_NPC_ID[npcId]
+        -- 2. Verifica todas as fontes de loot (GetLootSourceInfo retorna pares guid, count) em todos os slots
+        if GetNumLootItems and GetLootSourceInfo then
+            local okNum, numItems = pcall(GetNumLootItems)
+            if okNum and type(numItems) == "number" and numItems > 0 then
+                for slot = 1, numItems do
+                    local srcs = { pcall(GetLootSourceInfo, slot) }
+                    if srcs[1] then
+                        for idx = 2, #srcs, 2 do
+                            local srcGuid = srcs[idx]
+                            if srcGuid and not isSecretValue(srcGuid) then
+                                local npcId = extractNpcIdFromGuid(srcGuid)
+                                if npcId and BOSS_BY_NPC_ID[npcId] then
+                                    if markCorpseCredited(srcGuid) then
+                                        self._trackedFinalBoss = nil
+                                        self._pendingBossVerifyAfterCombat = false
+                                        self:_handleMatchedFinalBoss(BOSS_BY_NPC_ID[npcId])
+                                    end
+                                    return
+                                end
+                            end
+                        end
+                    end
                 end
             end
-            if not matched and destName and not isSecretValue(destName) and type(destName) == "string" and destName ~= "" then
-                matched = BOSS_BY_NAME[normalizeBossName(destName)]
-            end
+        end
 
-            if matched then
-                self:_setCombatLogArmed(false)
-                self:_handleMatchedFinalBoss(matched)
+        -- 3. Fallback para healers / jogadores que não miraram o cadáver e para as 9 masmorras do WoW Forever sem npcId:
+        -- se o chefe final foi mirado recentemente antes/durante a luta e houve confirmação de encontro/loot pós-combate
+        if fromLootOrVerifiedEncounter and self._trackedFinalBoss and self._trackedFinalBoss.entry then
+            local nowMono = (GetTime and GetTime()) or 0
+            local age = nowMono - (self._trackedFinalBoss.seenAt or 0)
+            if age >= 0 and age <= 300 then
+                local trackedGuid = self._trackedFinalBoss.guid
+                local trackedEntry = self._trackedFinalBoss.entry
+                self._trackedFinalBoss = nil
+                self._pendingBossVerifyAfterCombat = false
+                if markCorpseCredited(trackedGuid) then
+                    self:_handleMatchedFinalBoss(trackedEntry)
+                end
             end
+        end
+    end
 
-        elseif event == "ENCOUNTER_START" then
+    frame:SetScript("OnEvent", function(_, event, ...)
+        if event == "PLAYER_TARGET_CHANGED" then
             if not self._isGuildDungeonGroup then return end
-            local _, encounterName = ...
-            -- Só arma COMBAT_LOG_EVENT_UNFILTERED se o encontro for um chefe final conhecido (ou se o nome vier como secret/vazio)
-            if not encounterName or isSecretValue(encounterName) or type(encounterName) ~= "string" or encounterName == "" then
-                self:_setCombatLogArmed(true)
-            elseif BOSS_BY_NAME[normalizeBossName(encounterName)] then
-                self:_setCombatLogArmed(true)
-            end
-
-        elseif event == "PLAYER_TARGET_CHANGED" then
-            if self._isGuildDungeonGroup and not self._combatLogArmed then
-                if self:_isUnitFinalBoss("target") then
-                    self:_setCombatLogArmed(true)
-                end
-            end
-
-        elseif event == "UPDATE_MOUSEOVER_UNIT" then
-            if self._isGuildDungeonGroup and not self._combatLogArmed then
-                if self:_isUnitFinalBoss("mouseover") then
-                    self:_setCombatLogArmed(true)
+            if InCombatLockdown and InCombatLockdown() then return end
+            local matched = self:_matchUnitFinalBoss("target")
+            if matched then
+                local tGuid = UnitGUID and UnitGUID("target") or nil
+                if tGuid and isSecretValue(tGuid) then tGuid = nil end
+                if UnitIsDead and UnitIsDead("target") then
+                    if markCorpseCredited(tGuid) then
+                        self._trackedFinalBoss = nil
+                        self:_handleMatchedFinalBoss(matched)
+                    end
+                else
+                    self._trackedFinalBoss = {
+                        entry = matched,
+                        guid = tGuid,
+                        seenAt = (GetTime and GetTime()) or 0,
+                    }
                 end
             end
 
         elseif event == "PLAYER_REGEN_ENABLED" then
-            if self._combatLogArmed then
-                if C_Timer and C_Timer.After then
-                    C_Timer.After(3.0, function()
-                        if InCombatLockdown and InCombatLockdown() then return end
-                        if not self:_isUnitFinalBoss("target") then
-                            self:_setCombatLogArmed(false)
-                        end
-                    end)
-                else
-                    self:_setCombatLogArmed(false)
+            if self._pendingEvalAfterCombat then
+                scheduleEvaluate()
+            end
+            if self._isGuildDungeonGroup then
+                local verifiedEncounter = (self._pendingBossVerifyAfterCombat == true)
+                checkDeadFinalBossFallback(verifiedEncounter)
+                if verifiedEncounter or self._trackedFinalBoss then
+                    self._pendingBossVerifyAfterCombat = false
+                    if C_Timer and C_Timer.After then
+                        C_Timer.After(0.5, function()
+                            if not (InCombatLockdown and InCombatLockdown()) then
+                                checkDeadFinalBossFallback(verifiedEncounter)
+                            end
+                        end)
+                    end
                 end
+            end
+            self:_flushPendingKillBroadcasts()
+
+        elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
+            if self._isGuildDungeonGroup and not (InCombatLockdown and InCombatLockdown()) then
+                checkDeadFinalBossFallback(true)
             end
 
         elseif event == "BOSS_KILL" then
             if not self._isGuildDungeonGroup then return end
-            self:_setCombatLogArmed(false)
             local _, encounterName = ...
+            local matched = nil
             if encounterName and not isSecretValue(encounterName) and type(encounterName) == "string" and encounterName ~= "" then
-                local matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
-                if matched then
-                    self:_handleMatchedFinalBoss(matched)
-                end
+                matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
+            end
+            if matched then
+                self._trackedFinalBoss = nil
+                self._pendingBossVerifyAfterCombat = false
+                self:_handleMatchedFinalBoss(matched)
+            elseif self._trackedFinalBoss then
+                self._pendingBossVerifyAfterCombat = true
             end
 
         elseif event == "ENCOUNTER_END" then
             if not self._isGuildDungeonGroup then return end
-            self:_setCombatLogArmed(false)
             local _, encounterName, _, _, success = ...
             if isSecretValue(success) or success ~= 1 then return end
+            local matched = nil
             if encounterName and not isSecretValue(encounterName) and type(encounterName) == "string" and encounterName ~= "" then
-                local matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
-                if matched then
-                    self:_handleMatchedFinalBoss(matched)
-                end
+                matched = BOSS_BY_NAME[normalizeBossName(encounterName)]
+            end
+            if matched then
+                self._trackedFinalBoss = nil
+                self._pendingBossVerifyAfterCombat = false
+                self:_handleMatchedFinalBoss(matched)
+            elseif self._trackedFinalBoss then
+                self._pendingBossVerifyAfterCombat = true
             end
 
-        elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" or event == "GROUP_ROSTER_UPDATE" then
+        elseif event == "GROUP_ROSTER_UPDATE" then
+            -- Ignora em combate ou em raides > 10 jogadores (zero CPU no pull de raides 20/40)
+            if InCombatLockdown and InCombatLockdown() then
+                if IsInInstance and IsInInstance() then
+                    self._pendingEvalAfterCombat = true
+                end
+                return
+            end
+            if IsInRaid and IsInRaid() and (GetNumGroupMembers and GetNumGroupMembers() or 0) > 10 then
+                if self._inTrackedDungeon or self._isGuildDungeonGroup then
+                    self:evaluateInstanceState()
+                end
+                return
+            end
+            scheduleEvaluate()
+
+        elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
             scheduleEvaluate()
             -- Reavalia após 3s ao entrar na instância (garante que GetGuildInfo dos colegas já carregou)
-            if (event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA") and C_Timer and C_Timer.After then
+            if C_Timer and C_Timer.After then
                 C_Timer.After(3.0, function()
-                    self:evaluateInstanceState()
+                    if not (InCombatLockdown and InCombatLockdown()) then
+                        self:evaluateInstanceState()
+                    end
                 end)
             end
         end

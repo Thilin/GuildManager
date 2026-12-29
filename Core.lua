@@ -2,6 +2,8 @@ local addonName, addonTable = ...
 
 _G.GM = _G.GM or addonTable or {}
 
+local _nativeIsSecretValue = _G.issecretvalue or issecretvalue
+
 local function compareEmpty(v)
     return v == ""
 end
@@ -10,11 +12,12 @@ end
 ---@param val any
 ---@return boolean
 function GM.isSecretValue(val)
-    if not val then
+    if val == nil then
         return false
     end
-    local isSecret = _G.issecretvalue or issecretvalue
+    local isSecret = _nativeIsSecretValue or _G.issecretvalue
     if isSecret then
+        _nativeIsSecretValue = isSecret
         return isSecret(val) == true
     end
     local ok = pcall(compareEmpty, val)
@@ -249,28 +252,15 @@ initFrame:SetScript("OnEvent", function(self, event, loadedAddon)
                 if activityView and activityView.updateLocale then activityView:updateLocale() end
                 if introView and introView.updateLocale then introView:updateLocale() end
                 if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
+                if changelogView and changelogView.updateLocale then changelogView:updateLocale() end
             end)
         end
 
-        -- Aplica o idioma persistido (padrão enUS)
+        -- Aplica o idioma persistido (padrão enUS) — GM.SetLocale já notifica todos os listeners registrados uma única vez
         local initialLang = settingsService:get("language", "enUS")
         if GM.SetLocale then
             GM.SetLocale(initialLang, true)
         end
-        if settingsView and settingsView.updateLocale then settingsView:updateLocale() end
-        if auditView and auditView.updateLocale then auditView:updateLocale() end
-        if logView and logView.updateLocale then logView:updateLocale() end
-        if groupView and groupView.updateLocale then groupView:updateLocale() end
-        if agendaView and agendaView.updateLocale then agendaView:updateLocale() end
-        if memberView and memberView.updateLocale then memberView:updateLocale() end
-        if worldMapView and worldMapView.updateLocale then worldMapView:updateLocale() end
-        if minimapButton and minimapButton.updateLocale then minimapButton:updateLocale() end
-        if professionView and professionView.updateLocale then professionView:updateLocale() end
-        if rewardView and rewardView.updateLocale then rewardView:updateLocale() end
-        if guildBankView and guildBankView.updateLocale then guildBankView:updateLocale() end
-        if activityView and activityView.updateLocale then activityView:updateLocale() end
-        if introView and introView.updateLocale then introView:updateLocale() end
-        if chatMentionView and chatMentionView.updateLocale then chatMentionView:updateLocale() end
 
         SLASH_GUILDMANAGER_LOC1 = "/gmloc"
         SlashCmdList["GUILDMANAGER_LOC"] = function(msg)
@@ -380,16 +370,31 @@ function GM.switchActiveGuild(guildName, realmName, force)
 
     if GM.database and GM.database.switchGuild then
         local rName = realmName or (GetRealmName and GetRealmName()) or ""
+        local gNameKey = gName or ""
+
+        -- Fast-path O(1) ANTES de Database:getGuildKey() (evita _findMatchingGuildKeys em todo GUILD_ROSTER_UPDATE)
+        if not force and GM._guildSwitchInitialized
+            and (GM._lastSwitchedGuildName or "") == gNameKey
+            and (GM._lastSwitchedRealm or "") == rName then
+            if gNameKey == "" and GM._lastSwitchedGuildKey == nil then
+                return GM._isolatedEmptyDb, nil
+            end
+            if gNameKey ~= "" and GM._lastSwitchedGuildKey ~= nil and GM.database:getActiveDatabase() then
+                return GM.database:getActiveDatabase(), GM._lastSwitchedGuildKey
+            end
+        end
+
         local currentKey = GM.database:getCurrentGuildKey()
         local newKey = GM.database:getGuildKey(gName, rName)
 
-        -- Fast-path: se (guildName, realmName) e a chave da guilda não mudaram (incluindo personagem sem guilda),
-        -- evita reset completo de repositórios e serviços em todo PLAYER_ENTERING_WORLD / GUILD_ROSTER_UPDATE
+        -- Fast-path secundário por chave canônica resolvida
         if not force and GM._guildSwitchInitialized then
             if newKey == nil and GM._lastSwitchedGuildKey == nil and (GM._lastSwitchedRealm or "") == rName then
+                GM._lastSwitchedGuildName = gNameKey
                 return GM._isolatedEmptyDb, nil
             end
             if newKey ~= nil and currentKey == newKey and GM._lastSwitchedGuildKey == newKey and GM.database:getActiveDatabase() then
+                GM._lastSwitchedGuildName = gNameKey
                 return GM.database:getActiveDatabase(), currentKey
             end
         end
@@ -397,6 +402,7 @@ function GM.switchActiveGuild(guildName, realmName, force)
         local guildDb, key = GM.database:switchGuild(gName, rName)
         GM._guildSwitchInitialized = true
         GM._lastSwitchedGuildKey = key
+        GM._lastSwitchedGuildName = gNameKey
         GM._lastSwitchedRealm = rName
 
         local targetDb = guildDb
@@ -437,6 +443,9 @@ function GM.switchActiveGuild(guildName, realmName, force)
         end
         if GM.rewardRepository and GM.rewardRepository.setDatabase then
             GM.rewardRepository:setDatabase(targetDb)
+            if GM.rewardService and GM.rewardService.invalidateAutoCountsCache then
+                GM.rewardService:invalidateAutoCountsCache()
+            end
             if GM.rewardController and GM.rewardView and GM.rewardView:isShown() then
                 GM.rewardController:refresh()
             end
@@ -488,8 +497,40 @@ guildWatchFrame:RegisterEvent("PLAYER_LOGIN")
 guildWatchFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 guildWatchFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
 guildWatchFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
-guildWatchFrame:SetScript("OnEvent", function(_, event)
-    if event == "GUILD_ROSTER_UPDATE" and InCombatLockdown and InCombatLockdown() then
+guildWatchFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+
+local function tryCheckChangelogOnLogin()
+    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+        GM._pendingChangelogCheck = true
+        return
+    end
+    GM._pendingChangelogCheck = false
+    if GM.changelogView and GM.changelogView.checkVersionOnLogin then
+        if GM.introView and GM.introView.isShown and GM.introView:isShown() then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(10.0, tryCheckChangelogOnLogin)
+            end
+        else
+            GM.changelogView:checkVersionOnLogin(_G.GM_DB)
+        end
+    end
+end
+
+guildWatchFrame:SetScript("OnEvent", function(_, event, arg1)
+    if event == "PLAYER_GUILD_UPDATE" and arg1 and arg1 ~= "player" then
+        return
+    end
+    if (event == "GUILD_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE") and InCombatLockdown and InCombatLockdown() then
+        return
+    end
+    if event == "PLAYER_REGEN_ENABLED" then
+        if GM._pendingChangelogCheck and not (IsInInstance and IsInInstance()) then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(2.0, tryCheckChangelogOnLogin)
+            else
+                tryCheckChangelogOnLogin()
+            end
+        end
         return
     end
     if GM.switchActiveGuild then
@@ -514,23 +555,9 @@ guildWatchFrame:SetScript("OnEvent", function(_, event)
         end
 
         if C_Timer and C_Timer.After then
-            C_Timer.After(3.0, function()
-                if GM.changelogView and GM.changelogView.checkVersionOnLogin then
-                    if GM.introView and GM.introView.isShown and GM.introView:isShown() then
-                        C_Timer.After(10.0, function()
-                            if GM.changelogView and GM.changelogView.checkVersionOnLogin then
-                                GM.changelogView:checkVersionOnLogin(_G.GM_DB)
-                            end
-                        end)
-                    else
-                        GM.changelogView:checkVersionOnLogin(_G.GM_DB)
-                    end
-                end
-            end)
+            C_Timer.After(3.0, tryCheckChangelogOnLogin)
         else
-            if GM.changelogView and GM.changelogView.checkVersionOnLogin then
-                GM.changelogView:checkVersionOnLogin(_G.GM_DB)
-            end
+            tryCheckChangelogOnLogin()
         end
     end
 end)

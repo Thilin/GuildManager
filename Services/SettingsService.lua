@@ -146,19 +146,29 @@ function SettingsService:new(db, logRepository, memberService, guildRosterServic
     return instance
 end
 
---- Carrega chaves específicas da guilda (tagline, promoção por data) da partição da guilda ativa.
+--- Carrega chaves específicas da guilda (tagline, promoção por data) da partição da guilda ativa,
+--- restaurando defaults quando a nova guilda ainda não possui valores próprios (evita vazamento da Guilda A para B).
 ---@param guildDb table|nil
 function SettingsService:_loadGuildScopedSettings(guildDb)
-    if type(guildDb) ~= "table" or type(guildDb.settings) ~= "table" then return end
-    local gs = guildDb.settings
-    if gs.guildTagline ~= nil and gs.guildTagline ~= "" then
+    local defaults = self._settings and self._settings.getDefaults and self._settings:getDefaults() or {}
+    local gs = (type(guildDb) == "table" and type(guildDb.settings) == "table") and guildDb.settings or {}
+
+    if gs.guildTagline ~= nil then
         self._settings:setGuildTagline(gs.guildTagline)
+    else
+        self._settings:setGuildTagline(defaults.guildTagline or "")
     end
+
     if gs.enableJoinDatePromotions ~= nil then
         self._settings:setJoinDatePromotionsEnabled(gs.enableJoinDatePromotions == true)
+    else
+        self._settings:setJoinDatePromotionsEnabled(defaults.enableJoinDatePromotions == true)
     end
-    if type(gs.rankPromotionDays) == "table" and next(gs.rankPromotionDays) ~= nil then
+
+    if type(gs.rankPromotionDays) == "table" then
         self._settings:setRankPromotionDays(copyShallow(gs.rankPromotionDays))
+    else
+        self._settings:setRankPromotionDays({})
     end
 end
 
@@ -185,8 +195,9 @@ function SettingsService:setGuildDatabase(guildDb)
     end
 
     self._guildDb = isPersistedGuild and guildDb or nil
+    -- Sempre recarrega/reseta chaves guild-scoped ao trocar de guilda (ou sair de guilda)
+    self:_loadGuildScopedSettings(self._guildDb)
     if self._guildDb then
-        self:_loadGuildScopedSettings(self._guildDb)
         self:runStartupLogPurge()
     end
 end
@@ -247,7 +258,10 @@ function SettingsService:save()
 
     local serialized = self._settings:serialize()
     for k, v in pairs(serialized) do
-        self._db.settings[k] = v
+        -- Chaves específicas da guilda ficam estritamente na partição da guilda ativa (evita contaminar outras guildas)
+        if not GUILD_SCOPED_KEYS[k] then
+            self._db.settings[k] = v
+        end
     end
 
     if type(self._guildDb) == "table" then

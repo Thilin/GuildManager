@@ -30,9 +30,20 @@ function ProfessionController:initHooks()
 
     if not view or not service then return end
 
-    -- Escuta alterações disparadas pelo serviço para atualizar a tela
+    -- Escuta alterações disparadas pelo serviço com debounce de 0.15s (evita re-renders síncronos em rajadas P2P)
     service:addListener(function()
-        if view and view.isShown and view:isShown() then
+        if not (view and view.isShown and view:isShown()) then return end
+        if C_Timer and C_Timer.After then
+            if not self._refreshDebouncePending then
+                self._refreshDebouncePending = true
+                C_Timer.After(0.15, function()
+                    self._refreshDebouncePending = false
+                    if view and view.isShown and view:isShown() then
+                        view:refresh()
+                    end
+                end)
+            end
+        else
             view:refresh()
         end
     end)

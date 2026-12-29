@@ -390,8 +390,7 @@ function AgendaView:new()
     instance._inviteeModal = nil
     instance._guildMembers = {}
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -412,7 +411,7 @@ function AgendaView:setOnPromoteMemberCallback(cb) self._onPromoteMemberCallback
 
 function AgendaView:setUpcomingPromotions(promotions, skipRender)
     self._upcomingPromotions = promotions or {}
-    if not skipRender then
+    if not skipRender and self._frame then
         self:renderEvents()
     end
 end
@@ -536,13 +535,22 @@ function AgendaView:updateInviteeModalLocale()
 end
 
 function AgendaView:show()
+    if not self._frame then
+        self:createUI()
+    end
     if self._frame then
         if _G.GM and _G.GM.restoreWindowPosition then
             _G.GM.restoreWindowPosition(self._frame)
         end
         self:updateLocale(true)
         self:updatePermissions()
+        local wasShown = self._frame:IsShown()
         self._frame:Show()
+        -- Quando não estava visível e _onRefreshCallback existe, OnShow já executou refreshAgenda() -> renderEvents() (incluindo UpcomingFeed).
+        -- Evita 3 renders completos síncronos ao abrir a janela.
+        if wasShown or not self._onRefreshCallback then
+            self:renderEvents()
+        end
     end
 end
 
@@ -1298,7 +1306,7 @@ end
 ---@param skipRender boolean|nil
 function AgendaView:setEvents(events, skipRender)
     self._events = events or {}
-    if not skipRender then
+    if not skipRender and self._frame then
         self:renderEvents()
     end
 end
@@ -1319,7 +1327,7 @@ function AgendaView:setUpcomingBirthdays(birthdays, skipRender)
         end
     end
     self._upcomingBirthdays = filtered
-    if not skipRender then
+    if not skipRender and self._frame then
         self:renderUpcomingFeed()
     end
 end
@@ -1849,23 +1857,74 @@ function AgendaView:renderSelectedDayEvents()
             inviteBtn:SetSize(80, 20)
             inviteBtn:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -116, 6)
             inviteBtn:SetText("Convidados")
+            inviteBtn:SetScript("OnClick", function()
+                if card._ev then
+                    self:openInviteeModal(card._ev)
+                end
+            end)
             card.inviteBtn = inviteBtn
 
             local editBtn = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
             editBtn:SetSize(52, 20)
             editBtn:SetPoint("LEFT", inviteBtn, "RIGHT", 4, 0)
             editBtn:SetText("Editar")
+            editBtn:SetScript("OnClick", function()
+                if not card._canOfficer then
+                    local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                    print("|cffff4444[GuildManager]|r " .. (curL["AGENDA_NO_PERM_EDIT"] or "Apenas Oficiais ou o Líder da Guilda podem editar eventos da agenda."))
+                    return
+                end
+                if card._ev then
+                    self:openEventModal(card._ev)
+                end
+            end)
             card.editBtn = editBtn
 
             local deleteBtn = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
             deleteBtn:SetSize(52, 20)
             deleteBtn:SetPoint("LEFT", editBtn, "RIGHT", 4, 0)
             deleteBtn:SetText("Excluir")
+            deleteBtn:SetScript("OnClick", function()
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                if not card._canOfficer then
+                    print(curL["AGENDA_NO_PERM_DELETE_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem excluir eventos da agenda.")
+                    return
+                end
+                local targetEvId = card._eventId
+                if not targetEvId then return end
+                local confirm = true
+                if _G.GM and _G.GM.settingsService and _G.GM.settingsService:get("confirmEventDelete") == false then
+                    confirm = false
+                end
+                if confirm and StaticPopupDialogs then
+                    self._pendingDeleteEventId = targetEvId
+                    StaticPopupDialogs["GM_CONFIRM_DELETE_EVENT"] = {
+                        text = curL["AGENDA_CONFIRM_DELETE_TEXT"] or "Deseja realmente excluir este evento da guilda?",
+                        button1 = curL["YES"] or "Sim",
+                        button2 = curL["NO"] or "Não",
+                        OnAccept = function()
+                            if self._onDeleteEventCallback and self._pendingDeleteEventId then
+                                self._onDeleteEventCallback(self._pendingDeleteEventId)
+                            end
+                        end,
+                        timeout = 0,
+                        whileDead = true,
+                        hideOnEscape = true,
+                        preferredIndex = 3,
+                    }
+                    StaticPopup_Show("GM_CONFIRM_DELETE_EVENT")
+                elseif self._onDeleteEventCallback then
+                    self._onDeleteEventCallback(targetEvId)
+                end
+            end)
             card.deleteBtn = deleteBtn
 
             self._selectedDayCardPool[idx] = card
         end
 
+        card._ev = ev
+        card._eventId = ev:getId()
+        card._canOfficer = canOfficer
         card:ClearAllPoints()
         card:SetPoint("TOPLEFT", self._eventsScrollChild, "TOPLEFT", 2, -totalY)
 
@@ -1894,7 +1953,6 @@ function AgendaView:renderSelectedDayEvents()
         if desc == "" then desc = L["AGENDA_CARD_NO_DESC"] or "|cff666666(Sem descrição adicional)|r" end
         card.descText:SetText(desc)
 
-        local currentEventId = ev:getId()
         if canOfficer then
             card.editBtn:SetAlpha(1.0)
             card.deleteBtn:SetAlpha(1.0)
@@ -1902,52 +1960,6 @@ function AgendaView:renderSelectedDayEvents()
             card.editBtn:SetAlpha(0.55)
             card.deleteBtn:SetAlpha(0.55)
         end
-
-        card.inviteBtn:SetScript("OnClick", function()
-            self:openInviteeModal(ev)
-        end)
-
-        card.editBtn:SetScript("OnClick", function()
-            if not canOfficer then
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                print("|cffff4444[GuildManager]|r " .. (curL["AGENDA_NO_PERM_EDIT"] or "Apenas Oficiais ou o Líder da Guilda podem editar eventos da agenda."))
-                return
-            end
-            self:openEventModal(ev)
-        end)
-
-        card.deleteBtn:SetScript("OnClick", function()
-            local curL = (_G.GM and _G.GM.L) or _G.L or L
-            if not canOfficer then
-                print(curL["AGENDA_NO_PERM_DELETE_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem excluir eventos da agenda.")
-                return
-            end
-            local confirm = true
-            if _G.GM and _G.GM.settingsService and _G.GM.settingsService:get("confirmEventDelete") == false then
-                confirm = false
-            end
-            if confirm and StaticPopupDialogs then
-                StaticPopupDialogs["GM_CONFIRM_DELETE_EVENT"] = {
-                    text = curL["AGENDA_CONFIRM_DELETE_TEXT"] or "Deseja realmente excluir este evento da guilda?",
-                    button1 = curL["YES"] or "Sim",
-                    button2 = curL["NO"] or "Não",
-                    OnAccept = function()
-                        if self._onDeleteEventCallback then
-                            self._onDeleteEventCallback(currentEventId)
-                        end
-                    end,
-                    timeout = 0,
-                    whileDead = true,
-                    hideOnEscape = true,
-                    preferredIndex = 3,
-                }
-                StaticPopup_Show("GM_CONFIRM_DELETE_EVENT")
-            else
-                if self._onDeleteEventCallback then
-                    self._onDeleteEventCallback(currentEventId)
-                end
-            end
-        end)
 
         card:Show()
         totalY = totalY + eventCardHeight + gap
@@ -1987,11 +1999,34 @@ function AgendaView:renderSelectedDayEvents()
             scheduleBtn:SetSize(90, 22)
             scheduleBtn:SetPoint("RIGHT", card, "RIGHT", -8, 0)
             scheduleBtn:SetText("+ Agendar")
+            scheduleBtn:SetScript("OnClick", function()
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                if not card._canOfficer then
+                    print(curL["AGENDA_SCHEDULE_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem agendar eventos.")
+                    return
+                end
+                local bd = card._bdayData
+                if not bd then return end
+                if self._onCreateBirthdayEventCallback and bd.member then
+                    self._onCreateBirthdayEventCallback(bd.member)
+                else
+                    self:openEventModal(nil, {
+                        title = string.format(curL["AGENDA_BDAY_PREFILL_TITLE_FMT"] or "Aniversário de %s", bd.cleanName or bd.name),
+                        type = "ANIVERSARIO",
+                        date = card._selDateStr or "",
+                        time = "20:00",
+                        description = string.format(curL["AGENDA_BDAY_PREFILL_DESC_FMT"] or "Comemoração de aniversário de %s!", bd.cleanName or bd.name),
+                    })
+                end
+            end)
             card.scheduleBtn = scheduleBtn
 
             self._selectedDayBirthdayPool[bIdx] = card
         end
 
+        card._bdayData = b
+        card._canOfficer = canOfficer
+        card._selDateStr = selDateStr
         card:ClearAllPoints()
         card:SetPoint("TOPLEFT", self._eventsScrollChild, "TOPLEFT", 2, -totalY)
 
@@ -2004,13 +2039,16 @@ function AgendaView:renderSelectedDayEvents()
         local tok = b.class and (CLASS_NAME_TO_TOKEN[b.class:upper()] or b.class:upper()) or ""
         local coords = tok ~= "" and CLASS_ICON_COORDS[tok]
         card.cIcon:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
+        card.titleText:ClearAllPoints()
         if coords then
             card.cIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
             card.cIcon:Show()
             card.titleText:SetPoint("LEFT", card.cIcon, "RIGHT", 6, 0)
+            card.titleText:SetPoint("RIGHT", card, "RIGHT", -120, 0)
         else
             card.cIcon:Hide()
-            card.titleText:SetPoint("LEFT", card, "TOPLEFT", 8, -8)
+            card.titleText:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -10)
+            card.titleText:SetPoint("RIGHT", card, "RIGHT", -120, 0)
         end
 
         local lvlPrefix = L["MEMBER_ALT_MGR_LVL_PREFIX"] or "Nv"
@@ -2025,25 +2063,6 @@ function AgendaView:renderSelectedDayEvents()
         else
             card.scheduleBtn:SetAlpha(0.55)
         end
-
-        card.scheduleBtn:SetScript("OnClick", function()
-            local curL = (_G.GM and _G.GM.L) or _G.L or L
-            if not canOfficer then
-                print(curL["AGENDA_SCHEDULE_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem agendar eventos.")
-                return
-            end
-            if self._onCreateBirthdayEventCallback and b.member then
-                self._onCreateBirthdayEventCallback(b.member)
-            else
-                self:openEventModal(nil, {
-                    title = string.format(curL["AGENDA_BDAY_PREFILL_TITLE_FMT"] or "Aniversário de %s", b.cleanName or b.name),
-                    type = "ANIVERSARIO",
-                    date = selDateStr,
-                    time = "20:00",
-                    description = string.format(curL["AGENDA_BDAY_PREFILL_DESC_FMT"] or "Comemoração de aniversário de %s!", b.cleanName or b.name),
-                })
-            end
-        end)
 
         card:Show()
         totalY = totalY + bdayCardHeight + gap
@@ -2085,11 +2104,45 @@ function AgendaView:renderSelectedDayEvents()
             promoteBtn:SetSize(90, 22)
             promoteBtn:SetPoint("RIGHT", card, "RIGHT", -8, 0)
             promoteBtn:SetText(L["AGENDA_PROMOTE_BTN"] or "Promover")
+            promoteBtn:SetScript("OnEnter", function(btn)
+                local pd = card._promoData
+                if not GameTooltip or not pd then return end
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                GameTooltip:SetOwner(btn, "ANCHOR_TOP")
+                GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_TT_TITLE_FMT"] or "|cffffd200Promoção para %s|r", pd.targetRank or ""), 1, 1, 1)
+                if not card._canOfficer then
+                    GameTooltip:AddLine(curL["AGENDA_PROMO_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem promover membros.|r", 1, 0.3, 0.3, true)
+                elseif pd.isEligibleNow then
+                    GameTooltip:AddLine(curL["AGENDA_PROMO_CLICK_NOW_TT"] or "|cff00ff00Clique para promover este membro agora!|r", 0.2, 1.0, 0.2)
+                else
+                    GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_REACHES_ON_DATE_FMT"] or "|cffaaaaaaMembro atinge os %d dias requeridos nesta data.|r", pd.requiredDays or 0), 0.7, 0.7, 0.7)
+                end
+                GameTooltip:Show()
+            end)
+            promoteBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+            promoteBtn:SetScript("OnClick", function()
+                local pd = card._promoData
+                if not pd then return end
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                if not card._canOfficer then
+                    print(curL["AGENDA_PROMO_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem promover membros.")
+                    return
+                end
+                if not pd.isEligibleNow then
+                    print(string.format(curL["AGENDA_PROMO_NOT_YET_DATE_MSG_FMT"] or "|cffffaa00[GuildManager]|r %s atinge a meta no dia previsto (%d dias na guilda).", pd.cleanName or pd.name, pd.requiredDays or 0))
+                    return
+                end
+                if self._onPromoteMemberCallback then
+                    self._onPromoteMemberCallback(pd.name or pd.cleanName, pd.targetRank)
+                end
+            end)
             card.promoteBtn = promoteBtn
 
             self._selectedDayPromoPool[pIdx] = card
         end
 
+        card._promoData = p
+        card._canOfficer = canOfficer
         card:ClearAllPoints()
         card:SetPoint("TOPLEFT", self._eventsScrollChild, "TOPLEFT", 2, -totalY)
 
@@ -2113,36 +2166,6 @@ function AgendaView:renderSelectedDayEvents()
             card.promoteBtn:SetAlpha(0.50)
         end
 
-        card.promoteBtn:SetScript("OnEnter", function(btn)
-            if not GameTooltip then return end
-            local curL = (_G.GM and _G.GM.L) or _G.L or L
-            GameTooltip:SetOwner(btn, "ANCHOR_TOP")
-            GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_TT_TITLE_FMT"] or "|cffffd200Promoção para %s|r", p.targetRank or ""), 1, 1, 1)
-            if not canOfficer then
-                GameTooltip:AddLine(curL["AGENDA_PROMO_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem promover membros.|r", 1, 0.3, 0.3, true)
-            elseif p.isEligibleNow then
-                GameTooltip:AddLine(curL["AGENDA_PROMO_CLICK_NOW_TT"] or "|cff00ff00Clique para promover este membro agora!|r", 0.2, 1.0, 0.2)
-            else
-                GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_REACHES_ON_DATE_FMT"] or "|cffaaaaaaMembro atinge os %d dias requeridos nesta data.|r", p.requiredDays or 0), 0.7, 0.7, 0.7)
-            end
-            GameTooltip:Show()
-        end)
-        card.promoteBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-        card.promoteBtn:SetScript("OnClick", function()
-            local curL = (_G.GM and _G.GM.L) or _G.L or L
-            if not canOfficer then
-                print(curL["AGENDA_PROMO_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem promover membros.")
-                return
-            end
-            if not p.isEligibleNow then
-                print(string.format(curL["AGENDA_PROMO_NOT_YET_DATE_MSG_FMT"] or "|cffffaa00[GuildManager]|r %s atinge a meta no dia previsto (%d dias na guilda).", p.cleanName or p.name, p.requiredDays or 0))
-                return
-            end
-            if self._onPromoteMemberCallback then
-                self._onPromoteMemberCallback(p.name or p.cleanName, p.targetRank)
-            end
-        end)
-
         card:Show()
         totalY = totalY + promoCardHeight + gap
     end
@@ -2162,20 +2185,20 @@ function AgendaView:renderUpcomingFeed()
 
     local combined = {}
 
-    -- 1. Próximos eventos da guilda
+    -- 1. Próximos eventos da guilda (usa hour = 12 para imunidade a DST)
     local curDate = (date and date("*t")) or (os and os.date and os.date("*t")) or { year = 2026, month = 10, day = 19 }
     local todayMidnight = 0
     if time then
-        todayMidnight = time({ year = curDate.year or 2026, month = curDate.month or 10, day = curDate.day or 19, hour = 0, min = 0, sec = 0 })
+        todayMidnight = time({ year = curDate.year or 2026, month = curDate.month or 10, day = curDate.day or 19, hour = 12, min = 0, sec = 0 }) or 0
     end
 
     for _, ev in ipairs(self._events or {}) do
         local norm, m, d, y = normalizeDate(ev:getDate())
         if norm and y and m and d then
             local daysUntil = 9999
-            if time and todayMidnight > 0 then
-                local evMidnight = time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 })
-                daysUntil = math.floor((evMidnight - todayMidnight) / 86400)
+            local evMidnight = (time and todayMidnight > 0) and time({ year = y, month = m, day = d, hour = 12, min = 0, sec = 0 }) or nil
+            if evMidnight then
+                daysUntil = math.floor(((evMidnight - todayMidnight) / 86400) + 0.5)
             else
                 daysUntil = (y - (curDate.year or 2026)) * 365 + (m - (curDate.month or 10)) * 30 + (d - (curDate.day or 19))
             end
@@ -2312,11 +2335,85 @@ function AgendaView:renderUpcomingFeed()
             local actionBtn = CreateFrame("Button", nil, card, "UIPanelButtonTemplate")
             actionBtn:SetSize(72, 20)
             actionBtn:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -6, 6)
+            actionBtn:SetScript("OnEnter", function(btn)
+                local it = card._feedItem
+                if not GameTooltip or not it then return end
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                GameTooltip:SetOwner(btn, "ANCHOR_TOP")
+                if it.itemType == "EVENT" then
+                    GameTooltip:AddLine(curL["AGENDA_VIEW_CAL_TT_TITLE"] or "|cffffd200Ver no Calendário|r", 1, 1, 1)
+                    GameTooltip:AddLine(curL["AGENDA_VIEW_CAL_TT_DESC"] or "|cff00ff00Clique para selecionar esta data no calendário e ver os detalhes.|r", 0.2, 1.0, 0.2)
+                elseif it.itemType == "BIRTHDAY" then
+                    GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_TT_TITLE"] or "|cffffd200Agendar Comemoração|r", 1, 1, 1)
+                    if not card._canOfficer then
+                        GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem agendar comemorações.|r", 1, 0.3, 0.3, true)
+                    else
+                        GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_CLICK_TT"] or "|cff00ff00Clique para criar um evento na agenda para este aniversário.|r", 0.2, 1.0, 0.2)
+                    end
+                elseif it.itemType == "PROMOTION" then
+                    GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_TT_TITLE_FMT"] or "|cffffd200Promoção para %s|r", it.targetRank or ""), 1, 1, 1)
+                    GameTooltip:AddLine(string.format(curL["AGENDA_FEED_PROMO_TIME_TT_FMT"] or "Tempo na guilda: |cffffff00%d dias|r (Meta: %d dias)", it.daysInGuild or 0, it.requiredDays or 0), 1, 1, 1)
+                    if not card._canOfficer then
+                        GameTooltip:AddLine(curL["AGENDA_PROMO_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem promover membros.|r", 1, 0.3, 0.3, true)
+                    elseif it.isEligibleNow then
+                        GameTooltip:AddLine(curL["AGENDA_FEED_PROMO_CLICK_TT"] or "|cff00ff00Clique para promover este membro no jogo!|r", 0.2, 1.0, 0.2)
+                    else
+                        GameTooltip:AddLine(string.format(curL["AGENDA_FEED_PROMO_REM_TT_FMT"] or "|cffaaaaaaMembro ainda não atingiu o tempo mínimo (%d dias restantes).|r", it.daysUntil or 0), 0.7, 0.7, 0.7)
+                    end
+                end
+                GameTooltip:Show()
+            end)
+            actionBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+            actionBtn:SetScript("OnClick", function()
+                local it = card._feedItem
+                if not it then return end
+                local curL = (_G.GM and _G.GM.L) or _G.L or {}
+                if it.itemType == "EVENT" then
+                    self._calendarYear = it.year
+                    self._calendarMonth = it.month
+                    self._selectedDate = { year = it.year, month = it.month, day = it.day }
+                    self:renderCalendar()
+                    self:renderSelectedDayEvents()
+                elseif it.itemType == "BIRTHDAY" then
+                    if not card._canOfficer then
+                        print("|cffff4444[GuildManager]|r " .. (curL["EVENT_ERR_OFFICER_ONLY"] or "Apenas Oficiais ou o Líder da Guilda podem criar eventos da agenda."))
+                        return
+                    end
+                    if self._onCreateBirthdayEventCallback and it.member then
+                        self._onCreateBirthdayEventCallback(it.member)
+                    else
+                        local curYear = (date and date("*t") and date("*t").year) or 2026
+                        local m, d = (it.birthday or ""):match("^(%d%d?)/(%d%d?)$")
+                        local targetDate = string.format("%02d/%02d/%04d", tonumber(d) or 1, tonumber(m) or 1, it.targetYear or curYear)
+                        self:openEventModal(nil, {
+                            title = string.format(curL["AGENDA_BDAY_PREFILL_TITLE_FMT"] or "Aniversário de %s", it.cleanName or it.name),
+                            type = "ANIVERSARIO",
+                            date = targetDate,
+                            time = "20:00",
+                            description = string.format(curL["AGENDA_BDAY_PREFILL_DESC_FMT"] or "Comemoração de aniversário de %s!", it.cleanName or it.name),
+                        })
+                    end
+                elseif it.itemType == "PROMOTION" then
+                    if not card._canOfficer then
+                        print(curL["AGENDA_PROMO_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem promover membros.")
+                        return
+                    end
+                    if not it.isEligibleNow then
+                        print(string.format(curL["AGENDA_FEED_PROMO_REM_MSG_FMT"] or "|cffffaa00[GuildManager]|r %s ainda não atingiu os %d dias necessários para esta promoção (%d dias restantes).", it.cleanName or it.name, it.requiredDays or 0, it.daysUntil or 0))
+                        return
+                    end
+                    if self._onPromoteMemberCallback then
+                        self._onPromoteMemberCallback(it.name or it.cleanName, it.targetRank)
+                    end
+                end
+            end)
             card.actionBtn = actionBtn
 
             self._upcomingFeedCardPool[idx] = card
         end
 
+        card._feedItem = item
+        card._canOfficer = canOfficer
         card:ClearAllPoints()
         card:SetPoint("TOPLEFT", self._birthdaysScrollChild, "TOPLEFT", 2, -totalY)
 
@@ -2346,7 +2443,9 @@ function AgendaView:renderUpcomingFeed()
                 card.cIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
             end
             card.cIcon:Show()
+            card.nameText:ClearAllPoints()
             card.nameText:SetPoint("LEFT", card.cIcon, "RIGHT", 5, 0)
+            card.nameText:SetPoint("RIGHT", card, "RIGHT", -6, 0)
 
             card.nameText:SetText(itemTheme.colorCode .. itemTheme.label .. "|r |cffffffff" .. (item.title or "") .. "|r")
             card.detailText:SetText(string.format(L["AGENDA_FEED_EVENT_DETAIL_FMT"] or "|cffffd200Data: %s|r às %s", item.date or "--/--", item.time or "20:00"))
@@ -2355,34 +2454,21 @@ function AgendaView:renderUpcomingFeed()
             card.actionBtn:SetText(L["AGENDA_VIEW_BTN"] or "Ver")
             card.actionBtn:SetWidth(56)
             card.actionBtn:SetAlpha(1.0)
-            card.actionBtn:SetScript("OnEnter", function(btn)
-                if not GameTooltip then return end
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                GameTooltip:SetOwner(btn, "ANCHOR_TOP")
-                GameTooltip:AddLine(curL["AGENDA_VIEW_CAL_TT_TITLE"] or "|cffffd200Ver no Calendário|r", 1, 1, 1)
-                GameTooltip:AddLine(curL["AGENDA_VIEW_CAL_TT_DESC"] or "|cff00ff00Clique para selecionar esta data no calendário e ver os detalhes.|r", 0.2, 1.0, 0.2)
-                GameTooltip:Show()
-            end)
-            card.actionBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-            card.actionBtn:SetScript("OnClick", function()
-                self._calendarYear = item.year
-                self._calendarMonth = item.month
-                self._selectedDate = { year = item.year, month = item.month, day = item.day }
-                self:renderCalendar()
-                self:renderSelectedDayEvents()
-            end)
 
         elseif item.itemType == "BIRTHDAY" then
             local tok = item.class and (CLASS_NAME_TO_TOKEN[item.class:upper()] or item.class:upper()) or ""
             local coords = tok ~= "" and CLASS_ICON_COORDS[tok]
             card.cIcon:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
+            card.nameText:ClearAllPoints()
             if coords then
                 card.cIcon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
                 card.cIcon:Show()
                 card.nameText:SetPoint("LEFT", card.cIcon, "RIGHT", 5, 0)
+                card.nameText:SetPoint("RIGHT", card, "RIGHT", -6, 0)
             else
                 card.cIcon:Hide()
-                card.nameText:SetPoint("LEFT", card, "TOPLEFT", 8, -6)
+                card.nameText:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+                card.nameText:SetPoint("RIGHT", card, "RIGHT", -6, 0)
             end
 
             card.nameText:SetText(getColoredName(item.cleanName or item.name, item.class) .. " |cff888888(" .. lvlPrefix .. " " .. (item.level or 1) .. ")|r")
@@ -2398,46 +2484,14 @@ function AgendaView:renderUpcomingFeed()
             else
                 card.actionBtn:SetAlpha(0.55)
             end
-            card.actionBtn:SetScript("OnEnter", function(btn)
-                if not GameTooltip then return end
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                GameTooltip:SetOwner(btn, "ANCHOR_TOP")
-                GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_TT_TITLE"] or "|cffffd200Agendar Comemoração|r", 1, 1, 1)
-                if not canOfficer then
-                    GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem agendar comemorações.|r", 1, 0.3, 0.3, true)
-                else
-                    GameTooltip:AddLine(curL["AGENDA_SCHEDULE_BDAY_CLICK_TT"] or "|cff00ff00Clique para criar um evento na agenda para este aniversário.|r", 0.2, 1.0, 0.2)
-                end
-                GameTooltip:Show()
-            end)
-            card.actionBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-            card.actionBtn:SetScript("OnClick", function()
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                if not canOfficer then
-                    print("|cffff4444[GuildManager]|r " .. (curL["EVENT_ERR_OFFICER_ONLY"] or "Apenas Oficiais ou o Líder da Guilda podem criar eventos da agenda."))
-                    return
-                end
-                if self._onCreateBirthdayEventCallback and item.member then
-                    self._onCreateBirthdayEventCallback(item.member)
-                else
-                    local curYear = (date and date("*t") and date("*t").year) or 2026
-                    local m, d = (item.birthday or ""):match("^(%d%d?)/(%d%d?)$")
-                    local targetDate = string.format("%02d/%02d/%04d", tonumber(d) or 1, tonumber(m) or 1, item.targetYear or curYear)
-                    self:openEventModal(nil, {
-                        title = string.format(curL["AGENDA_BDAY_PREFILL_TITLE_FMT"] or "Aniversário de %s", item.cleanName or item.name),
-                        type = "ANIVERSARIO",
-                        date = targetDate,
-                        time = "20:00",
-                        description = string.format(curL["AGENDA_BDAY_PREFILL_DESC_FMT"] or "Comemoração de aniversário de %s!", item.cleanName or item.name),
-                    })
-                end
-            end)
 
         elseif item.itemType == "PROMOTION" then
             card.cIcon:SetTexture("Interface\\Icons\\INV_Shield_06")
             card.cIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
             card.cIcon:Show()
+            card.nameText:ClearAllPoints()
             card.nameText:SetPoint("LEFT", card.cIcon, "RIGHT", 5, 0)
+            card.nameText:SetPoint("RIGHT", card, "RIGHT", -6, 0)
 
             card.nameText:SetText(getColoredName(item.cleanName or item.name, item.class) .. " |cff888888(" .. lvlPrefix .. " " .. (item.level or 1) .. ")|r")
             card.detailText:SetText(string.format(L["AGENDA_FEED_PROMO_DETAIL_FMT"] or "Cargo: %s%s|r (%dd / %dd)", itemTheme.colorCode, item.targetRank or "", item.daysInGuild or 0, item.requiredDays or 0))
@@ -2450,36 +2504,6 @@ function AgendaView:renderUpcomingFeed()
             else
                 card.actionBtn:SetAlpha(0.50)
             end
-            card.actionBtn:SetScript("OnEnter", function(btn)
-                if not GameTooltip then return end
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                GameTooltip:SetOwner(btn, "ANCHOR_TOP")
-                GameTooltip:AddLine(string.format(curL["AGENDA_PROMO_TT_TITLE_FMT"] or "|cffffd200Promoção para %s|r", item.targetRank or ""), 1, 1, 1)
-                GameTooltip:AddLine(string.format(curL["AGENDA_FEED_PROMO_TIME_TT_FMT"] or "Tempo na guilda: |cffffff00%d dias|r (Meta: %d dias)", item.daysInGuild or 0, item.requiredDays or 0), 1, 1, 1)
-                if not canOfficer then
-                    GameTooltip:AddLine(curL["AGENDA_PROMO_NO_PERM_TT"] or "|cffff4444Apenas Oficiais ou o Líder da Guilda podem promover membros.|r", 1, 0.3, 0.3, true)
-                elseif item.isEligibleNow then
-                    GameTooltip:AddLine(curL["AGENDA_FEED_PROMO_CLICK_TT"] or "|cff00ff00Clique para promover este membro no jogo!|r", 0.2, 1.0, 0.2)
-                else
-                    GameTooltip:AddLine(string.format(curL["AGENDA_FEED_PROMO_REM_TT_FMT"] or "|cffaaaaaaMembro ainda não atingiu o tempo mínimo (%d dias restantes).|r", item.daysUntil or 0), 0.7, 0.7, 0.7)
-                end
-                GameTooltip:Show()
-            end)
-            card.actionBtn:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-            card.actionBtn:SetScript("OnClick", function()
-                local curL = (_G.GM and _G.GM.L) or _G.L or L
-                if not canOfficer then
-                    print(curL["AGENDA_PROMO_NO_PERM_MSG"] or "|cffff4444[GuildManager]|r Apenas Oficiais ou o Líder da Guilda podem promover membros.")
-                    return
-                end
-                if not item.isEligibleNow then
-                    print(string.format(curL["AGENDA_FEED_PROMO_REM_MSG_FMT"] or "|cffffaa00[GuildManager]|r %s ainda não atingiu os %d dias necessários para esta promoção (%d dias restantes).", item.cleanName or item.name, item.requiredDays or 0, item.daysUntil or 0))
-                    return
-                end
-                if self._onPromoteMemberCallback then
-                    self._onPromoteMemberCallback(item.name or item.cleanName, item.targetRank)
-                end
-            end)
         end
 
         card:Show()

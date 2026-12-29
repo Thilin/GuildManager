@@ -8,6 +8,8 @@
 SyncService = {}
 SyncService.__index = SyncService
 
+local _nativeIsSecretValue = _G.issecretvalue or issecretvalue
+
 local function compareEmpty(v)
     return v == ""
 end
@@ -16,11 +18,12 @@ end
 ---@param val any
 ---@return boolean
 local function isSecretValue(val)
-    if not val then
+    if val == nil then
         return false
     end
-    local isSecret = _G.issecretvalue or issecretvalue
+    local isSecret = _nativeIsSecretValue or _G.issecretvalue
     if isSecret then
+        _nativeIsSecretValue = isSecret
         return isSecret(val) == true
     end
     local ok = pcall(compareEmpty, val)
@@ -116,10 +119,91 @@ local BULK_SYNC_BATCH_SIZE = 4        -- Quantidade de membros processados por t
 local LFG_SYNC_INTERVAL = 3 * 60      -- Transmissão periódica de cards de LFG ativos (3 minutos = 180s)
 local GROUPS_SYNC_INTERVAL = 3 * 60   -- Sincronização periódica P2P de grupos criados (3 minutos = 180s)
 
---- Envia mensagem de addon com suporte a ChatThrottleLib para proteção total contra limite de mensagens
+local function canSendAddonMessageNow()
+    if InCombatLockdown and InCombatLockdown() then return false end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown and C_ChatInfo.InChatMessagingLockdown() then
+        return false
+    end
+    return true
+end
+
+local deferredRawAddonSends = {}
+local deferredRawHead = 1
+local deferredRawTail = 0
+local deferredRawFlushScheduled = false
+
+local function flushDeferredRawAddonSends()
+    if deferredRawHead > deferredRawTail then
+        deferredRawHead = 1
+        deferredRawTail = 0
+        return
+    end
+    if not canSendAddonMessageNow() then
+        if not deferredRawFlushScheduled and C_Timer and C_Timer.After then
+            deferredRawFlushScheduled = true
+            C_Timer.After(2.0, function()
+                deferredRawFlushScheduled = false
+                flushDeferredRawAddonSends()
+            end)
+        end
+        return
+    end
+    local sent = 0
+    while deferredRawHead <= deferredRawTail and sent < 8 do
+        if not canSendAddonMessageNow() then break end
+        local item = deferredRawAddonSends[deferredRawHead]
+        deferredRawAddonSends[deferredRawHead] = nil
+        deferredRawHead = deferredRawHead + 1
+        if item then
+            if _G.ChatThrottleLib and _G.ChatThrottleLib.SendAddonMessage then
+                pcall(_G.ChatThrottleLib.SendAddonMessage, _G.ChatThrottleLib, item[5], item[1], item[2], item[3], item[4])
+            else
+                local Send = (C_ChatInfo and C_ChatInfo.SendAddonMessage) or _G.SendAddonMessage
+                if Send then
+                    if item[4] then
+                        pcall(Send, item[1], item[2], item[3], item[4])
+                    else
+                        pcall(Send, item[1], item[2], item[3])
+                    end
+                end
+            end
+            sent = sent + 1
+        end
+    end
+    if deferredRawHead > deferredRawTail then
+        deferredRawAddonSends = {}
+        deferredRawHead = 1
+        deferredRawTail = 0
+    elseif not deferredRawFlushScheduled and C_Timer and C_Timer.After then
+        deferredRawFlushScheduled = true
+        C_Timer.After(0.4, function()
+            deferredRawFlushScheduled = false
+            flushDeferredRawAddonSends()
+        end)
+    end
+end
+
+--- Envia mensagem de addon com suporte a ChatThrottleLib e blindagem total contra InCombatLockdown / InChatMessagingLockdown
 local function safeSendAddonMessage(prefix, text, channel, target, prio)
     if not prefix or not text or not channel then return end
     prio = prio or "NORMAL"
+    if not canSendAddonMessageNow() then
+        local count = deferredRawTail - deferredRawHead + 1
+        if count >= 60 then
+            deferredRawAddonSends[deferredRawHead] = nil
+            deferredRawHead = deferredRawHead + 1
+        end
+        deferredRawTail = deferredRawTail + 1
+        deferredRawAddonSends[deferredRawTail] = { prefix, text, channel, target, prio }
+        if not deferredRawFlushScheduled and C_Timer and C_Timer.After then
+            deferredRawFlushScheduled = true
+            C_Timer.After(2.0, function()
+                deferredRawFlushScheduled = false
+                flushDeferredRawAddonSends()
+            end)
+        end
+        return
+    end
     if _G.ChatThrottleLib and _G.ChatThrottleLib.SendAddonMessage then
         pcall(_G.ChatThrottleLib.SendAddonMessage, _G.ChatThrottleLib, prio, prefix, text, channel, target)
         return
@@ -268,8 +352,21 @@ function SyncService:resetGuildState()
     self._groupP2PResponseScheduled = false
     self._rewardP2PResponseScheduled = false
     self._dungeonP2PResponseScheduled = false
-    self._guildBankP2PResponseScheduled = false
-    self._guildQuestP2PResponseScheduled = false
+    self._gbP2PResponseScheduled = false
+    self._gqP2PResponseScheduled = false
+    self._gbStreamToken = (self._gbStreamToken or 0) + 1
+    self._lastSeenGbHdrTs = 0
+    self._lastSeenGbHdrMono = 0
+    self._incomingGbSlots = {}
+    self._incomingGbItemLogs = {}
+    self._incomingGbMoneyLogs = {}
+    self._recentDungeonSeen = {}
+    self._recentGuildQuestSeen = {}
+    self._backfilledGuildKey = nil
+    deferredRawAddonSends = {}
+    deferredRawHead = 1
+    deferredRawTail = 0
+    deferredRawFlushScheduled = false
 end
 
 --- Vincula a view de conflito de sincronização para decisões do Líder da Guilda.
@@ -483,11 +580,16 @@ end
 
 
 
---- Verifica com precisão se o nome informado pertence ao próprio jogador local.
+--- Verifica com precisão se o nome informado pertence ao próprio jogador local,
+--- validando obrigatoriamente nome e sobrenome para evitar colisão com homônimos.
 ---@param sender string|nil
+---@param rawFullName string|nil
 ---@return boolean
-function SyncService:isSelf(sender)
+function SyncService:isSelf(sender, rawFullName)
     if not sender or sender == "" then return true end
+    if self._locationService and self._locationService.isSelf then
+        return self._locationService:isSelf(sender, rawFullName)
+    end
     if UnitIsUnit and UnitIsUnit(sender, "player") then return true end
 
     local myName = self._myPlayerName
@@ -495,11 +597,33 @@ function SyncService:isSelf(sender)
         myName = UnitName("player")
         self._myPlayerName = myName
     end
-    if not myName or myName == "" then return false end
+    local myFullName = (self._memberService and self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName(true))
+        or self._myFullName or myName or ""
 
     local sClean = cleanName(sender):lower()
-    local mClean = cleanName(myName):lower()
-    if sClean == mClean then return true end
+    local mClean = cleanName(myName or ""):lower()
+    local mfClean = cleanName(myFullName):lower()
+
+    if rawFullName and rawFullName ~= "" then
+        local rClean = cleanName(rawFullName):lower()
+        if rClean ~= "" and mfClean ~= "" then
+            if rClean:find("%s") and mfClean:find("%s") then
+                return rClean == mfClean
+            elseif rClean == mfClean then
+                return true
+            end
+        end
+    end
+
+    if mfClean ~= "" and mfClean:find("%s") and sClean:find("%s") then
+        return sClean == mfClean
+    end
+    if mfClean ~= "" and sClean == mfClean then
+        return true
+    end
+    if mClean ~= "" and not sClean:find("%s") and not mfClean:find("%s") and sClean == mClean then
+        return true
+    end
 
     return false
 end
@@ -844,47 +968,73 @@ function SyncService:processBulkSyncStep()
         job.index = endIdx + 1
         if job.index > total then
             job.phase = "META"
+            job.metaStep = 1
         end
     elseif job.phase == "META" then
+        -- Executa a fase META em etapas escalonadas respeitando QUEUE_BACKPRESSURE_LIMIT
+        -- para jamais estourar MAX_QUEUE_SIZE (250) durante /gmsync
+        if self:getSendQueueSize() >= QUEUE_BACKPRESSURE_LIMIT then
+            return
+        end
         local suppressSec = job.force and 0 or 45
+        local step = job.metaStep or 1
 
-        if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
-            pcall(function()
-                local orders = _G.GM.craftOrderRepository:findAll()
-                for _, ord in ipairs(orders) do
-                    if ord:getStatus() ~= "CANCELLED" then
-                        self:broadcastCraftOrder(ord, "UPDATE", false)
+        if step == 1 then
+            if _G.GM and _G.GM.craftOrderRepository and _G.GM.craftOrderRepository.findAll then
+                pcall(function()
+                    local orders = _G.GM.craftOrderRepository:findAll()
+                    for _, ord in ipairs(orders) do
+                        if ord:getStatus() ~= "CANCELLED" then
+                            self:broadcastCraftOrder(ord, "UPDATE", false)
+                        end
                     end
+                end)
+            end
+            job.metaStep = 2
+            return
+        elseif step == 2 then
+            pcall(function()
+                self:broadcastKnownRewardsP2P(true, suppressSec)
+            end)
+            job.metaStep = 3
+            return
+        elseif step == 3 then
+            pcall(function()
+                self:broadcastKnownGroupsP2P(true, suppressSec)
+            end)
+            job.metaStep = 4
+            return
+        elseif step == 4 then
+            pcall(function()
+                if job.force and self.broadcastAllLFGCards then
+                    self:broadcastAllLFGCards()
+                else
+                    self:broadcastKnownLFGCardsP2P(true, suppressSec)
                 end
             end)
-        end
-
-        -- Retransmissão P2P de Catálogo de Rewards (Ganhos e Despesas + tombstones)
-        pcall(function()
-            self:broadcastKnownRewardsP2P(true, suppressSec)
-        end)
-
-        -- Retransmissão P2P de Grupos e LFG: qualquer membro online compartilha grupos/cards ativos e tombstones
-        pcall(function()
-            self:broadcastKnownGroupsP2P(true, suppressSec)
-        end)
-        pcall(function()
-            if job.force and self.broadcastAllLFGCards then
-                self:broadcastAllLFGCards()
-            else
-                self:broadcastKnownLFGCardsP2P(true, suppressSec)
+            if job.force then
+                job.metaStep = 5
+                return
             end
-        end)
-
-        if job.force then
+        elseif step == 5 then
             pcall(function()
                 self:broadcastKnownDungeonRunsP2P(true, 0)
+            end)
+            job.metaStep = 6
+            return
+        elseif step == 6 then
+            pcall(function()
                 if _G.GM and _G.GM.guildBankService and _G.GM.guildBankService.getSnapshot then
                     local gbSnap = _G.GM.guildBankService:getSnapshot()
                     if gbSnap and (tonumber(gbSnap.updatedAt) or 0) > 0 then
                         self:broadcastGuildBankSnapshot(gbSnap)
                     end
                 end
+            end)
+            job.metaStep = 7
+            return
+        elseif step == 7 then
+            pcall(function()
                 self:broadcastKnownGuildQuestsP2P(true, 0)
             end)
         end
@@ -1297,16 +1447,20 @@ end
 ---@param prefix string
 ---@param message string
 --- Processa em pequenos lotes pós-combate os pacotes GM_SYNC recebidos enquanto o jogador estava em combate.
-function SyncService:flushCombatDeferredAddonMessages()
+---@param priorityOnly boolean|nil @Se true (dentro de instância), drena apenas DG_KILL e GQ_DONE
+function SyncService:flushCombatDeferredAddonMessages(priorityOnly)
     if self._combatFlushScheduled then return end
     if not self._combatDeferredAddonMsgs or (self._combatDeferredHead or 1) > (self._combatDeferredTail or 0) then
         return
     end
-    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+    if not priorityOnly and IsInInstance and IsInInstance() then return end
 
     local function processBatch()
         self._combatFlushScheduled = false
-        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then return end
+        if InCombatLockdown and InCombatLockdown() then return end
+        local inInst = (IsInInstance and IsInInstance()) or false
+        if not priorityOnly and inInst then return end
         local q = self._combatDeferredAddonMsgs
         if not q then return end
 
@@ -1317,8 +1471,12 @@ function SyncService:flushCombatDeferredAddonMessages()
             q[idx] = nil
             self._combatDeferredHead = idx + 1
             if item then
-                pcall(self.onAddonMessage, self, item[1], item[2], item[3], item[4], true)
-                processed = processed + 1
+                local msg = item[2]
+                local isPrio = (type(msg) == "string") and ((msg:find("^DG_KILL~") ~= nil) or (msg:find("^GQ_DONE~") ~= nil))
+                if (not priorityOnly and not inInst) or isPrio then
+                    pcall(self.onAddonMessage, self, item[1], item[2], item[3], item[4], true)
+                    processed = processed + 1
+                end
             end
         end
 
@@ -1334,7 +1492,7 @@ function SyncService:flushCombatDeferredAddonMessages()
 
     if C_Timer and C_Timer.After then
         self._combatFlushScheduled = true
-        C_Timer.After(3.0, processBatch)
+        C_Timer.After(priorityOnly and 1.0 or 3.0, processBatch)
     else
         processBatch()
     end
@@ -1409,9 +1567,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
         _G.GM.activityService:recordAddonActive(senderClean)
     end
 
-    local parts = { strsplit("~", message) }
-    local tag = parts[1]
-    local arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11 = parts[2], parts[3], parts[4], parts[5], parts[6], parts[7], parts[8], parts[9], parts[10], parts[11], parts[12]
+    local tag, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11 = strsplit("~", message)
 
     -- =========================================================================
     -- RECEBIMENTO DE ANÚNCIO DE LOGIN / HELLO
@@ -1538,6 +1694,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
         end
 
         local appliedTimestamp = (timestamp > 0) and timestamp or getCurrentTimestamp()
+        local hasPendingLeaderConflict = false
 
         -- Regra 4: Proteção do Banco de Dados do Líder da Guilda
         -- Em nenhuma hipótese as informações sincronizadas devem substituir diretamente as informações
@@ -1554,6 +1711,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
                 local conflictKey = mClean:lower() .. "~" .. incRoleUpper
                 local lastResolvedTs = self._resolvedLeaderRoleConflicts and self._resolvedLeaderRoleConflicts[conflictKey]
                 if not lastResolvedTs or appliedTimestamp > lastResolvedTs then
+                    hasPendingLeaderConflict = true
                     local function formatRoleDisp(rTok)
                         if rTok == "TANK" then return curL["ROLE_TANK"] or "Tank" end
                         if rTok == "HEALER" then return curL["ROLE_HEALER"] or "Healer" end
@@ -1579,6 +1737,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             -- Verificação de Conflito em Aniversário
             local currentBday = member:getBirthday() or ""
             if currentBday ~= "" and birthday ~= "" and birthday ~= currentBday then
+                hasPendingLeaderConflict = true
                 self:enqueueLeaderConflict({
                     memberName = mClean,
                     sender = senderClean,
@@ -1596,6 +1755,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             -- Verificação de Conflito em Recrutador
             local currentRec = member:getRecruiter() or ""
             if currentRec ~= "" and recruiter ~= "" and recruiter ~= currentRec then
+                hasPendingLeaderConflict = true
                 self:enqueueLeaderConflict({
                     memberName = mClean,
                     sender = senderClean,
@@ -1653,20 +1813,12 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             member:setMain(isMainStr == "1")
         end
 
-        if member.setCustomDataTimestamp then
-            member:setCustomDataTimestamp(appliedTimestamp)
-        end
-
-        -- Atualiza a assinatura local para não retransmitir de volta o que acabou de receber
-        local isMainBool = (isMainStr == "1")
-        local effectiveRole = (member.getRole and member:getRole()) or ""
-        self._lastMemberSignatures[mClean:lower()] = makeDataSignature(dateJoin, birthday, recruiter, altsCsv, isMainBool, effectiveRole)
-
         local newDateJoin = member:getDateJoin() or ""
         local newBday = member:getBirthday() or ""
         local newRec = member:getRecruiter() or ""
         local newAltsCsv = table.concat(member:getAlts() or {}, ",")
         local newIsMain = (member:isMain() ~= false)
+        local effectiveRole = (member.getRole and member:getRole()) or ""
         local dataChanged = wasNewMember
             or (newDateJoin ~= prevDateJoin)
             or (newBday ~= prevBday)
@@ -1675,6 +1827,15 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             or (newAltsCsv ~= prevAltsCsv)
             or (newIsMain ~= prevIsMain)
         local agendaDataChanged = wasNewMember or (newDateJoin ~= prevDateJoin) or (newBday ~= prevBday)
+
+        if not hasPendingLeaderConflict and member.setCustomDataTimestamp then
+            member:setCustomDataTimestamp(appliedTimestamp)
+        end
+
+        -- Atualiza a assinatura local com os valores efetivos do membro (evita zerar dateJoin/altsCsv de não-líder)
+        if not hasPendingLeaderConflict then
+            self._lastMemberSignatures[mClean:lower()] = makeDataSignature(newDateJoin, newBday, newRec, newAltsCsv, newIsMain, effectiveRole)
+        end
 
         if dataChanged then
             -- Persiste no banco de dados local com normalização e sem retransmissão circular
@@ -1687,7 +1848,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
                     for _, aName in ipairs(altsList) do
                         table.insert(familyNames, aName)
                     end
-                    local mainName = isMainBool and mClean or altsList[1]
+                    local mainName = newIsMain and mClean or altsList[1]
                     self._memberService:syncAltFamily(familyNames, mainName, true)
                 end
             end
@@ -1765,7 +1926,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
     -- =========================================================================
     elseif tag == "PROF_SUM" then
         local updateId, pName, profKey, rank, maxRank, timestamp, totalChunks
-        if arg1 and arg1:find("^PROF_") then
+        if arg1 and (arg1:find("^PROF_") or arg1:find("^P_")) then
             updateId = arg1
             pName = arg2
             profKey = arg3
@@ -1783,7 +1944,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             updateId = string.format("PROF_%s_%s_%d", pName or "", profKey or "", timestamp)
         end
 
-        if not pName or pName == "" or not profKey then return end
+        if not pName or pName == "" or not profKey or pName:find("^P_.-_%d+_%d+$") then return end
 
         local mClean = cleanName(pName)
         local member = self._memberService and self._memberService:getMember(mClean)
@@ -1878,7 +2039,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
     -- =========================================================================
     elseif tag == "PROF_REC" then
         local updateId, pName, profKey, chunkIdx, totalChunks, idsCsv
-        if arg1 and arg1:find("^PROF_") then
+        if arg1 and (arg1:find("^PROF_") or arg1:find("^P_")) then
             updateId = arg1
             pName = arg2
             profKey = arg3
@@ -1894,7 +2055,7 @@ function SyncService:onAddonMessage(prefix, message, channel, sender, isFlushed)
             updateId = string.format("PROF_%s_%s", pName or "", profKey or "")
         end
 
-        if not pName or pName == "" or not profKey or idsCsv == "" then return end
+        if not pName or pName == "" or not profKey or idsCsv == "" or pName:find("^P_.-_%d+_%d+$") then return end
 
         local mClean = cleanName(pName)
         local member = self._memberService and self._memberService:getMember(mClean)
@@ -3117,8 +3278,23 @@ end
 ---@param queuedOnly boolean|nil @Se true, enfileira todos os pacotes sem bypass imediato
 ---@return boolean @Retorna true se algum pacote foi transmitido/enfileirado
 function SyncService:broadcastMemberProfessions(member, specificProfKey, force, queuedOnly)
-    local myName = self._myPlayerName or (UnitName and UnitName("player"))
-    member = member or (self._memberService and self._memberService:getMember(myName))
+    if not member and self._memberService then
+        local myGuid = UnitGUID and UnitGUID("player")
+        if myGuid and myGuid ~= "" and self._memberService.getMemberByGuid then
+            member = self._memberService:getMemberByGuid(myGuid)
+        end
+        if not member then
+            local myFull = (self._memberService.resolvePlayerFullName and self._memberService:resolvePlayerFullName(true))
+                or self._myFullName or self._myPlayerName or (UnitName and UnitName("player"))
+            if myFull and myFull ~= "" then
+                if self._memberService.getMemberExact then
+                    member = self._memberService:getMemberExact(myFull)
+                else
+                    member = self._memberService:getMember(myFull)
+                end
+            end
+        end
+    end
     if not member or not member.getProfessions then return false end
 
     local memberName = cleanName(member:getName())
@@ -3740,9 +3916,17 @@ function SyncService:broadcastGuildBankSnapshot(snapshot, onlyTabIndices)
         if not (IsInGuild and IsInGuild()) then return end
         local pkt = packets[pIdx]
         if not pkt then return end
-        pIdx = pIdx + 1
 
-        local prio = (pIdx == 2) and "NORMAL" or "BULK"
+        -- Em combate ou chat lockdown, pausa o stream sem avançar pIdx (evita estourar deferredRawAddonSends e perder chunks)
+        if not canSendAddonMessageNow() then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(2.0, sendNextPacket)
+            end
+            return
+        end
+
+        local prio = (pIdx == 1) and "NORMAL" or "BULK"
+        pIdx = pIdx + 1
         safeSendAddonMessage(SYNC_PREFIX, pkt, "GUILD", nil, prio)
 
         if packets[pIdx] then
@@ -3783,38 +3967,47 @@ function SyncService:broadcastGuildQuest(entry, immediate)
     local completedBy = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.completedBy or "")), 34)
     local prefixBase = string.format("GQ_DONE~%s~%d~%d~%s~", id, ts, qid, completedBy)
 
-    local parts = {}
+    local safeTitleFull = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.questTitle or "")), 48)
+    local maxMembersBytes = math.max(60, 246 - #prefixBase - 1 - #safeTitleFull)
+
+    -- Fatia creditedMembers em 1 ou mais pacotes GQ_DONE com o mesmo entry.id (sem truncar participantes em grupos/raides)
+    local memberChunks = {}
+    local curParts = {}
     local curLen = 0
-    local maxMembersBytes = 120
     for _, nm in ipairs(entry.creditedMembers or {}) do
         local clean = sanitizeAddonText(tostring(nm or "")):gsub(",", " ")
         clean = clean:match("^%s*(.-)%s*$") or ""
         if clean ~= "" then
             local addLen = #clean + (curLen > 0 and 1 or 0)
-            if (curLen + addLen) <= maxMembersBytes then
-                parts[#parts + 1] = clean
-                curLen = curLen + addLen
+            if curLen > 0 and (curLen + addLen) > maxMembersBytes then
+                memberChunks[#memberChunks + 1] = table.concat(curParts, ",")
+                curParts = { clean }
+                curLen = #clean
             else
-                break
+                curParts[#curParts + 1] = clean
+                curLen = curLen + addLen
             end
         end
     end
-    if #parts == 0 then return end
-
-    local creditedCsv = table.concat(parts, ",")
-    local preWithMembers = prefixBase .. creditedCsv .. "~"
-    local maxTitleBytes = math.max(12, 248 - #preWithMembers)
-    local safeTitle = truncateUtf8Bytes(sanitizeAddonText(tostring(entry.questTitle or "")), maxTitleBytes)
-    local payload = preWithMembers .. safeTitle
+    if #curParts > 0 then
+        memberChunks[#memberChunks + 1] = table.concat(curParts, ",")
+    end
+    if #memberChunks == 0 then return end
 
     local nowMono = (GetTime and GetTime()) or 0
     self._recentGuildQuestSeen = self._recentGuildQuestSeen or {}
     self._recentGuildQuestSeen[id] = nowMono
 
-    if immediate then
-        safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
-    else
-        self:enqueuePacket(payload, "GUILD")
+    for cIdx = 1, #memberChunks do
+        local preWithMembers = prefixBase .. memberChunks[cIdx] .. "~"
+        local maxTitleBytes = math.max(12, 248 - #preWithMembers)
+        local safeTitle = truncateUtf8Bytes(safeTitleFull, maxTitleBytes)
+        local payload = preWithMembers .. safeTitle
+        if immediate then
+            safeSendAddonMessage(SYNC_PREFIX, payload, "GUILD", nil, "NORMAL")
+        else
+            self:enqueuePacket(payload, "GUILD")
+        end
     end
 end
 
@@ -3915,7 +4108,9 @@ function SyncService:broadcastMemberRewards(member, immediate)
     end
 
     local safeMember = truncateUtf8Bytes(sanitizeAddonText(mName), 40)
-    local updateId = string.format("RM%d%d", ts % 100000, math.random(100, 999))
+    self._rewMemSeq = ((self._rewMemSeq or 0) % 9999) + 1
+    local mTag = safeMember:gsub("[^%w]", ""):sub(1, 5)
+    local updateId = string.format("RM%s_%d_%d", mTag, ts % 10000, self._rewMemSeq)
 
     local rewardRepo = _G.GM and _G.GM.rewardRepository
     local entries = {}
@@ -4636,21 +4831,21 @@ function SyncService:onGroupRosterUpdate()
             local newMemberName = entry.name
             local unit = entry.unit
 
-            -- Verifica UnitIsInMyGuild(unit) ANTES de consultar memberService (evita scans desnecessários para pugs)
+            -- Valida rigorosamente via GuildRosterService:validateGroupUnitInGuild (GUID ou Nome + Sobrenome completo)
             local isGuildMember = false
-            if unit and UnitIsInMyGuild then
-                isGuildMember = (UnitIsInMyGuild(unit) == true)
-            elseif self._memberService and self._memberService.getMember then
-                isGuildMember = (self._memberService:getMember(newMemberName) ~= nil)
+            local resolvedMember = newMemberName
+            local rosterSvc = self._guildRosterService or (_G.GM and _G.GM.guildRosterService)
+            if unit and rosterSvc and rosterSvc.validateGroupUnitInGuild then
+                local validated, canonicalName = rosterSvc:validateGroupUnitInGuild(unit)
+                isGuildMember = (validated == true)
+                if canonicalName and canonicalName ~= "" then
+                    resolvedMember = canonicalName
+                end
+            elseif unit and UnitIsInMyGuild and UnitIsInMyGuild(unit) == true then
+                isGuildMember = true
             end
 
             if isGuildMember then
-                local resolvedMember = newMemberName
-                if self._memberService and self._memberService.resolveFullName then
-                    local r = self._memberService:resolveFullName(newMemberName)
-                    if r and r ~= "" then resolvedMember = r end
-                end
-
                 for gi = 1, #manageableGroups do
                     local g = manageableGroups[gi]
                     if not g:hasMember(newMemberName) and not g:hasMember(resolvedMember) then
@@ -4814,10 +5009,54 @@ function SyncService:initHooks()
     frame:RegisterEvent("CHAT_MSG_ADDON")
     frame:RegisterEvent("PLAYER_GUILD_UPDATE")
     frame:RegisterEvent("GROUP_ROSTER_UPDATE")
+    frame:RegisterEvent("PLAYER_REGEN_DISABLED")
     frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
+    local function runGuildDbBackfill()
+        if not self._memberService then return end
+        local curKey = (_G.GM and _G.GM.database and _G.GM.database.getCurrentGuildKey and _G.GM.database:getCurrentGuildKey()) or nil
+        if not curKey or curKey == "" or self._backfilledGuildKey == curKey then return end
+        self._backfilledGuildKey = curKey
+
+        local all = self._memberService:getAllMembers()
+        local nowTs = getCurrentTimestamp()
+        local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
+        local phantomNames = nil
+        for _, m in ipairs(all) do
+            local mName = m and m.getName and m:getName() or ""
+            -- Limpa membros fantasmas eventualmente gravados pelo antigo mismatch "P_" vs "^PROF_"
+            if mName:find("^P_.-_%d+_%d+$") and (not m.getGuid or (m:getGuid() or "") == "") then
+                phantomNames = phantomNames or {}
+                phantomNames[#phantomNames + 1] = mName
+            else
+                local d = m:getDateJoin() or ""
+                local b = m:getBirthday() or ""
+                local r = m:getRecruiter() or ""
+                local a = m:getAlts() or {}
+                local rl = (m.getRole and m:getRole()) or ""
+                local ts = m:getCustomDataTimestamp()
+                if isLeader and rl ~= "" and m.isRolePendingLeaderConfirm and m:isRolePendingLeaderConfirm() then
+                    m:setRolePendingLeaderConfirm(false)
+                    self._memberService:saveMember(m, false)
+                end
+                if (d ~= "" or b ~= "" or r ~= "" or #a > 0 or rl ~= "") and (not ts or ts == 0) then
+                    m:setCustomDataTimestamp(nowTs)
+                    self._memberService:saveMember(m, false)
+                end
+            end
+        end
+        if phantomNames and _G.GM and _G.GM.memberRepository and _G.GM.memberRepository.delete then
+            for _, pName in ipairs(phantomNames) do
+                _G.GM.memberRepository:delete(pName)
+            end
+        end
+    end
+
     local function setupSession()
-        if self._sessionInitialized then return end
+        if self._sessionInitialized then
+            runGuildDbBackfill()
+            return
+        end
         self._sessionInitialized = true
 
         if UnitName then
@@ -4838,27 +5077,7 @@ function SyncService:initHooks()
         end
 
         -- Garante que membros existentes com dados customizados possuam timestamp inicial de segurança
-        if self._memberService then
-            local all = self._memberService:getAllMembers()
-            local nowTs = getCurrentTimestamp()
-            local isLeader = (IsGuildLeader and IsGuildLeader() == true) or false
-            for _, m in ipairs(all) do
-                local d = m:getDateJoin() or ""
-                local b = m:getBirthday() or ""
-                local r = m:getRecruiter() or ""
-                local a = m:getAlts() or {}
-                local rl = (m.getRole and m:getRole()) or ""
-                local ts = m:getCustomDataTimestamp()
-                if isLeader and rl ~= "" and m.isRolePendingLeaderConfirm and m:isRolePendingLeaderConfirm() then
-                    m:setRolePendingLeaderConfirm(false)
-                    self._memberService:saveMember(m, false)
-                end
-                if (d ~= "" or b ~= "" or r ~= "" or #a > 0 or rl ~= "") and (not ts or ts == 0) then
-                    m:setCustomDataTimestamp(nowTs)
-                    self._memberService:saveMember(m, false)
-                end
-            end
-        end
+        runGuildDbBackfill()
 
         -- Garante que todos os prefixos estejam registrados na conexão do chat
         local Register = (C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix) or _G.RegisterAddonMessagePrefix
@@ -4869,64 +5088,119 @@ function SyncService:initHooks()
         end
 
         -- Sincronização automática compassada após estabilização da conexão (12 a 16s pós-login)
-        -- O atraso de warmup garante que os canais estejam ativos e o limite de tráfego inicial da Blizzard liberado
-        if C_Timer and C_Timer.After then
-            local warmup = 12.0 + math.random(1, 4)
-            C_Timer.After(warmup, function()
-                if not IsInGuild or not IsInGuild() then return end
-                local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
+        -- Protegida contra combate e instâncias: se der /reload em raide/masmorra, adia até sair para o mundo aberto
+        local function executeSessionWarmup()
+            if not IsInGuild or not IsInGuild() then return end
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                self._pendingSessionWarmup = true
+                return
+            end
+            self._pendingSessionWarmup = false
+            local myName = self._myPlayerName or (UnitName and UnitName("player")) or "Desconhecido"
 
-                -- 1. Anuncia aos outros membros que este jogador com o Addon conectou (inclui versão local)
-                local localVer = ""
-                if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalAddonVersion then
-                    localVer = _G.GM.locationService:getLocalAddonVersion() or ""
-                end
-                if localVer ~= "" then
-                    self:enqueuePacket(string.format("LOGIN~%s~%s", myName, localVer), "GUILD")
-                else
-                    self:enqueuePacket(string.format("LOGIN~%s", myName), "GUILD")
-                end
+            -- 1. Anuncia aos outros membros que este jogador com o Addon conectou (inclui versão local)
+            local localVer = ""
+            if _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalAddonVersion then
+                localVer = _G.GM.locationService:getLocalAddonVersion() or ""
+            end
+            if localVer ~= "" then
+                self:enqueuePacket(string.format("LOGIN~%s~%s", myName, localVer), "GUILD")
+            else
+                self:enqueuePacket(string.format("LOGIN~%s", myName), "GUILD")
+            end
 
-                -- 2. Solicita os dados mais recentes aos outros membros
-                self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
+            -- 2. Solicita os dados mais recentes aos outros membros
+            self:enqueuePacket(string.format("SYNC_REQ~%s", myName), "GUILD")
 
-                -- 3. Solicita pedidos de fabricação ativos, grupos, cards de LFG e catálogo de Rewards da guilda
-                pcall(function() self:requestOrdersSync() end)
-                pcall(function() self:requestGroupsSync(true) end)
-                pcall(function() self:requestLFGSync(true) end)
-                pcall(function() self:requestRewardsSync(true) end)
-                pcall(function() self:requestDungeonRunsSync(true) end)
-                pcall(function() self:requestGuildBankSync(true) end)
-                pcall(function() self:requestGuildQuestsSync(true) end)
+            -- 3. Solicita pedidos de fabricação ativos, grupos, cards de LFG e catálogo de Rewards da guilda
+            pcall(function() self:requestOrdersSync() end)
+            pcall(function() self:requestGroupsSync(true) end)
+            pcall(function() self:requestLFGSync(true) end)
+            pcall(function() self:requestRewardsSync(true) end)
+            pcall(function() self:requestDungeonRunsSync(true) end)
+            pcall(function() self:requestGuildBankSync(true) end)
+            pcall(function() self:requestGuildQuestsSync(true) end)
 
-                -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
+            -- 4. Transmite profissões, cards de LFG e grupos conhecidos (P2P) com espaçamento suave adicional
+            if C_Timer and C_Timer.After then
                 C_Timer.After(4.0, function()
+                    if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                        return
+                    end
                     if IsInGuild and IsInGuild() then
-                        pcall(function() self:broadcastMemberProfessions() end)
+                        pcall(function() self:broadcastMemberProfessions(nil, nil, false, true) end)
                         pcall(function() self:syncActiveLFGCards(true, 30) end)
                         pcall(function() self:broadcastAllGroups(true, 30) end)
                     end
                 end)
-            end)
+            end
+        end
+
+        self._executeSessionWarmup = executeSessionWarmup
+
+        if C_Timer and C_Timer.After then
+            local warmup = 12.0 + math.random(1, 4)
+            C_Timer.After(warmup, executeSessionWarmup)
         end
     end
+
+    local syncBackgroundTickerState = nil
 
     frame:SetScript("OnEvent", function(_, event, ...)
         if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
             setupSession()
-            -- Ao sair da instância, apenas drena eventual DG_KILL/GQ_DONE retido em combate (sem enviar SYNC_REQ!)
+            if syncBackgroundTickerState then
+                syncBackgroundTickerState(false)
+            end
             if not (IsInInstance and IsInInstance()) then
-                self:flushCombatDeferredAddonMessages()
+                self:flushCombatDeferredAddonMessages(false)
+                flushDeferredRawAddonSends()
+                if self._pendingSessionWarmup and not (InCombatLockdown and InCombatLockdown()) and self._executeSessionWarmup then
+                    self._pendingSessionWarmup = false
+                    if C_Timer and C_Timer.After then
+                        C_Timer.After(15.0, self._executeSessionWarmup)
+                    else
+                        self._executeSessionWarmup()
+                    end
+                end
+            end
+        elseif event == "PLAYER_GUILD_UPDATE" then
+            local unitArg = ...
+            if (not unitArg or unitArg == "player") and not (InCombatLockdown and InCombatLockdown()) then
+                runGuildDbBackfill()
             end
         elseif event == "CHAT_MSG_ADDON" then
             local prefix, msg, ch, sender = ...
             self:onAddonMessage(prefix, msg, ch, sender)
         elseif event == "GROUP_ROSTER_UPDATE" then
             self:onGroupRosterUpdate()
+        elseif event == "PLAYER_REGEN_DISABLED" then
+            if syncBackgroundTickerState then
+                syncBackgroundTickerState(false)
+            end
         elseif event == "PLAYER_REGEN_ENABLED" then
+            if syncBackgroundTickerState then
+                syncBackgroundTickerState(true)
+            end
             self:flushDeferredLeaderConflicts()
-            if not (IsInInstance and IsInInstance()) then
-                self:flushCombatDeferredAddonMessages()
+            if IsInInstance and IsInInstance() then
+                -- Dentro de instância, drena apenas DG_KILL / GQ_DONE pendentes (sem disparar SYNC_REQ nem bulk sync)
+                self:flushCombatDeferredAddonMessages(true)
+            else
+                self:flushCombatDeferredAddonMessages(false)
+                if self._pendingSessionWarmup and self._executeSessionWarmup then
+                    self._pendingSessionWarmup = false
+                    if C_Timer and C_Timer.After then
+                        C_Timer.After(6.0, self._executeSessionWarmup)
+                    else
+                        self._executeSessionWarmup()
+                    end
+                end
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(1.5, flushDeferredRawAddonSends)
+            else
+                flushDeferredRawAddonSends()
             end
         end
     end)
@@ -4944,241 +5218,280 @@ function SyncService:initHooks()
         end)
     end
 
-    -- Loop em segundo plano para envio compassado da fila e retransmissão periódica
+    -- Loop em segundo plano com zero OnUpdate a 60 FPS: usa C_Timer.NewTicker pausado em combate/instâncias
     local sendQueueTicker = 0
     local retransmitTicker = 0
-    local cleanupTicker = 0
     local deferredSyncTicker = 0
     local bulkSyncTicker = 0
     local lfgSyncTicker = 0
     local groupsSyncTicker = 0
-    local wasInCombat = false
-    local postCombatGrace = 0
 
-    frame:SetScript("OnUpdate", function(_, elapsed)
-        -- Regra de Performance: Pausa total de processamento em combate para zero stuttering e FPS máximo!
-        if InCombatLockdown and InCombatLockdown() then
-            wasInCombat = true
+    local function runBackgroundStep(elapsed)
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
             return
         end
 
-        if wasInCombat then
-            wasInCombat = false
-            postCombatGrace = 3.0
-            return
+        sendQueueTicker = sendQueueTicker + elapsed
+        if sendQueueTicker >= SEND_QUEUE_INTERVAL then
+            sendQueueTicker = 0
+            self:processSendQueue()
         end
 
-        if postCombatGrace > 0 then
-            postCombatGrace = postCombatGrace - elapsed
-            return
+        if self._bulkSyncJob and not self._bulkSyncJob.done then
+            bulkSyncTicker = bulkSyncTicker + elapsed
+            if bulkSyncTicker >= 0.4 then
+                bulkSyncTicker = 0
+                self:processBulkSyncStep()
+            end
         end
 
-        local inInstance = (IsInInstance and IsInInstance()) or false
+        retransmitTicker = retransmitTicker + elapsed
+        if retransmitTicker >= RETRANSMIT_INTERVAL then
+            retransmitTicker = 0
+            self:processRetransmission()
+        end
 
-        -- Dentro de masmorras/raides, hiberna fila de envio em segundo plano e rotinas em lote
-        -- (DG_KILL e GQ_DONE usam immediate=true e continuam sendo transmitidos normalmente)
-        if not inInstance then
-            sendQueueTicker = sendQueueTicker + elapsed
-            if sendQueueTicker >= SEND_QUEUE_INTERVAL then
-                sendQueueTicker = 0
-                self:processSendQueue()
-            end
+        -- Sincronização periódica de LFG (A cada 3 minutos via P2P com supressão de duplicatas)
+        lfgSyncTicker = lfgSyncTicker + elapsed
+        if lfgSyncTicker >= LFG_SYNC_INTERVAL then
+            lfgSyncTicker = 0
+            pcall(function() self:syncActiveLFGCards(true) end)
+        end
 
-            if self._bulkSyncJob and not self._bulkSyncJob.done then
-                bulkSyncTicker = bulkSyncTicker + elapsed
-                if bulkSyncTicker >= 0.4 then
-                    bulkSyncTicker = 0
-                    self:processBulkSyncStep()
-                end
-            end
+        -- Sincronização periódica P2P de Grupos Criados (A cada 3 minutos com supressão de duplicatas)
+        groupsSyncTicker = groupsSyncTicker + elapsed
+        if groupsSyncTicker >= GROUPS_SYNC_INTERVAL then
+            groupsSyncTicker = 0
+            pcall(function() self:broadcastAllGroups(true) end)
+        end
 
-            retransmitTicker = retransmitTicker + elapsed
-            if retransmitTicker >= RETRANSMIT_INTERVAL then
-                retransmitTicker = 0
-                self:processRetransmission()
-            end
-
-            -- Sincronização periódica de LFG (A cada 3 minutos via P2P com supressão de duplicatas)
-            lfgSyncTicker = lfgSyncTicker + elapsed
-            if lfgSyncTicker >= LFG_SYNC_INTERVAL then
-                lfgSyncTicker = 0
-                pcall(function() self:syncActiveLFGCards(true) end)
-            end
-
-            -- Sincronização periódica P2P de Grupos Criados (A cada 3 minutos com supressão de duplicatas)
-            groupsSyncTicker = groupsSyncTicker + elapsed
-            if groupsSyncTicker >= GROUPS_SYNC_INTERVAL then
-                groupsSyncTicker = 0
-                pcall(function() self:broadcastAllGroups(true) end)
-            end
-
-            if self._deferredPeerSyncs and next(self._deferredPeerSyncs) ~= nil then
-                deferredSyncTicker = deferredSyncTicker + elapsed
-                if deferredSyncTicker >= 2.0 then
-                    deferredSyncTicker = 0
-                    local k, peerName = next(self._deferredPeerSyncs)
-                    if k then
-                        self._deferredPeerSyncs[k] = nil
-                        self:onPeerLoggedIn(peerName)
-                    end
+        if self._deferredPeerSyncs and next(self._deferredPeerSyncs) ~= nil then
+            deferredSyncTicker = deferredSyncTicker + elapsed
+            if deferredSyncTicker >= 2.0 then
+                deferredSyncTicker = 0
+                local k, peerName = next(self._deferredPeerSyncs)
+                if k then
+                    self._deferredPeerSyncs[k] = nil
+                    self:onPeerLoggedIn(peerName)
                 end
             end
         end
+    end
 
-        cleanupTicker = cleanupTicker + elapsed
-        if cleanupTicker >= 60.0 then
-            cleanupTicker = 0
-            -- Limpeza periódica de memória para economizar RAM em sessões longas e masmorras
-            local now = GetTime and GetTime() or 0
-            for id, t in pairs(self._processedUpdateIds) do
+    local function runMemoryCleanup()
+        if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+            return
+        end
+        -- Limpeza periódica de memória para economizar RAM em sessões longas e masmorras
+        local now = GetTime and GetTime() or 0
+        for id, t in pairs(self._processedUpdateIds) do
+            if (now - t) > 120.0 then
+                self._processedUpdateIds[id] = nil
+            end
+        end
+        if self._lastCounterBroadcast then
+            for k, t in pairs(self._lastCounterBroadcast) do
                 if (now - t) > 120.0 then
-                    self._processedUpdateIds[id] = nil
-                end
-            end
-            if self._lastCounterBroadcast then
-                for k, t in pairs(self._lastCounterBroadcast) do
-                    if (now - t) > 120.0 then
-                        self._lastCounterBroadcast[k] = nil
-                    end
-                end
-            end
-            if self._recentLFGSeen then
-                for k, v in pairs(self._recentLFGSeen) do
-                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
-                    if (now - ts) > 1800.0 then
-                        self._recentLFGSeen[k] = nil
-                    end
-                end
-            end
-            if self._recentGroupSeen then
-                for k, v in pairs(self._recentGroupSeen) do
-                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
-                    if (now - ts) > 1800.0 then
-                        self._recentGroupSeen[k] = nil
-                    end
-                end
-            end
-            if self._incomingGroupChunks then
-                for gId, buf in pairs(self._incomingGroupChunks) do
-                    if (now - (buf.receivedAt or 0)) > 60.0 then
-                        self._incomingGroupChunks[gId] = nil
-                    end
-                end
-            end
-            if self._recentRewardSeen then
-                for k, v in pairs(self._recentRewardSeen) do
-                    local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
-                    if (now - ts) > 600.0 then
-                        self._recentRewardSeen[k] = nil
-                    end
-                end
-            end
-            if self._incomingRewardChunks then
-                for uId, buf in pairs(self._incomingRewardChunks) do
-                    if (now - (buf.createdAt or 0)) > 60.0 then
-                        self._incomingRewardChunks[uId] = nil
-                    end
-                end
-            end
-            if self._incomingProfTimestamps then
-                for uId, entry in pairs(self._incomingProfTimestamps) do
-                    if (now - (entry.createdAt or 0)) > 60.0 then
-                        self._incomingProfTimestamps[uId] = nil
-                    end
-                end
-            end
-            -- Poda por TTL de peers offline há mais de 15 min, detecções de login e cooldowns de full sync
-            if self._peers then
-                for pLow, pInfo in pairs(self._peers) do
-                    if (now - (pInfo and pInfo.lastSeen or 0)) > 900.0 then
-                        self._peers[pLow] = nil
-                    end
-                end
-            end
-            if self._lastLoginDetected then
-                for pLow, ts in pairs(self._lastLoginDetected) do
-                    if (now - (tonumber(ts) or 0)) > 3600.0 then
-                        self._lastLoginDetected[pLow] = nil
-                    end
-                end
-            end
-            if self._lastFullSyncWithPeer then
-                for pLow, ts in pairs(self._lastFullSyncWithPeer) do
-                    if (now - (tonumber(ts) or 0)) > (PEER_SYNC_COOLDOWN * 2) then
-                        self._lastFullSyncWithPeer[pLow] = nil
-                    end
-                end
-            end
-            -- Poda por TTL/cap de notificações de grupos/LFG (2h) e conflitos de role resolvidos (24h)
-            if self._notifiedGroupIds then
-                local gCount = 0
-                for gId, ts in pairs(self._notifiedGroupIds) do
-                    if type(ts) == "number" and (now - ts) > 7200.0 then
-                        self._notifiedGroupIds[gId] = nil
-                    else
-                        gCount = gCount + 1
-                    end
-                end
-                if gCount > 500 then self._notifiedGroupIds = {} end
-            end
-            if self._notifiedLFGIds then
-                local lCount = 0
-                for cId, ts in pairs(self._notifiedLFGIds) do
-                    if type(ts) == "number" and (now - ts) > 7200.0 then
-                        self._notifiedLFGIds[cId] = nil
-                    else
-                        lCount = lCount + 1
-                    end
-                end
-                if lCount > 500 then self._notifiedLFGIds = {} end
-            end
-            if self._resolvedLeaderRoleConflicts then
-                local serverNow = getCurrentTimestamp()
-                local cCount = 0
-                for cKey, ts in pairs(self._resolvedLeaderRoleConflicts) do
-                    if serverNow > 0 and (serverNow - (tonumber(ts) or 0)) > 86400 then
-                        self._resolvedLeaderRoleConflicts[cKey] = nil
-                    else
-                        cCount = cCount + 1
-                    end
-                end
-                if cCount > 500 then self._resolvedLeaderRoleConflicts = {} end
-            end
-            -- Cap de segurança nas assinaturas de membros e profissões (evita crescimento ilimitado em sessões longas)
-            if self._lastMemberSignatures then
-                local mSigCount = 0
-                for _ in pairs(self._lastMemberSignatures) do
-                    mSigCount = mSigCount + 1
-                    if mSigCount > 1500 then
-                        self._lastMemberSignatures = {}
-                        break
-                    end
-                end
-            end
-            if self._lastProfSignatures then
-                local pSigCount = 0
-                for _ in pairs(self._lastProfSignatures) do
-                    pSigCount = pSigCount + 1
-                    if pSigCount > 2000 then
-                        self._lastProfSignatures = {}
-                        break
-                    end
-                end
-            end
-            local staleOutbox = nil
-            for id, u in pairs(self._pendingOutbox) do
-                if u.createdAt and u.createdAt > 0 and (now - u.createdAt) > 180.0 then
-                    staleOutbox = staleOutbox or {}
-                    table.insert(staleOutbox, id)
-                end
-            end
-            if staleOutbox then
-                for _, id in ipairs(staleOutbox) do
-                    self:_removeOutboxEntry(id)
+                    self._lastCounterBroadcast[k] = nil
                 end
             end
         end
-    end)
+        if self._recentLFGSeen then
+            for k, v in pairs(self._recentLFGSeen) do
+                local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                if (now - ts) > 1800.0 then
+                    self._recentLFGSeen[k] = nil
+                end
+            end
+        end
+        if self._recentGroupSeen then
+            for k, v in pairs(self._recentGroupSeen) do
+                local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                if (now - ts) > 1800.0 then
+                    self._recentGroupSeen[k] = nil
+                end
+            end
+        end
+        if self._incomingGroupChunks then
+            for gId, buf in pairs(self._incomingGroupChunks) do
+                if (now - (buf.receivedAt or 0)) > 60.0 then
+                    self._incomingGroupChunks[gId] = nil
+                end
+            end
+        end
+        if self._recentRewardSeen then
+            for k, v in pairs(self._recentRewardSeen) do
+                local ts = type(v) == "table" and (v.time or 0) or (tonumber(v) or 0)
+                if (now - ts) > 600.0 then
+                    self._recentRewardSeen[k] = nil
+                end
+            end
+        end
+        if self._incomingRewardChunks then
+            for uId, buf in pairs(self._incomingRewardChunks) do
+                if (now - (buf.createdAt or 0)) > 60.0 then
+                    self._incomingRewardChunks[uId] = nil
+                end
+            end
+        end
+        if self._incomingProfTimestamps then
+            for uId, entry in pairs(self._incomingProfTimestamps) do
+                if (now - (entry.createdAt or 0)) > 60.0 then
+                    self._incomingProfTimestamps[uId] = nil
+                end
+            end
+        end
+        -- Poda por TTL de peers offline há mais de 15 min, detecções de login e cooldowns de full sync
+        if self._peers then
+            for pLow, pInfo in pairs(self._peers) do
+                if (now - (pInfo and pInfo.lastSeen or 0)) > 900.0 then
+                    self._peers[pLow] = nil
+                end
+            end
+        end
+        if self._lastLoginDetected then
+            for pLow, ts in pairs(self._lastLoginDetected) do
+                if (now - (tonumber(ts) or 0)) > 3600.0 then
+                    self._lastLoginDetected[pLow] = nil
+                end
+            end
+        end
+        if self._lastFullSyncWithPeer then
+            for pLow, ts in pairs(self._lastFullSyncWithPeer) do
+                if (now - (tonumber(ts) or 0)) > (PEER_SYNC_COOLDOWN * 2) then
+                    self._lastFullSyncWithPeer[pLow] = nil
+                end
+            end
+        end
+        -- Poda por TTL/cap de notificações de grupos/LFG (2h) e conflitos de role resolvidos (24h)
+        if self._notifiedGroupIds then
+            local gCount = 0
+            for gId, ts in pairs(self._notifiedGroupIds) do
+                if type(ts) == "number" and (now - ts) > 7200.0 then
+                    self._notifiedGroupIds[gId] = nil
+                else
+                    gCount = gCount + 1
+                end
+            end
+            if gCount > 500 then self._notifiedGroupIds = {} end
+        end
+        if self._notifiedLFGIds then
+            local lCount = 0
+            for cId, ts in pairs(self._notifiedLFGIds) do
+                if type(ts) == "number" and (now - ts) > 7200.0 then
+                    self._notifiedLFGIds[cId] = nil
+                else
+                    lCount = lCount + 1
+                end
+            end
+            if lCount > 500 then self._notifiedLFGIds = {} end
+        end
+        if self._resolvedLeaderRoleConflicts then
+            local serverNow = getCurrentTimestamp()
+            local cCount = 0
+            for cKey, ts in pairs(self._resolvedLeaderRoleConflicts) do
+                if serverNow > 0 and (serverNow - (tonumber(ts) or 0)) > 86400 then
+                    self._resolvedLeaderRoleConflicts[cKey] = nil
+                else
+                    cCount = cCount + 1
+                end
+            end
+            if cCount > 500 then self._resolvedLeaderRoleConflicts = {} end
+        end
+        -- Cap de segurança nas assinaturas de membros e profissões (evita crescimento ilimitado em sessões longas)
+        if self._lastMemberSignatures then
+            local mSigCount = 0
+            for _ in pairs(self._lastMemberSignatures) do
+                mSigCount = mSigCount + 1
+                if mSigCount > 1500 then
+                    self._lastMemberSignatures = {}
+                    break
+                end
+            end
+        end
+        if self._lastProfSignatures then
+            local pSigCount = 0
+            for _ in pairs(self._lastProfSignatures) do
+                pSigCount = pSigCount + 1
+                if pSigCount > 2000 then
+                    self._lastProfSignatures = {}
+                    break
+                end
+            end
+        end
+        local staleOutbox = nil
+        for id, u in pairs(self._pendingOutbox) do
+            if u.createdAt and u.createdAt > 0 and (now - u.createdAt) > 180.0 then
+                staleOutbox = staleOutbox or {}
+                table.insert(staleOutbox, id)
+            end
+        end
+        if staleOutbox then
+            for _, id in ipairs(staleOutbox) do
+                self:_removeOutboxEntry(id)
+            end
+        end
+    end
+
+    if C_Timer and C_Timer.NewTicker then
+        local TICK_STEP = 0.4
+        local resumeToken = 0
+
+        local function startTickerNow()
+            if self._bgTicker then return end
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                return
+            end
+            self._bgTicker = C_Timer.NewTicker(TICK_STEP, function()
+                runBackgroundStep(TICK_STEP)
+            end)
+        end
+
+        syncBackgroundTickerState = function(withPostCombatGrace)
+            local shouldPause = (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance())
+            if shouldPause then
+                resumeToken = resumeToken + 1
+                if self._bgTicker then
+                    self._bgTicker:Cancel()
+                    self._bgTicker = nil
+                end
+                return
+            end
+            if self._bgTicker then return end
+            if withPostCombatGrace and C_Timer.After then
+                resumeToken = resumeToken + 1
+                local tok = resumeToken
+                C_Timer.After(3.0, function()
+                    if resumeToken == tok then
+                        startTickerNow()
+                    end
+                end)
+            else
+                startTickerNow()
+            end
+        end
+
+        self._cleanupTicker = C_Timer.NewTicker(60.0, runMemoryCleanup)
+        syncBackgroundTickerState(false)
+    else
+        local cleanupTicker = 0
+        frame:SetScript("OnUpdate", function(_, elapsed)
+            runBackgroundStep(elapsed)
+            cleanupTicker = cleanupTicker + elapsed
+            if cleanupTicker >= 60.0 then
+                cleanupTicker = 0
+                runMemoryCleanup()
+            end
+        end)
+        syncBackgroundTickerState = function()
+            if (InCombatLockdown and InCombatLockdown()) or (IsInInstance and IsInInstance()) then
+                frame:Hide()
+            else
+                frame:Show()
+            end
+        end
+        syncBackgroundTickerState(false)
+    end
 
     self._eventFrame = frame
 end

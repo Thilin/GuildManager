@@ -235,8 +235,7 @@ function MemberView:new()
     instance._rewardOffset = 0
     instance._rewardScrollBar = nil
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura de showMember()
     return instance
 end
 
@@ -319,6 +318,19 @@ function MemberView:createUI()
     frame:SetScript("OnDragStart", function(f) f:StartMoving() end)
     frame:SetScript("OnDragStop", function(f) f:StopMovingOrSizing() end)
     frame:Hide()
+
+    if UISpecialFrames then
+        local registered = false
+        for _, name in ipairs(UISpecialFrames) do
+            if name == "GuildManagerMemberFrame" then
+                registered = true
+                break
+            end
+        end
+        if not registered then
+            table.insert(UISpecialFrames, "GuildManagerMemberFrame")
+        end
+    end
 
     -- Salvamento automático ao fechar a janela
     frame:SetScript("OnHide", function()
@@ -1986,6 +1998,10 @@ function MemberView:showMember(member, isLocked)
         return
     end
 
+    if not self._frame then
+        self:createUI()
+    end
+
     -- Se já estiver exibindo um membro diferente, salva as alterações do membro anterior automaticamente
     if self._currentMember and self._currentMember ~= member then
         self:saveCurrentMember()
@@ -2197,8 +2213,8 @@ function MemberView:showMember(member, isLocked)
     self._customNoteEB:SetText(member:getCustomNote() or "")
     if self._customNoteEB.SetCursorPosition then self._customNoteEB:SetCursorPosition(0) end
 
-    -- Oculta o painel de detalhes nativo do WoW Classic para não vazar textos ou botões sob a janela do GuildManager
-    if GuildMemberDetailFrame and GuildMemberDetailFrame.Hide then
+    -- Oculta o painel de detalhes nativo do WoW Classic (apenas fora de combate para evitar taint)
+    if not (InCombatLockdown and InCombatLockdown()) and GuildMemberDetailFrame and GuildMemberDetailFrame.Hide then
         GuildMemberDetailFrame:Hide()
     end
 
@@ -2235,6 +2251,12 @@ end
 ---@param locked boolean
 function MemberView:setLocked(locked)
     self._isLocked = (locked == true)
+end
+
+--- Verifica se a janela de ficha do membro está atualmente visível.
+---@return boolean
+function MemberView:isShown()
+    return self._frame and self._frame:IsShown() or false
 end
 
 --- Verifica se a janela está travada em um membro selecionado.

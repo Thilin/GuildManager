@@ -137,7 +137,7 @@ function GuildQuestService:_resolveQuestTitle(questID)
     return "Quest"
 end
 
---- Inspeciona uma unidade do grupo, retornando nome canônico completo, objeto Member e se pertence à mesma guilda.
+--- Inspeciona uma unidade do grupo usando validação estrita por GUID ou Nome + Sobrenome completo (sem colisão de homônimos).
 ---@param unit string
 ---@param myGuildLower string
 ---@return string canonicalName, boolean isGuildMate, Member|nil memberObj
@@ -145,17 +145,32 @@ function GuildQuestService:_inspectGroupUnit(unit, myGuildLower)
     if not UnitExists or not UnitExists(unit) then
         return "", false, nil
     end
+
+    local rosterSvc = self._guildRosterService or (_G.GM and _G.GM.guildRosterService)
+    if rosterSvc and rosterSvc.validateGroupUnitInGuild then
+        local isMate, canonicalName, memberObj = rosterSvc:validateGroupUnitInGuild(unit)
+        return canonicalName or "", isMate == true, memberObj
+    end
+
     local rawName = UnitName and UnitName(unit) or ""
     local clean = cleanCharName(rawName)
     local guid = UnitGUID and UnitGUID(unit) or ""
 
-    local isGuildMate = false
     if unit == "player" then
-        isGuildMate = (myGuildLower ~= "")
-    elseif GetGuildInfo and myGuildLower ~= "" then
+        local myFull = (self._memberService and self._memberService.resolvePlayerFullName and cleanCharName(self._memberService:resolvePlayerFullName(true) or "")) or clean
+        local selfObj = (self._memberService and guid ~= "" and self._memberService.getMemberByGuid and self._memberService:getMemberByGuid(guid))
+            or (self._memberService and myFull ~= "" and self._memberService.getMemberExact and self._memberService:getMemberExact(myFull))
+        return (myFull ~= "" and myFull or clean), (myGuildLower ~= ""), selfObj
+    end
+
+    local blizzSameGuild = false
+    if GetGuildInfo and myGuildLower ~= "" then
         local ok, uGuild = pcall(GetGuildInfo, unit)
-        if ok and type(uGuild) == "string" and uGuild ~= "" and uGuild:lower() == myGuildLower then
-            isGuildMate = true
+        if ok and type(uGuild) == "string" and uGuild ~= "" then
+            if uGuild:lower() ~= myGuildLower then
+                return "", false, nil
+            end
+            blizzSameGuild = true
         end
     end
 
@@ -164,36 +179,27 @@ function GuildQuestService:_inspectGroupUnit(unit, myGuildLower)
         if guid ~= "" and self._memberService.getMemberByGuid then
             memberObj = self._memberService:getMemberByGuid(guid)
         end
-        if not memberObj and clean ~= "" and self._memberService.getMember then
-            memberObj = self._memberService:getMember(clean)
-        end
-        if not memberObj and clean ~= "" and not clean:find("%s") and self._memberService.resolveFullName then
-            local resolved = self._memberService:resolveFullName(clean)
-            if resolved and resolved ~= "" and resolved:find("%s") then
-                clean = cleanCharName(resolved)
-                if self._memberService.getMember then
-                    memberObj = self._memberService:getMember(clean)
-                end
-            end
+        if not memberObj and clean ~= "" and self._memberService.getMemberExact then
+            memberObj = self._memberService:getMemberExact(clean)
         end
     end
 
-    if memberObj then
-        if memberObj.getName then
-            local mName = cleanCharName(memberObj:getName())
-            if mName ~= "" then clean = mName end
+    if memberObj and (not memberObj.isInGuild or memberObj:isInGuild() == true) then
+        local memGuid = memberObj.getGuid and memberObj:getGuid() or ""
+        if guid ~= "" and memGuid ~= "" and memGuid ~= guid then
+            return "", false, nil
         end
-        if not isGuildMate and (not memberObj.isInGuild or memberObj:isInGuild()) then
-            isGuildMate = true
+        if guid ~= "" or clean:find("%s") or blizzSameGuild then
+            local mName = memberObj.getName and cleanCharName(memberObj:getName()) or clean
+            return (mName ~= "" and mName or clean), true, memberObj
         end
     end
 
-    if unit == "player" and self._memberService and self._memberService.resolvePlayerFullName then
-        local myFull = cleanCharName(self._memberService:resolvePlayerFullName() or "")
-        if myFull ~= "" then clean = myFull end
+    if blizzSameGuild and clean ~= "" then
+        return clean, true, nil
     end
 
-    return clean, isGuildMate, memberObj
+    return "", false, nil
 end
 
 --- Escaneia o grupo atual e retorna:
@@ -311,8 +317,9 @@ function GuildQuestService:_findDuplicateEntry(id, questId, timestamp, completed
     return nil
 end
 
---- Mescla membros creditados adicionais em um registro já existente.
-local function mergeCreditedMembers(existing, incomingList)
+--- Mescla membros creditados e autores de entrega adicionais em um registro já existente
+--- (garante pontuação determinística de Quests Feitas vs Ajudadas quando A e B entregam juntos).
+local function mergeCreditedMembers(existing, incomingList, incomingCompletedBy)
     if type(existing.creditedMembers) ~= "table" then existing.creditedMembers = {} end
     local seen = {}
     for _, nm in ipairs(existing.creditedMembers) do
@@ -330,6 +337,30 @@ local function mergeCreditedMembers(existing, incomingList)
     if changed then
         table.sort(existing.creditedMembers, function(a, b) return a:lower() < b:lower() end)
     end
+
+    if incomingCompletedBy and incomingCompletedBy ~= "" then
+        local incLow = incomingCompletedBy:lower()
+        local baseComp = cleanCharName(existing.completedBy or "")
+        if type(existing.completedByList) ~= "table" then
+            existing.completedByList = {}
+            if baseComp ~= "" then
+                existing.completedByList[1] = baseComp
+            end
+        end
+        local hasAuthor = false
+        for _, au in ipairs(existing.completedByList) do
+            if type(au) == "string" and au:lower() == incLow then
+                hasAuthor = true
+                break
+            end
+        end
+        if not hasAuthor then
+            existing.completedByList[#existing.completedByList + 1] = incomingCompletedBy
+            table.sort(existing.completedByList, function(a, b) return a:lower() < b:lower() end)
+            changed = true
+        end
+    end
+
     return changed
 end
 
@@ -374,8 +405,12 @@ function GuildQuestService:recordGuildQuest(data, isFromSync)
 
     local existing = self:_findDuplicateEntry(entryId, qid, ts, completedBy, cleanCredited)
     if existing then
-        local merged = mergeCreditedMembers(existing, cleanCredited)
+        local merged = mergeCreditedMembers(existing, cleanCredited, completedBy)
         if merged then
+            self._revision = (self._revision or 0) + 1
+            if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+                _G.GM.rewardService:invalidateAutoCountsCache()
+            end
             self:notifyListeners("GUILD_QUEST_UPDATED", existing)
         end
         return existing, false
@@ -393,6 +428,7 @@ function GuildQuestService:recordGuildQuest(data, isFromSync)
         timestamp = ts,
         date = (data.date and data.date ~= "") and data.date or formatIsoDate(ts),
         completedBy = completedBy,
+        completedByList = (completedBy ~= "") and { completedBy } or {},
         creditedMembers = cleanCredited,
     }
 
@@ -417,6 +453,10 @@ function GuildQuestService:recordGuildQuest(data, isFromSync)
         table.remove(list)
     end
 
+    self._revision = (self._revision or 0) + 1
+    if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+        _G.GM.rewardService:invalidateAutoCountsCache()
+    end
     self:notifyListeners("GUILD_QUEST_RECORDED", entry)
 
     if not isFromSync then
@@ -475,6 +515,14 @@ function GuildQuestService:getDashboardData(periodDays)
                 local qDate = (q.date and q.date ~= "") and q.date or formatIsoDate(ts)
                 local qTitle = (q.questTitle and q.questTitle ~= "") and q.questTitle or ("Quest #" .. tostring(q.questId or 0))
                 local compLower = cleanCharName(q.completedBy or ""):lower()
+                local compSet = nil
+                if type(q.completedByList) == "table" and #q.completedByList > 0 then
+                    compSet = {}
+                    for _, au in ipairs(q.completedByList) do
+                        local ca = cleanCharName(tostring(au or "")):lower()
+                        if ca ~= "" then compSet[ca] = true end
+                    end
+                end
 
                 local seenInEntry = {}
                 for _, rawName in ipairs(q.creditedMembers) do
@@ -518,6 +566,7 @@ function GuildQuestService:getDashboardData(periodDays)
 
                             st.totalQuests = st.totalQuests + 1
                             local isTurnInAuthor = (low == compLower) or (cName:lower() == compLower)
+                                or (compSet ~= nil and (compSet[low] == true or compSet[cName:lower()] == true))
                             if isTurnInAuthor then
                                 st.turnedInCount = st.turnedInCount + 1
                             else
@@ -593,6 +642,7 @@ function GuildQuestService:initHooks()
         "QUEST_ACCEPTED",
         "QUEST_LOG_UPDATE",
         "QUEST_COMPLETE",
+        "QUEST_FINISHED",
         "QUEST_TURNED_IN",
     }
     for _, ev in ipairs(events) do
@@ -648,9 +698,21 @@ function GuildQuestService:initHooks()
                 local ok, t = pcall(GetTitleText)
                 if ok and type(t) == "string" and t ~= "" then
                     self._lastQuestCompleteTitle = t
+                    self._lastQuestCompleteClosedAt = nil
                 end
             end
+        elseif event == "QUEST_FINISHED" then
+            -- Limpa título após pequena janela (QUEST_FINISHED pode disparar 1 frame antes de QUEST_TURNED_IN)
+            self._lastQuestCompleteClosedAt = (GetTime and GetTime()) or 0
         elseif event == "QUEST_TURNED_IN" then
+            if arg1 ~= nil and _G.GM and _G.GM.isSecretValue and _G.GM.isSecretValue(arg1) then
+                self._lastQuestCompleteTitle = nil
+                self._lastQuestCompleteClosedAt = nil
+                return
+            end
+            if self._lastQuestCompleteClosedAt and GetTime and (GetTime() - self._lastQuestCompleteClosedAt) > 1.5 then
+                self._lastQuestCompleteTitle = nil
+            end
             local questID = tonumber(arg1) or 0
             local myName, creditedMembers, otherGuildCount = self:_scanGuildQuestParticipants()
             if otherGuildCount >= 1 and myName ~= "" and #creditedMembers >= 1 then
@@ -666,6 +728,7 @@ function GuildQuestService:initHooks()
                 }, false)
             end
             self._lastQuestCompleteTitle = nil
+            self._lastQuestCompleteClosedAt = nil
         end
     end)
 

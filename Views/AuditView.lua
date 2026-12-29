@@ -450,8 +450,7 @@ function AuditView:new()
     instance._statsRowPool = {}
     instance._statsHeaderPool = {}
 
-    instance:createUI()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura
     return instance
 end
 
@@ -2588,6 +2587,9 @@ function AuditView:setMembers(members)
         end
     end
     self._members = activeOnly
+    if not self._frame then
+        return
+    end
     self:rebuildFlatRows()
     self:applyFilters()
     self:renderGuildStats()

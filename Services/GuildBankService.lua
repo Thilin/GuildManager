@@ -173,7 +173,8 @@ end
 
 --- Escaneia exatamente todos os 98 slots de uma aba específica do Banco da Guilda enquanto o banco está aberto.
 ---@param tab number
-function GuildBankService:_scanLiveTabSlots(tab)
+---@param isBackgroundQuery boolean|nil
+function GuildBankService:_scanLiveTabSlots(tab, isBackgroundQuery)
     if not self._isBankOpen or not self._liveSession then return end
     if not tab or tab < 1 or tab > MAX_TABS then return end
     if not GetGuildBankItemInfo or not GetGuildBankItemLink then return end
@@ -183,6 +184,7 @@ function GuildBankService:_scanLiveTabSlots(tab)
 
     local maxSlots = _G.MAX_GUILDBANK_SLOTS_PER_TAB or SLOTS_PER_TAB
     local slots = {}
+    local itemCountTotal = 0
     for slot = 1, maxSlots do
         local okInfo, texture, itemCount = pcall(GetGuildBankItemInfo, tab, slot)
         if okInfo and texture and itemCount and itemCount > 0 then
@@ -197,7 +199,18 @@ function GuildBankService:_scanLiveTabSlots(tab)
                     enchant = enchantId,
                     suffix = suffixId,
                 }
+                itemCountTotal = itemCountTotal + 1
             end
+        end
+    end
+
+    -- Proteção contra race condition em consultas em segundo plano:
+    -- Se a aba não é a aba atualmente exibida pelo cliente e retornou 0 itens, mas o banco salvo já tinha itens nela,
+    -- não sobrescreve com {} (evita zerar abas ainda não recebidas do servidor por GUILDBANKBAGSLOTS_CHANGED fora de ordem).
+    if isBackgroundQuery and itemCountTotal == 0 then
+        local existingTab = self._db and self._db.guildBank and self._db.guildBank.tabs and self._db.guildBank.tabs[tab]
+        if existingTab and type(existingTab.slots) == "table" and next(existingTab.slots) ~= nil then
+            return
         end
     end
 
@@ -348,29 +361,29 @@ function GuildBankService:_scheduleBackgroundQueries()
     local queue = {}
     local currentTab = (GetCurrentGuildBankTab and GetCurrentGuildBankTab()) or 1
 
-    -- 1. Consulta os slots de todas as abas visíveis
+    -- 1. Prioriza o histórico de dinheiro (captura depósitos rápidos de ouro mesmo em visitas curtas ao banco)
+    queue[#queue + 1] = { kind = "MONEY_LOG" }
+
+    -- 2. Consulta os slots de todas as abas visíveis
     for tab = 1, numTabs do
         local tData = self._liveSession.tabs[tab]
         if tData and tData.isViewable then
             if tab == currentTab then
                 self._liveSession.queriedTabs[tab] = true
-                self:_scanLiveTabSlots(tab)
+                self:_scanLiveTabSlots(tab, false)
             else
                 queue[#queue + 1] = { kind = "TAB", tab = tab }
             end
         end
     end
 
-    -- 2. Consulta o histórico de itens de cada aba visível
+    -- 3. Consulta o histórico de itens de cada aba visível
     for tab = 1, numTabs do
         local tData = self._liveSession.tabs[tab]
         if tData and tData.isViewable then
             queue[#queue + 1] = { kind = "ITEM_LOG", tab = tab }
         end
     end
-
-    -- 3. Consulta o histórico de dinheiro
-    queue[#queue + 1] = { kind = "MONEY_LOG" }
 
     local idx = 1
     local function runNext()
@@ -383,6 +396,7 @@ function GuildBankService:_scheduleBackgroundQueries()
         local job = queue[idx]
         if not job then
             self._liveSession.activeQueryTab = nil
+            self._liveSession.activeLogQueryTab = nil
             return
         end
         idx = idx + 1
@@ -395,12 +409,14 @@ function GuildBankService:_scheduleBackgroundQueries()
             end
         elseif job.kind == "ITEM_LOG" then
             self._liveSession.activeQueryTab = nil
+            self._liveSession.activeLogQueryTab = job.tab
             self._liveSession.queriedItemLogs[job.tab] = true
             if QueryGuildBankLog then
                 pcall(QueryGuildBankLog, job.tab)
             end
         elseif job.kind == "MONEY_LOG" then
             self._liveSession.activeQueryTab = nil
+            self._liveSession.activeLogQueryTab = nil
             self._liveSession.queriedMoneyLog = true
             local moneyTabIdx = (_G.MAX_GUILDBANK_TABS or MAX_TABS) + 1
             if QueryGuildBankLog then
@@ -409,7 +425,7 @@ function GuildBankService:_scheduleBackgroundQueries()
         end
 
         if queue[idx] and C_Timer and C_Timer.After then
-            C_Timer.After(0.40, runNext)
+            C_Timer.After(0.45, runNext)
         end
     end
 
@@ -472,10 +488,33 @@ function GuildBankService:_onBankOpened()
     end
 end
 
+--- Faz flush imediato das abas de histórico sujas na sessão ativa (usado no debounce e antes de fechar o banco).
+function GuildBankService:_flushLiveBankLogs(session)
+    if not session then return end
+    local dirty = session._dirtyLogTabs
+    if dirty then
+        for tab in pairs(dirty) do
+            dirty[tab] = nil
+            local tData = session.tabs and session.tabs[tab]
+            if tData and tData.isViewable then
+                self:_scanLiveTabItemLog(tab)
+            end
+        end
+    end
+    if session._dirtyMoneyLog then
+        session._dirtyMoneyLog = false
+        self:_scanLiveMoneyLog()
+    end
+end
+
 --- Chamado quando o jogador FECHA a janela do Banco da Guilda: gera oficialmente a foto e compartilha com toda a guilda!
 function GuildBankService:_onBankClosed()
     if not self._isBankOpen then return end
     local session = self._liveSession
+    -- Garante flush síncrono de qualquer log pendente no debounce de 0.15s ANTES de encerrar a sessão
+    if session then
+        self:_flushLiveBankLogs(session)
+    end
     self._isBankOpen = false
     self._queryToken = (self._queryToken or 0) + 1
     self._liveSession = nil
@@ -540,6 +579,10 @@ function GuildBankService:_onBankClosed()
         return
     end
 
+    self._revision = (self._revision or 0) + 1
+    if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+        _G.GM.rewardService:invalidateAutoCountsCache()
+    end
     self:notifyListeners("GUILDBANK_SNAPSHOT_TAKEN", gb)
 
     local curL = getCurL()
@@ -688,6 +731,10 @@ function GuildBankService:applySyncedMoneyLog(logTs, entries)
 
     gb.moneyLog = dedupeMoneyLogEntries(entries)
     gb.moneyLogUpdatedAt = ts
+    self._revision = (self._revision or 0) + 1
+    if _G.GM and _G.GM.rewardService and _G.GM.rewardService.invalidateAutoCountsCache then
+        _G.GM.rewardService:invalidateAutoCountsCache()
+    end
     self:notifyListeners("GUILDBANK_SYNC_UPDATED", gb)
     return true
 end
@@ -750,21 +797,46 @@ function GuildBankService:initHooks()
                 self:_scanLiveTabsMetadata()
                 local curTab = (GetCurrentGuildBankTab and GetCurrentGuildBankTab()) or 1
                 self._liveSession.queriedTabs[curTab] = true
-                self:_scanLiveTabSlots(curTab)
+                self:_scanLiveTabSlots(curTab, false)
                 local qTab = self._liveSession.activeQueryTab
                 if qTab and qTab ~= curTab then
-                    self:_scanLiveTabSlots(qTab)
+                    self:_scanLiveTabSlots(qTab, true)
                 end
             end
         elseif event == "GUILDBANKLOG_UPDATE" then
             if self._isBankOpen and self._liveSession then
-                for tab = 1, (self._liveSession.numTabs or 0) do
-                    local tData = self._liveSession.tabs[tab]
-                    if tData and tData.isViewable then
-                        self:_scanLiveTabItemLog(tab)
+                local session = self._liveSession
+                session._dirtyLogTabs = session._dirtyLogTabs or {}
+                local curTab = (GetCurrentGuildBankTab and GetCurrentGuildBankTab()) or 1
+                if curTab and curTab >= 1 then
+                    session._dirtyLogTabs[curTab] = true
+                end
+                if session.activeLogQueryTab and session.activeLogQueryTab >= 1 then
+                    session._dirtyLogTabs[session.activeLogQueryTab] = true
+                end
+                -- Também marca qualquer aba já consultada cujo log ainda não tenha sido lido
+                if session.queriedItemLogs then
+                    for qTab in pairs(session.queriedItemLogs) do
+                        if not session.scannedItemLogs[qTab] then
+                            session._dirtyLogTabs[qTab] = true
+                        end
                     end
                 end
-                self:_scanLiveMoneyLog()
+                session._dirtyMoneyLog = true
+
+                if C_Timer and C_Timer.After then
+                    if not session._logScanPending then
+                        session._logScanPending = true
+                        C_Timer.After(0.15, function()
+                            session._logScanPending = false
+                            if self._isBankOpen and self._liveSession == session then
+                                self:_flushLiveBankLogs(session)
+                            end
+                        end)
+                    end
+                else
+                    self:_flushLiveBankLogs(session)
+                end
             end
         end
     end)

@@ -104,6 +104,9 @@ function RewardController:initHooks()
     for _, svc in ipairs(autoSources) do
         if svc and svc.addListener then
             svc:addListener(function()
+                if self._rewardService and self._rewardService.invalidateAutoCountsCache then
+                    self._rewardService:invalidateAutoCountsCache()
+                end
                 scheduleOpenViewsRefresh(0.25)
             end)
         end

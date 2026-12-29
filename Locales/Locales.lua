@@ -3330,3 +3330,17 @@ Abra as perícias do seu personagem (atalho K) ou a janela de profissão para re
     ["BTN_CANCEL"] = "Cancelar",
 }
 
+-- Deduplica chaves idênticas entre ptBR e enUS com herança por metatable (economiza entradas de hash/RAM mantendo troca em tempo real)
+do
+    local en = Locales.strings["enUS"]
+    local pt = Locales.strings["ptBR"]
+    if type(en) == "table" and type(pt) == "table" then
+        for k, v in pairs(pt) do
+            if en[k] == v then
+                pt[k] = nil
+            end
+        end
+        setmetatable(pt, { __index = en })
+    end
+end
+

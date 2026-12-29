@@ -121,8 +121,8 @@ function SettingsController:setupCallbacks()
         if _G.GM and _G.GM.eventService and _G.GM.eventService.invalidateCache then
             _G.GM.eventService:invalidateCache()
         end
-        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refresh then
-            _G.GM.agendaController:refresh()
+        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refreshAgenda then
+            _G.GM.agendaController:refreshAgenda(true)
         end
         if _G.GM and _G.GM.rewardController and _G.GM.rewardView and _G.GM.rewardView:isShown() and _G.GM.rewardController.refresh then
             _G.GM.rewardController:refresh()
@@ -174,8 +174,8 @@ function SettingsController:setupCallbacks()
         if _G.GM and _G.GM.eventService and _G.GM.eventService.invalidateCache then
             _G.GM.eventService:invalidateCache()
         end
-        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refresh then
-            _G.GM.agendaController:refresh()
+        if _G.GM and _G.GM.agendaController and _G.GM.agendaView and _G.GM.agendaView:isShown() and _G.GM.agendaController.refreshAgenda then
+            _G.GM.agendaController:refreshAgenda(true)
         end
         if _G.GM and _G.GM.rewardController and _G.GM.rewardView and _G.GM.rewardView:isShown() and _G.GM.rewardController.refresh then
             _G.GM.rewardController:refresh()

@@ -78,15 +78,29 @@ local CLASS_ICON_COORDS = {
     DEATHKNIGHT = { 0.25, 0.49609375, 0.5, 0.75 },
 }
 
---- Cria vetor bidimensional compatível com todas as versões da API C_Map
+--- Vetor bidimensional reutilizável (zero alocação por tick durante updateRealtimePins)
+local _scratchVec2D = nil
 local function MakeVector2D(x, y)
+    if _scratchVec2D then
+        if _scratchVec2D.SetXY then
+            _scratchVec2D:SetXY(x, y)
+            return _scratchVec2D
+        elseif _scratchVec2D.x ~= nil then
+            _scratchVec2D.x = x
+            _scratchVec2D.y = y
+            return _scratchVec2D
+        end
+    end
     if CreateVector2D then
-        return CreateVector2D(x, y)
+        _scratchVec2D = CreateVector2D(x, y)
+        return _scratchVec2D
     elseif Vector2D_Create then
-        return Vector2D_Create(x, y)
+        _scratchVec2D = Vector2D_Create(x, y)
+        return _scratchVec2D
     end
     local v = { x = x, y = y }
     function v:GetXY() return self.x, self.y end
+    _scratchVec2D = v
     return v
 end
 
@@ -738,6 +752,7 @@ function WorldMapView:updateRealtimePins()
 
     if IsInGuild and not IsInGuild() then
         self:clearPins()
+        if self._updateFrame then self._updateFrame:Hide() end
         return
     end
 
@@ -764,12 +779,26 @@ function WorldMapView:updateRealtimePins()
 
     if not showPins or disablePins then
         self:clearPins()
+        if self._updateFrame then self._updateFrame:Hide() end
         return
     end
 
-    local currentScale = FIXED_PIN_SCALE
-
     local peers = locService:getPeers() or {}
+    local hasAnyPeers = (next(peers) ~= nil)
+    local highlightSelf = not (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("highlightSelfOnMap") == false)
+    local needsSelfPin = highlightSelf and IsWorldOrCosmicMap(viewMapID)
+
+    -- Pausa OnUpdate quando não há nenhum peer online nem pino próprio para desenhar (zero CPU ocioso)
+    if not hasAnyPeers and not needsSelfPin then
+        self:clearPins()
+        if self._updateFrame then self._updateFrame:Hide() end
+        return
+    end
+    if self._updateFrame and not self._updateFrame:IsShown() then
+        self._updateFrame:Show()
+    end
+
+    local currentScale = FIXED_PIN_SCALE
     local renderedPins = self._renderedPinsScratch
     local seenPeers = self._seenPeersScratch
     if not renderedPins then renderedPins = {}; self._renderedPinsScratch = renderedPins end
@@ -882,8 +911,10 @@ function WorldMapView:updateRealtimePins()
                 elseif _G.GM and _G.GM.locationService and _G.GM.locationService.getLocalPlayerFullName then
                     myFullName = _G.GM.locationService:getLocalPlayerFullName()
                 end
+                local isPtLoc = (_G.GM and _G.GM.GetLocale and _G.GM.GetLocale() == "ptBR")
+                local selfTag = isPtLoc and "Você" or "You"
                 if not myFullName or myFullName == "" then
-                    myFullName = UnitName("player") or "Você"
+                    myFullName = UnitName("player") or selfTag
                 end
                 local myGuild = (GetGuildInfo and GetGuildInfo("player")) or ""
 
@@ -934,9 +965,10 @@ function WorldMapView:updateRealtimePins()
                     selfPin._gmLastFacing = sFacing
                 end
 
-                if selfPin._gmLastLabelName ~= myFullName then
-                    selfPin.label:SetText(string.format("|cffffd200%s (Você)|r", myFullName))
-                    selfPin._gmLastLabelName = myFullName
+                local labelCacheKey = myFullName .. "|" .. selfTag
+                if selfPin._gmLastLabelName ~= labelCacheKey then
+                    selfPin.label:SetText(string.format("|cffffd200%s (%s)|r", myFullName, selfTag))
+                    selfPin._gmLastLabelName = labelCacheKey
                 end
 
                 if not wasShown then
@@ -1105,7 +1137,9 @@ function WorldMapView:initWorldMapUI()
     scrollBar:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -2, 18)
     scrollBar:SetWidth(16)
     scrollBar:SetScript("OnValueChanged", function(_, val)
-        self._scrollOffset = math.floor(val + 0.5)
+        local rounded = math.floor(val + 0.5)
+        if rounded == self._scrollOffset then return end
+        self._scrollOffset = rounded
         self:refreshVisibleRows()
     end)
     scrollBar:SetMinMaxValues(0, 0)
@@ -1328,7 +1362,8 @@ function WorldMapView:togglePanel()
 end
 
 --- Exibe o painel de membros da guilda na região.
-function WorldMapView:showPanel()
+---@param skipScan boolean|nil @Se true, não dispara _onScanCallback (usado quando o caller já controla autoScanWorldMap)
+function WorldMapView:showPanel(skipScan)
     if InCombatLockdown and InCombatLockdown() then return end
     self:initWorldMapUI()
     if not self._panel then return end
@@ -1342,7 +1377,7 @@ function WorldMapView:showPanel()
         return
     end
 
-    if self._onScanCallback then
+    if not skipScan and self._onScanCallback then
         self._onScanCallback()
     else
         self:refreshVisibleRows()
@@ -1466,10 +1501,12 @@ function WorldMapView:refreshVisibleRows()
             self._scrollBar:Show()
         else
             self._scrollBar:SetMinMaxValues(0, 0)
-            self._scrollBar:SetValue(0)
-            self._scrollBar:Hide()
             self._scrollOffset = 0
             offset = 0
+            if (self._scrollBar:GetValue() or 0) ~= 0 then
+                self._scrollBar:SetValue(0)
+            end
+            self._scrollBar:Hide()
         end
     end
 
@@ -1554,6 +1591,9 @@ end
 
 --- Atualiza dinamicamente todos os textos da interface do mapa de acordo com o idioma ativo
 function WorldMapView:updateLocale()
+    if not self._panel then
+        return
+    end
     if IsInGuild and not IsInGuild() then
         self:renderNoGuild()
         return

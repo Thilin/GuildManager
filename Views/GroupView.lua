@@ -221,9 +221,7 @@ function GroupView:new()
     instance._detailModal = nil
     instance._addMemberModal = nil
 
-    instance:createUI()
-    instance:updateLocale()
-
+    -- Lazy UI: createUI() só é executado na primeira abertura (economiza RAM e GC em notebooks)
     return instance
 end
 
@@ -243,15 +241,20 @@ function GroupView:setOnDeleteLFGCardCallback(cb) self._onDeleteLFGCardCallback 
 function GroupView:getFrame() return self._frame end
 function GroupView:isShown() return self._frame and self._frame:IsShown() end
 
-function GroupView:show()
+function GroupView:show(skipRenderIfShown)
+    if not self._frame then
+        self:createUI()
+    end
     if self._frame then
         if _G.GM and _G.GM.restoreWindowPosition then
             _G.GM.restoreWindowPosition(self._frame)
         end
         self:updateLocale(true)
         if self._frame:IsShown() then
-            self:renderLFGDashboard()
-            self:renderCreatedGroups()
+            if not skipRenderIfShown then
+                self:renderLFGDashboard()
+                self:renderCreatedGroups()
+            end
         else
             -- OnShow já dispara renderLFGDashboard() e renderCreatedGroups() uma única vez
             self._frame:Show()
@@ -440,6 +443,7 @@ end
 -- =========================================================================
 
 function GroupView:createUI()
+    if self._frame then return end
     local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local frame = CreateFrame("Frame", "GM_GroupViewFrame", UIParent, template)
     self._frame = frame
@@ -974,7 +978,7 @@ function GroupView:renderLFGDashboard()
     local isGuildLeader = (IsGuildLeader and IsGuildLeader()) or false
 
     for i, card in ipairs(filtered) do
-        pcall(function()
+        if type(card) == "table" then
             local col = (i - 1) % colCount
             local row = math.floor((i - 1) / colCount)
             local xOffset = col * (cardWidth + cardGapX)
@@ -1055,7 +1059,7 @@ function GroupView:renderLFGDashboard()
 
             cardFrame:Show()
             table.insert(self._lfgCardFrames, cardFrame)
-        end)
+        end
     end
 
     -- Oculta frames excedentes do pool
@@ -1249,7 +1253,7 @@ function GroupView:renderCreatedGroups()
     local creatorPrefix = curL["GROUP_CREATOR_PREFIX"] or "✍ |cffaaaaaaCriador:|r "
 
     for i, group in ipairs(groups) do
-        pcall(function()
+        if type(group) == "table" then
             local rawType = (group.getType and group:getType()) or group.type or "DUNGEON"
             local gType = tostring(rawType):upper()
             local typeDef = GROUP_TYPE_INFO[gType] or GROUP_TYPE_INFO[rawType] or GROUP_TYPE_INFO.MISC or { label = "Geral", color = "|cffffffff" }
@@ -1281,7 +1285,7 @@ function GroupView:renderCreatedGroups()
             cardFrame:Show()
             table.insert(self._groupCardFrames, cardFrame)
             yOffset = yOffset + cardHeight + 4
-        end)
+        end
     end
 
     for i = #groups + 1, #self._groupCardPool do
@@ -2280,17 +2284,32 @@ function GroupView:_acquireDetailMemberRow(index)
     removeBtn:SetSize(22, 20)
     removeBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
     removeBtn:SetText("X")
+    removeBtn:SetScript("OnClick", function()
+        if self._onRemoveMemberCallback and row._groupId and row._memberName then
+            self._onRemoveMemberCallback(row._groupId, row._memberName)
+        end
+    end)
     row.removeBtn = removeBtn
 
     local makeLeaderBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
     makeLeaderBtn:SetSize(24, 20)
     makeLeaderBtn:SetPoint("RIGHT", removeBtn, "LEFT", -4, 0)
     makeLeaderBtn:SetText("👑")
+    makeLeaderBtn:SetScript("OnClick", function()
+        if self._onSetLeaderCallback and row._groupId and row._memberName then
+            self._onSetLeaderCallback(row._groupId, row._memberName)
+        end
+    end)
     row.makeLeaderBtn = makeLeaderBtn
 
     local leaveBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
     leaveBtn:SetSize(60, 20)
     leaveBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    leaveBtn:SetScript("OnClick", function()
+        if self._onRemoveMemberCallback and row._groupId and row._memberName then
+            self._onRemoveMemberCallback(row._groupId, row._memberName)
+        end
+    end)
     row.leaveBtn = leaveBtn
 
     self._detailMemberPool[index] = row
@@ -2326,6 +2345,8 @@ function GroupView:renderDetailMembers(group, canEdit)
         local onlineDot = isOnline and "|cff00ff00●|r " or "|cff777777●|r "
 
         local row = self:_acquireDetailMemberRow(i)
+        row._groupId = groupId
+        row._memberName = mName
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", self._detailMemContent, "TOPLEFT", 0, -yOffset)
 
@@ -2344,19 +2365,8 @@ function GroupView:renderDetailMembers(group, canEdit)
 
         if canEdit then
             row.leaveBtn:Hide()
-            row.removeBtn:SetScript("OnClick", function()
-                if self._onRemoveMemberCallback then
-                    self._onRemoveMemberCallback(groupId, mName)
-                end
-            end)
             row.removeBtn:Show()
-
             if not isLeader then
-                row.makeLeaderBtn:SetScript("OnClick", function()
-                    if self._onSetLeaderCallback then
-                        self._onSetLeaderCallback(groupId, mName)
-                    end
-                end)
                 row.makeLeaderBtn:Show()
             else
                 row.makeLeaderBtn:Hide()
@@ -2366,11 +2376,6 @@ function GroupView:renderDetailMembers(group, canEdit)
             row.makeLeaderBtn:Hide()
             if isSelfMember then
                 row.leaveBtn:SetText(curL["GROUP_MODAL_LEAVE_BTN"] or "Sair")
-                row.leaveBtn:SetScript("OnClick", function()
-                    if self._onRemoveMemberCallback then
-                        self._onRemoveMemberCallback(groupId, mName)
-                    end
-                end)
                 row.leaveBtn:Show()
             else
                 row.leaveBtn:Hide()

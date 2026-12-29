@@ -570,6 +570,24 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
     mergeKeyedCollection("rewardsDeleted")
     mergeKeyedCollection("addonUsers")
 
+    -- Aplica tombstones no merge para impedir ressurreição de grupos/LFG/rewards deletados na partição mais recente
+    local function pruneDeletedItems(itemsTbl, deletedTbl)
+        if type(itemsTbl) ~= "table" or type(deletedTbl) ~= "table" then return end
+        for id, delVal in pairs(deletedTbl) do
+            local delTs = type(delVal) == "table" and (tonumber(delVal.deletedAt or delVal.updatedAt) or 0) or (tonumber(delVal) or 0)
+            local item = itemsTbl[id]
+            if item then
+                local itemTs = type(item) == "table" and (tonumber(item.updatedAt or item.createdAt) or 0) or 0
+                if delTs >= itemTs then
+                    itemsTbl[id] = nil
+                end
+            end
+        end
+    end
+    pruneDeletedItems(targetDb.groups, targetDb.groupsDeleted)
+    pruneDeletedItems(targetDb.lfgCards, targetDb.lfgDeleted)
+    pruneDeletedItems(targetDb.rewards, targetDb.rewardsDeleted)
+
     -- 2.1 Merge do histórico de Rewards (deduplicado por ID, mais recente primeiro, máx. 1000)
     local mergedRewHist = {}
     local seenRewHist = {}
@@ -710,6 +728,17 @@ function Database:_mergeGuildTables(targetDb, sourceDb)
         return (tonumber(a and a.id) or 0) < (tonumber(b and b.id) or 0)
     end)
 
+    -- Aplica teto máximo de logs no merge (evita estourar SavedVariables após fusão de chaves)
+    local maxMergedLogs = (_G.LogRepository and _G.LogRepository.DEFAULT_MAX_LOGS) or 4000
+    if #mergedLogs > maxMergedLogs then
+        local excess = #mergedLogs - maxMergedLogs
+        local trimmed = {}
+        for i = 1, maxMergedLogs do
+            trimmed[i] = mergedLogs[i + excess]
+        end
+        mergedLogs = trimmed
+    end
+
     for idx, lg in ipairs(mergedLogs) do
         lg.id = idx
     end
@@ -830,7 +859,9 @@ function Database:getGuildData(guildKey)
             members = {},
             logs = {},
             groups = {},
+            groupsDeleted = {},
             lfgCards = {},
+            lfgDeleted = {},
             events = {},
             craftOrders = {},
             professions = {},

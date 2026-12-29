@@ -28,7 +28,8 @@ local function getTodayInfo()
     local d = curDate.day or 19
     local midnight = 0
     if time then
-        midnight = time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 }) or 0
+        -- Usa meio-dia local (hour = 12) para imunidade total a mudanças de Horário de Verão (dias de 23h/25h)
+        midnight = time({ year = y, month = m, day = d, hour = 12, min = 0, sec = 0 }) or 0
     end
 
     todayInfoCache.year = y
@@ -56,7 +57,7 @@ local function parseJoinDateCached(joinDateStr)
         if ny and nm and nd then
             local midnight = 0
             if time then
-                midnight = time({ year = ny, month = nm, day = nd, hour = 0, min = 0, sec = 0 }) or 0
+                midnight = time({ year = ny, month = nm, day = nd, hour = 12, min = 0, sec = 0 }) or 0
             end
             local entry = { y = ny, m = nm, d = nd, midnight = midnight }
             joinDateCache[joinDateStr] = entry
@@ -207,10 +208,27 @@ function EventService:getCalendarMembers()
         return members
     end
     local actSvc = _G.GM and _G.GM.activityService
-    if not (actSvc and actSvc.memberHasAddon) then
+    if not actSvc then
         return members
     end
     local filtered = {}
+    if actSvc.buildAddonUsersFamilySet then
+        local familySet = actSvc:buildAddonUsersFamilySet(members)
+        for i = 1, #members do
+            local m = members[i]
+            if m and m.getName then
+                local raw = m:getName() or ""
+                local clean = (raw:match("^[^-]+") or raw):match("^%s*(.-)%s*$") or ""
+                if familySet[clean:lower()] then
+                    filtered[#filtered + 1] = m
+                end
+            end
+        end
+        return filtered
+    end
+    if not actSvc.memberHasAddon then
+        return members
+    end
     for i = 1, #members do
         local m = members[i]
         if m and actSvc:memberHasAddon(m, true) then
@@ -545,19 +563,27 @@ function EventService:inviteAllOnlineMembers(eventId)
     local invitedCount = 0
     local totalOnline = 0
 
+    local myFullNameLower = ""
+    if self._memberService and self._memberService.resolvePlayerFullName then
+        local mf = self._memberService:resolvePlayerFullName() or ""
+        myFullNameLower = ((mf:match("^[^-]+") or mf):match("^%s*(.-)%s*$") or mf):lower()
+    end
+
     for _, inv in ipairs(invitees) do
         local invRaw = inv.name or ""
-        local nameLower = ((invRaw:match("^[^-]+") or invRaw):match("^%s*(.-)%s*$") or invRaw):lower()
-        if nameLower ~= "" and nameLower ~= myName then
+        local invClean = (invRaw:match("^[^-]+") or invRaw):match("^%s*(.-)%s*$") or invRaw
+        local nameLower = invClean:lower()
+        local isSelf = (nameLower == myName) or (myFullNameLower ~= "" and nameLower == myFullNameLower)
+        if nameLower ~= "" and not isSelf then
             -- Se temos dados do roster ativo, convida apenas quem está confirmado online
             local isOnline = (not hasRosterData) or (onlineSet[nameLower] == true)
             if isOnline then
                 totalOnline = totalOnline + 1
                 local ok = false
                 if C_PartyInfo and C_PartyInfo.InviteUnit then
-                    ok = pcall(C_PartyInfo.InviteUnit, inv.name)
+                    ok = pcall(C_PartyInfo.InviteUnit, invClean)
                 elseif InviteUnit then
-                    ok = pcall(InviteUnit, inv.name)
+                    ok = pcall(InviteUnit, invClean)
                 end
                 if ok then
                     invitedCount = invitedCount + 1
@@ -618,9 +644,9 @@ function EventService:getUpcomingBirthdays(maxDays)
                 end
 
                 local daysUntil = 0
-                local targetMidnight = (time and todayMidnight > 0) and time({ year = targetYear, month = month, day = day, hour = 0, min = 0, sec = 0 }) or nil
+                local targetMidnight = (time and todayMidnight > 0) and time({ year = targetYear, month = month, day = day, hour = 12, min = 0, sec = 0 }) or nil
                 if targetMidnight then
-                    daysUntil = math.floor((targetMidnight - todayMidnight) / 86400)
+                    daysUntil = math.floor(((targetMidnight - todayMidnight) / 86400) + 0.5)
                     if daysUntil < 0 then daysUntil = 0 end
                 else
                     -- Cálculo simplificado caso time() falhe ou retorne nil (ex.: data inválida / < 1970)
@@ -799,9 +825,9 @@ function EventService:getUpcomingEvents(lookaheadDays)
         local formattedDate, m, d, y = self:parseEventDate(dStr)
         if formattedDate and m and d and y then
             local daysUntil = 0
-            local evMidnight = (time and todayMidnight > 0) and time({ year = y, month = m, day = d, hour = 0, min = 0, sec = 0 }) or nil
+            local evMidnight = (time and todayMidnight > 0) and time({ year = y, month = m, day = d, hour = 12, min = 0, sec = 0 }) or nil
             if evMidnight then
-                daysUntil = math.floor((evMidnight - todayMidnight) / 86400)
+                daysUntil = math.floor(((evMidnight - todayMidnight) / 86400) + 0.5)
             else
                 if y == curYear then
                     daysUntil = (m - curMonth) * 30 + (d - curDay)
@@ -906,7 +932,7 @@ function EventService:getUpcomingPromotions(lookaheadDays)
             if jParsed then
                 local daysInGuild = 0
                 if time and todayMidnight > 0 and jParsed.midnight > 0 then
-                    daysInGuild = math.floor((todayMidnight - jParsed.midnight) / 86400)
+                    daysInGuild = math.floor(((todayMidnight - jParsed.midnight) / 86400) + 0.5)
                     if daysInGuild < 0 then daysInGuild = 0 end
                 else
                     daysInGuild = (curYear - jParsed.y) * 365 + (curMonth - jParsed.m) * 30 + (curDay - jParsed.d)
@@ -1122,7 +1148,7 @@ function EventService:getPromotionsForMonth(year, month)
                 local joinMidnight = jParsed.midnight
                 local daysInGuild = 0
                 if time and todayMidnight > 0 and joinMidnight > 0 then
-                    daysInGuild = math.floor((todayMidnight - joinMidnight) / 86400)
+                    daysInGuild = math.floor(((todayMidnight - joinMidnight) / 86400) + 0.5)
                     if daysInGuild < 0 then daysInGuild = 0 end
                 else
                     daysInGuild = (curYear - jParsed.y) * 365 + (curMonth - jParsed.m) * 30 + (curDay - jParsed.d)

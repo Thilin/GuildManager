@@ -302,7 +302,7 @@ function GuildBankView:new()
     instance._onRequestSyncCallback = nil
     instance._onRefreshCallback = nil
 
-    instance:createUI()
+    -- Lazy UI: createUI() só é executado na primeira abertura (economiza 98+ frames de slots no login)
     return instance
 end
 
@@ -317,6 +317,7 @@ function GuildBankView:getActiveSubTab() return self._activeSubTab or "ITEMS" en
 -- =========================================================================
 
 function GuildBankView:createUI()
+    if self._frame then return end
     local template = BackdropTemplateMixin and "BackdropTemplate" or nil
     local frame = CreateFrame("Frame", "GM_GuildBankFrame", UIParent, template)
     frame:SetSize(1180, 610)
@@ -1221,6 +1222,8 @@ function GuildBankView:switchSubTab(subTab, skipRender)
         if target == "MONEY_LOG" then self._moneyLogContainer:Show() else self._moneyLogContainer:Hide() end
     end
 
+    if not self._frame then return end
+
     self:updateSubTabButtonsVisual()
     if not skipRender then
         self:renderCurrentTab()
@@ -1237,6 +1240,7 @@ end
 ---@param snapshot table
 function GuildBankView:setSnapshot(snapshot)
     self._snapshot = snapshot or { updatedAt = 0, money = 0, numTabs = 0, tabs = {}, moneyLog = {} }
+    if not self._frame then return end
     self:renderHeader()
     self:renderCurrentTab()
 end
@@ -1263,6 +1267,7 @@ function GuildBankView:renderHeader()
 end
 
 function GuildBankView:renderCurrentTab()
+    if not self._frame then return end
     if self._activeSubTab == "ITEM_LOG" then
         self:renderItemLogTab()
     elseif self._activeSubTab == "MONEY_LOG" then
@@ -1305,6 +1310,7 @@ function GuildBankView:updateGridSearchHighlights()
 end
 
 function GuildBankView:renderItemsTab()
+    if not self._frame then return end
     local curL = getCurL()
     local snap = self._snapshot or {}
     local numTabs = math.min(MAX_TABS, math.max(0, tonumber(snap.numTabs) or 0))
@@ -1475,6 +1481,7 @@ function GuildBankView:renderItemsTab()
 end
 
 function GuildBankView:renderSummaryRows()
+    if not self._frame then return end
     local list = self._summaryData or {}
     for i = 1, SUMMARY_VISIBLE_ROWS do
         local row = self._summaryRows[i]
@@ -1499,6 +1506,7 @@ end
 -- =========================================================================
 
 function GuildBankView:renderItemLogTab()
+    if not self._frame then return end
     local curL = getCurL()
     local snap = self._snapshot or {}
     local numTabs = math.min(MAX_TABS, math.max(0, tonumber(snap.numTabs) or 0))
@@ -1588,6 +1596,7 @@ function GuildBankView:renderItemLogTab()
 end
 
 function GuildBankView:renderItemLogRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._itemLogFiltered or {}
 
@@ -1635,6 +1644,7 @@ end
 -- =========================================================================
 
 function GuildBankView:renderMoneyLogTab()
+    if not self._frame then return end
     local curL = getCurL()
     local snap = self._snapshot or {}
     local rawLogs = type(snap.moneyLog) == "table" and snap.moneyLog or {}
@@ -1759,6 +1769,7 @@ function GuildBankView:renderMoneyLogTab()
 end
 
 function GuildBankView:renderMoneyLogRows()
+    if not self._frame then return end
     local curL = getCurL()
     local filtered = self._moneyLogFiltered or {}
 
@@ -1802,6 +1813,7 @@ end
 -- =========================================================================
 
 function GuildBankView:updateLocale(skipRender)
+    if not self._frame then return end
     local curL = getCurL()
     if self._titleText then self._titleText:SetText(curL["GUILDBANK_TITLE"] or "|cffffd200BANCO DA GUILDA|r") end
     if self._syncBtn then self._syncBtn:SetText(curL["GUILDBANK_BTN_SYNC"] or "Solicitar Foto") end
@@ -1834,7 +1846,10 @@ function GuildBankView:updateLocale(skipRender)
 end
 
 function GuildBankView:show()
-    if not self._frame then self:createUI() end
+    if not self._frame then
+        self:createUI()
+        self:switchSubTab(self._activeSubTab, true)
+    end
     if _G.GM and _G.GM.restoreWindowPosition then
         _G.GM.restoreWindowPosition(self._frame)
     end

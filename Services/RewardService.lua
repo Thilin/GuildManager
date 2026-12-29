@@ -82,7 +82,15 @@ function RewardService:new(repository, memberService, guildRosterService, syncSe
     instance._guildRosterService = guildRosterService
     instance._syncService = syncService
     instance._listeners = {}
+    instance._autoCountsCache = nil
+    instance._autoCountsCacheSig = nil
     return instance
+end
+
+--- Invalida explicitamente o cache de contagens automáticas das recompensas padrão.
+function RewardService:invalidateAutoCountsCache()
+    self._autoCountsCache = nil
+    self._autoCountsCacheSig = nil
 end
 
 function RewardService:setSyncService(syncService)
@@ -361,6 +369,31 @@ end
 ---@param rawMembers Member[]|nil
 ---@return table<string, table<string, number>>
 function RewardService:buildAutoCountsMap(rawMembers)
+    local logRev = (_G.GM and _G.GM.logRepository and ((_G.GM.logRepository.getRevision and _G.GM.logRepository:getRevision()) or (_G.GM.logRepository.count and _G.GM.logRepository:count()))) or 0
+    local dgRev = 0
+    if _G.GM and _G.GM.dungeonService then
+        dgRev = _G.GM.dungeonService._revision or (_G.GM.dungeonService.getAllDungeonRuns and #(_G.GM.dungeonService:getAllDungeonRuns() or {})) or 0
+    end
+    local gqRev = 0
+    if _G.GM and _G.GM.guildQuestService then
+        gqRev = _G.GM.guildQuestService._revision or (_G.GM.guildQuestService.getAllGuildQuests and #(_G.GM.guildQuestService:getAllGuildQuests() or {})) or 0
+    end
+    local gbRev, gbMoneyTs, gbMoneyCount = 0, 0, 0
+    if _G.GM and _G.GM.guildBankService then
+        gbRev = _G.GM.guildBankService._revision or 0
+        if _G.GM.guildBankService.getSnapshot then
+            local snap = _G.GM.guildBankService:getSnapshot()
+            if type(snap) == "table" then
+                gbMoneyTs = tonumber(snap.moneyLogUpdatedAt) or tonumber(snap.updatedAt) or 0
+                gbMoneyCount = type(snap.moneyLog) == "table" and #snap.moneyLog or 0
+            end
+        end
+    end
+    local cacheSig = string.format("%d:%d:%d:%d:%d:%d", logRev, dgRev, gqRev, gbRev, gbMoneyTs, gbMoneyCount)
+    if self._autoCountsCache and self._autoCountsCacheSig == cacheSig then
+        return self._autoCountsCache
+    end
+
     local countsByLower = {}
     local activeByLower = {}
     local activeByFirst = {}
@@ -474,6 +507,8 @@ function RewardService:buildAutoCountsMap(rawMembers)
         end
     end
 
+    self._autoCountsCache = countsByLower
+    self._autoCountsCacheSig = cacheSig
     return countsByLower
 end
 
@@ -878,11 +913,23 @@ function RewardService:getDashboardData()
     local numExpenses = #expenseItems
     local onlyAddonUsers = (_G.GM and _G.GM.settingsService and _G.GM.settingsService:get("rewardsOnlyAddonUsers") == true)
     local actSvc = onlyAddonUsers and (_G.GM and _G.GM.activityService) or nil
+    local addonFamilySet = nil
+    if onlyAddonUsers and actSvc and actSvc.buildAddonUsersFamilySet then
+        addonFamilySet = actSvc:buildAddonUsersFamilySet(rawMembers)
+    end
 
     for i = 1, #rawMembers do
         local m = rawMembers[i]
         -- Carrega exclusivamente personagens ativos na guilda e que sejam principais (Main)
-        local passesAddon = (not onlyAddonUsers) or (not (actSvc and actSvc.memberHasAddon)) or actSvc:memberHasAddon(m, true)
+        local passesAddon = true
+        if onlyAddonUsers then
+            if addonFamilySet then
+                local mKey = cleanCharName(m and m.getName and m:getName() or ""):lower()
+                passesAddon = (addonFamilySet[mKey] == true)
+            elseif actSvc and actSvc.memberHasAddon then
+                passesAddon = actSvc:memberHasAddon(m, true)
+            end
+        end
         if m and (not m.isInGuild or m:isInGuild()) and (not m.isMain or m:isMain() ~= false) and passesAddon then
             local mName = m:getName() or ""
             local rewardsMap = (m.getRewards and m:getRewards()) or nil
